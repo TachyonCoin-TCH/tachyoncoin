@@ -1,0 +1,27 @@
+# Not started by this repository. Fill config/tachyoncoin.mainnet.conf first.
+
+services:
+  node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["--config", "/etc/tachyoncoin/tachyoncoin.mainnet.conf"]
+    volumes:
+      - ../config/tachyoncoin.mainnet.conf:/etc/tachyoncoin/tachyoncoin.mainnet.conf:ro
+      - tachyoncoin-mainnet:/root/.tachyoncoin
+    ports:
+      - "127.0.0.1:9732:9732"
+      - "9733:9733"
+
+  miner:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["tachyon-miner"]
+    command: ["--rpc", "http://node:9732", "--blocks", "1"]
+    depends_on:
+      - node
+    restart: "no"
+
+volumes:
+  tachyoncoin-mainnet:

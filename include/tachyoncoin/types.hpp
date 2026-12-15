@@ -1,0 +1,204 @@
+#pragma once
+
+#include "tachyoncoin/common.hpp"
+
+#include <optional>
+
+namespace tachyoncoin {
+
+inline constexpr uint64_t kMaxSupplyTch = 30'000'000;
+inline constexpr uint64_t kMaxSupplyBase = kMaxSupplyTch * kDecimals;
+inline constexpr uint64_t kHalvingInterval = 300'000;
+inline constexpr uint64_t kInitialSubsidy = 5'000'000'000ULL;
+inline constexpr u128 kScheduledSupplyBase = static_cast<u128>(2'999'999'996'700'000ULL);
+
+inline constexpr uint64_t kRetargetInterval = 2016;
+// Consensus hardening (security update Dec 2026).
+// Mainnet activated fork1 at 6048: the live node was built with 6048 and its chain uses fork1 tx_roots
+// from block 6048 on. Do not change this; any other value rejects the live chain ("tx merkle root mismatch").
+inline constexpr uint64_t kFork1Height = 6048;
+inline constexpr uint64_t kMaxReorgDepth = 100;     // refuse reorgs deeper than this once synced (H-3/H-4)
+
+inline constexpr uint64_t kTargetSpacingSecs = 600;
+inline constexpr uint32_t kMainnetPowLimitBits = 0x1e0ffff0;
+inline constexpr uint32_t kRegtestPowLimitBits = 0x207fffff;
+inline constexpr size_t kHeaderLen = 184;
+inline constexpr size_t kNonceOffset = 180;
+
+struct EmissionParams {
+    uint64_t max_supply = kMaxSupplyBase;
+    uint64_t initial_subsidy = kInitialSubsidy;
+    uint64_t halving_interval = kHalvingInterval;
+    static EmissionParams production() { return {}; }
+    uint64_t subsidy_at(uint64_t height) const;
+    uint64_t allowed_subsidy(uint64_t height, uint64_t already_minted) const;
+    uint64_t next_halving_height(uint64_t height) const;
+    u128 scheduled_supply() const;
+};
+u128 shift_sum(uint64_t reward);
+uint64_t minted_amount(uint64_t coinbase, uint64_t fees);
+
+struct PowParams {
+    uint64_t retarget_interval = kRetargetInterval;
+    uint64_t target_spacing_secs = kTargetSpacingSecs;
+    uint32_t pow_limit_bits = kRegtestPowLimitBits;
+    uint64_t target_timespan() const { return retarget_interval * target_spacing_secs; }
+};
+
+Hash compact_to_target(uint32_t bits);
+uint32_t target_to_compact(const Hash& target);
+bool hash_meets_target(const Hash& hash_raw, const Hash& target);
+bool header_meets(const uint8_t* header, size_t n, uint32_t bits);
+uint32_t retarget_bits(uint32_t previous_bits, int64_t actual_timespan, const PowParams& params);
+Hash block_work(uint32_t bits);
+Hash add_work(const Hash& a, const Hash& b);
+std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits);
+
+enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3 };
+const char* kind_str(TxKind k);
+
+struct Transaction {
+    TxKind kind = TxKind::Transfer;
+    uint8_t asset = kAssetTch;
+    Pubkey sender{};
+    Pubkey receiver{};
+    uint64_t amount = 0;
+    uint64_t fee = 0;
+    uint64_t nonce = 0;
+    std::string chain_id;
+    std::vector<Pubkey> locks;
+    std::optional<Hash> btc_txid;
+    std::string btc_address;
+    Sig signature{};
+
+    static Transaction transfer(Pubkey sender, Pubkey receiver, uint64_t amount, uint64_t fee, uint64_t nonce,
+                                std::string chain_id);
+    static Transaction withdraw(Pubkey sender, uint64_t amount, uint64_t fee, uint64_t nonce, std::string chain_id,
+                                std::string btc_address);
+    static Transaction deposit(Pubkey federation, Pubkey receiver, uint64_t amount, uint64_t nonce, std::string chain_id,
+                               Hash btc_txid);
+    std::vector<Pubkey> required_locks() const;
+    std::vector<uint8_t> signing_preimage() const;
+    Hash hash() const;
+    void sign(const Keypair& key);
+    void verify_signature() const;
+    std::vector<uint8_t> to_bytes() const;
+    static Transaction from_bytes(const std::vector<uint8_t>& bytes);
+};
+
+struct Block {
+    std::string chain_id;
+    uint64_t height = 0;
+    Hash parent{};
+    uint64_t slot = 0;
+    uint64_t timestamp_ms = 0;
+    Hash state_root{};
+    Hash tx_root{};
+    uint32_t waves = 0;
+    uint64_t coinbase = 0;
+    uint32_t bits = 0;
+    uint32_t nonce = 0;
+    Pubkey miner{};
+    std::vector<Transaction> txs;
+    std::string coinbase_message;
+    Sig signature{};
+
+    std::vector<uint8_t> signing_preimage() const;
+    Hash content_hash() const;
+    std::array<uint8_t, kHeaderLen> pow_header() const;
+    Hash hash() const;
+    bool meets_pow() const;
+    void sign(const Keypair& key);
+    void verify_signature(const Pubkey& sequencer) const;
+    std::vector<uint8_t> to_bytes() const;
+    static Block from_bytes(const std::vector<uint8_t>& bytes);
+};
+
+// Merkle root of the tx hashes. If 'mutated' is given it is set when two real (not padding) siblings
+// are identical at any level: that is the CVE-2012-2459 shape, where duplicating the last tx(s) of an
+// odd-sized level keeps the same root. Such a block can never be valid (the repeated tx fails its
+// nonce), so a mutated body is rejected without ever being remembered as "bad" (the real block has
+// the same hash). The returned root is the same with or without the flag.
+Hash merkle_root(const std::vector<Hash>& hashes, bool* mutated = nullptr);
+// Fork1 (C-2): binds all non-PoW-committed header fields into tx_root, which is inside the
+// PoW header, so post-fork blocks commit height/slot/waves/timestamp/coinbase_message in the hash.
+Hash fork1_tx_root(const Block& b, const std::vector<Hash>& tx_hashes, bool* mutated = nullptr);
+
+// The block body (txs) does not match what the header commits to. 'mutated' is true for the
+// duplicate-sibling shape, false for a plain tx_root mismatch. Either way the block HASH may still
+// belong to a perfectly good block, so callers must never remember the hash as invalid.
+struct BlockBodyError : Error {
+    BlockBodyError(const std::string& what, bool is_mutated) : Error(what), mutated(is_mutated) {}
+    bool mutated;
+};
+// Context-free body check, run before every other block check (Bitcoin's CheckBlock merkle step):
+// computes the tx hashes (returned through 'tx_hashes' when given), the mutated flag, and compares
+// the root with block.tx_root using the rule for the block's height (fork1 binds header fields).
+// Throws BlockBodyError. It needs no chain state, so it also runs on side-branch blocks before they
+// are stored.
+void check_block_body(const Block& b, uint64_t fork1_height, std::vector<Hash>* tx_hashes = nullptr);
+
+struct BatchHeader {
+    std::string chain_id;
+    uint64_t number = 0;
+    uint64_t first_height = 0;
+    uint64_t last_height = 0;
+    Hash prev_root{};
+    Hash new_root{};
+    Hash tx_root{};
+    Hash da_commitment{};
+    Hash batch_hash() const;
+};
+
+struct AccountSnap {
+    Pubkey address{};
+    uint64_t balance = 0;
+    uint64_t xsat = 0;
+    uint64_t nonce = 0;
+};
+
+struct DaBlob {
+    std::string chain_id;
+    uint64_t batch_number = 0;
+    uint64_t first_height = 0;
+    uint64_t last_height = 0;
+    uint64_t tch_minted = 0;
+    std::vector<Hash> tx_hashes;
+    std::vector<AccountSnap> accounts;
+    std::vector<Hash> deposits;
+    std::vector<uint8_t> to_bytes() const;
+    Hash commitment() const { return sha256(to_bytes()); }
+};
+
+enum class Finality { Soft, Proven, Broadcast, Anchored, Finalized };
+const char* finality_str(Finality f);
+Finality finality_from(std::string_view s);
+
+struct Preconfirmation {
+    Hash tx_hash{};
+    Hash block_hash{};
+    uint64_t block_height = 0;
+    Hash state_root{};
+    Sig signature{};
+    static Hash message(const Hash& tx, const Hash& block, const Hash& root, uint64_t height);
+    static Preconfirmation sign(const Keypair& key, Hash tx, Hash block, Hash root, uint64_t height);
+    void verify(const Pubkey& sequencer) const;
+};
+
+struct Statement {
+    Hash prev_root{};
+    Hash new_root{};
+    Hash batch_hash{};
+    Hash da_commitment{};
+    Hash signing_hash() const;
+};
+
+struct Proof {
+    Pubkey prover_pubkey{};
+    Sig signature{};
+};
+
+void prove_statement(const Keypair& key, const Statement& statement, Proof& out);
+void verify_with_key(const Statement& statement, const Proof& proof, const Pubkey& expected);
+
+}  // namespace tachyoncoin

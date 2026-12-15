@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mine TCH: download and guide | Tachyon Coin</title>
+<meta name="description" content="Download the TachyonCoin mainnet miner package and start mining TCH on Windows (WSL), Linux or macOS.">
+<meta name="theme-color" content="#07090c">
+<link rel="icon" href="../assets/img/favicon.ico">
+<link rel="apple-touch-icon" href="../assets/img/apple-touch-icon.png">
+<meta property="og:title" content="Mine TCH: download and guide | Tachyon Coin">
+<meta property="og:description" content="Download the TachyonCoin mainnet miner package and start mining TCH on Windows (WSL), Linux or macOS.">
+<meta property="og:image" content="https://tachyoncoin.vercel.app/assets/img/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="../"><img src="../assets/img/coin-128.png" alt="">Tachyon Coin</a>
+  <span class="sp"></span>
+  <a class="l " href="../whitepaper">Whitepaper</a>
+  <a class="l on" href="../mine">Mine TCH</a>
+  <a class="l " href="../stats">Stats</a>
+  <a class="l " href="https://tachyoncoin-explorer.vercel.app">Explorer</a>
+  <a class="btn sm primary" href="https://tachyoncoin-wallet.vercel.app">Open wallet</a>
+</div></nav>
+<main class="wrap narrow doc">
+<div class="muted" style="font-size:13px;letter-spacing:.14em;text-transform:uppercase">Mining guide · mainnet</div>
+<h1>Mine TCH</h1>
+<p class="muted" style="font-size:17px">You run a node and the CPU miner on your own computer. The miner makes a wallet on your computer, and block rewards are paid to it.</p>
+
+<h2>Easiest: one line</h2>
+<p>On Ubuntu, WSL Ubuntu or a Chromebook's Linux terminal, paste this one line and press Enter:</p>
+<pre><code>curl -fsSL https://tachyon-coin.com/install.sh | bash</code></pre>
+<p>It installs the build tools it needs (it may ask for your password), downloads and checks the miner, unpacks it to <code>~/tachyoncoin-miner</code>, makes your wallet on your computer, builds and starts the miner, and prints your address, a backup reminder, the miner screen link and a peers check. Running it again is safe: it keeps your wallet. You can read the script before running it: <a href="../install.sh">install.sh</a>.</p>
+<p>The manual steps are below if you prefer them.</p>
+
+<div class="dl">
+  <div class="info"><b>tachyoncoin-miner-mainnet.zip</b>
+  <div>395 KB · source commit b7182c2 + miner screen fix + one-command wallet · SHA-256 9872f85c11526d101f78a7269532243c218da1fd6d3094fc14760c716704f63d</div></div>
+  <a class="btn primary" href="../downloads/tachyoncoin-miner-mainnet.zip" download>Download</a>
+</div>
+<div class="callout warn"><b class="t">Downloaded the miner between December 13 and now? Download it again</b>
+The earlier package was built with the wrong activation height for the network upgrade. The upgrade rules have been active since block 6,048 (December 13, 2026, 11:26 PM ET), so a node from the old package stops syncing at block 6,047 and cannot follow the chain past it. Run the one-line installer above again, or download the package above again and unpack it. Your wallet files are kept.</div>
+
+<p class="muted" style="font-size:14px">Contains the node, miner screen, mainnet parameters and genesis block, and start/stop scripts. It has no keys and no personal data; your node makes its own keys on first run. All the source is inside, so you can read it before you run it. Check the download with <code>sha256sum tachyoncoin-miner-mainnet.zip</code>.</p>
+<p class="muted" style="font-size:14px">Dec 14: hardened block checks against fake copies of blocks (Merkle tree fix); no change to the chain rules. Miners already on the previous package (source commit 2a2a370) keep syncing normally.</p>
+
+<div class="callout good"><b class="t">Mining is open</b>
+A node joins the real chain by connecting to an existing node (a seed). The public seed is already listed in the package's <code>SEEDS.txt</code>, so you do not need to configure anything. If the seed ever changes, the new address will be posted here.</div>
+
+<div class="callout"><b class="t">Peers and extra seeds</b>
+<ul style="margin:6px 0 0;padding-left:20px">
+<li>Nodes find each other automatically: your node learns other peers from the ones it connects to and saves them in <code>~/.tachyoncoin/peers.json</code>, so it can reconnect even if the seed is offline.</li>
+<li>You can add extra seeds in <code>SEEDS.txt</code>. The node also accepts <code>--seednode host:port</code> or the environment variable <code>TACHYON_SEEDS</code> (comma-separated <code>host:port</code> list). There is one main public seed today.</li>
+<li><code>./check-miner.sh</code> shows your node's height and difficulty, and now also its connected peers, its sync progress and pending transactions.</li>
+</ul></div>
+
+<div class="callout"><b class="t">Before you start</b>
+You need a computer that can stay on, about 2 GB of free RAM and 2 GB of disk. TachyonCoin is unaudited experimental software, and nothing here promises that TCH will be worth anything. You do not need to make a wallet first. <b>Never share your wallet key file or your 24 wallet words with anyone</b>; nobody needs them to help you mine.</div>
+
+<h2>Manual steps</h2>
+
+<h2>1. Install what the node needs</h2>
+<div class="tabs" id="tabs"><span class="tab on" data-os="win">Windows</span><span class="tab" data-os="linux">Linux</span><span class="tab" data-os="mac">macOS</span></div>
+<div class="os on" id="os-win">
+<p>Windows runs the node inside WSL Ubuntu. Open PowerShell as Administrator and run:</p>
+<pre><code>wsl --install -d Ubuntu</code></pre>
+<p>Restart when asked, open <b>Ubuntu</b> from the Start menu, and choose a username and password. In the Ubuntu window run these two lines, one at a time (Ubuntu 24.04 or newer):</p>
+<pre><code>sudo apt update
+sudo apt install -y build-essential cmake python3 python3-cryptography unzip pkg-config libssl-dev libsodium-dev libsecp256k1-dev nlohmann-json3-dev libcurl4-openssl-dev libleveldb-dev libgtest-dev</code></pre>
+<p>Set Windows Sleep to <b>Never</b> while you mine (Settings, System, Power).</p>
+</div>
+<div class="os" id="os-linux">
+<p>Ubuntu 24.04 or newer, or Debian 13. Run these two lines, one at a time:</p>
+<pre><code>sudo apt update
+sudo apt install -y build-essential cmake python3 python3-cryptography unzip pkg-config libssl-dev libsodium-dev libsecp256k1-dev nlohmann-json3-dev libcurl4-openssl-dev libleveldb-dev libgtest-dev</code></pre>
+</div>
+<div class="os" id="os-mac">
+<div class="callout warn"><b class="t">Untested</b>We have not been able to test macOS. This is best effort; the Linux route in a virtual machine is the safe fallback.</div>
+<pre><code>xcode-select --install
+brew install bash cmake pkg-config openssl@3 libsodium secp256k1 nlohmann-json curl leveldb googletest python
+python3 -m pip install --user --break-system-packages cryptography</code></pre>
+<p>Homebrew bash 5 must come first in your PATH, because the scripts do not run on the old bash that macOS ships.</p>
+</div>
+
+<h2>2. Download and unpack</h2>
+<p>Use the <b>Download</b> button above.</p>
+<p><b>Windows:</b> the zip is in your Windows Downloads folder. In the Ubuntu window, find your Windows user name and copy the zip into Ubuntu (replace YOURNAME):</p>
+<pre><code>ls /mnt/c/Users
+cp /mnt/c/Users/YOURNAME/Downloads/tachyoncoin-miner-mainnet.zip ~/</code></pre>
+<p><b>Linux and macOS:</b> put the zip in your home folder. Then, on all systems:</p>
+<pre><code>cd ~
+unzip tachyoncoin-miner-mainnet.zip
+cd tachyoncoin-miner</code></pre>
+
+<h2>3. Start mining</h2>
+<pre><code>./start-miner.sh</code></pre>
+<p>The first time, the miner makes a wallet on this computer and prints your <code>tch1</code> address and the key file, <code>~/.tachyoncoin/miner-wallet.json</code>. Later starts reuse the same wallet. Already have a web wallet? Mine to its Receive address instead: <code>./start-miner.sh tch1YOURADDRESS</code>.</p>
+<p>The first start builds the software (about 5 to 15 minutes). When it is ready, open <b>http://127.0.0.1:8080</b> in your browser and press <b>START MINING</b>. If the screen says <b>SYNCING</b>, your node is still downloading the chain; mining starts by itself once it has caught up. On a computer with little memory use <code>TACHYON_JOBS=1 ./start-miner.sh</code>.</p>
+
+<h2>4. Back up your wallet file</h2>
+<p>Copy <code>~/.tachyoncoin/miner-wallet.json</code> to a USB stick or another safe place. <b>If you lose it, you lose the TCH in that wallet.</b> Anyone who gets the file can spend your TCH, so never share it or upload it. To see your address and the key file location again later, run <code>./show-wallet.sh</code>.</p>
+
+<h2>5. Check, and stop</h2>
+<p>In a second terminal, from the same folder:</p>
+<pre><code>./check-miner.sh</code></pre>
+<p>It prints your node's height, the difficulty, its connected peers, whether it has caught up with them (local height vs peer height), pending transactions, the balance of your payout address, and where the key file is. To stop, press Ctrl+C in the miner window, then:</p>
+<div class="callout warn"><b class="t">Make sure you are on the real network</b>
+After starting, run <code>./check-miner.sh</code> and make sure <b>Peers</b> is 1 or more and <b>Height</b> is close to the height shown in the explorer. If Peers is 0, your node is not connected to the TachyonCoin network and is building a private chain. Blocks found on a private chain, and the coins they pay, do not count on the real network. The newer miner package also shows a warning on the miner screen and will not start mining while it has 0 peers.</div>
+<pre><code>./stop-miner.sh</code></pre>
+
+<h2>What to expect, honestly</h2>
+<ul>
+<li>At the starting difficulty a block takes about a million hash attempts, so one CPU finds blocks quickly. Difficulty adjusts every 2,016 blocks, by at most 4 times each step, toward one block every ten minutes for the whole network.</li>
+<li>Each block pays 50 TCH until block 300,000. Rewards are not guaranteed: if two miners find a block at the same time, only one branch survives and the other branch's rewards are discarded.</li>
+<li>Your node dials out to the seed on port 9733. You normally do not need to open anything on your router. Ports 9732 (node control) and 8080 (miner screen) stay on your own computer; never forward 9732.</li>
+<li>The new package passes transactions on to other nodes, with retries. Older nodes do not, and not every node has updated yet, so a payment can still wait on one node. There is a block explorer, but no exchanges. See the <a href="../whitepaper#security">limitations</a> and <a href="../whitepaper#roadmap">roadmap</a>.</li>
+</ul>
+
+<h2>Troubleshooting</h2>
+<ul>
+<li><b>"No seed peer is listed"</b>: <code>SEEDS.txt</code> has no seed line. Restore the seed line in it, or download the package again.</li>
+<li><b>Build fails mentioning nlohmann_json or versions</b>: your Linux is too old; use Ubuntu 24.04 or newer.</li>
+<li><b>The browser cannot open http://127.0.0.1:8080 on Windows</b>: run <code>wsl --shutdown</code> in PowerShell, open Ubuntu again and restart the miner.</li>
+<li><b>Genesis mismatch message</b>: something else is using port 9732. Run <code>./stop-miner.sh</code> and try again.</li>
+</ul>
+<p>The same guide is inside the zip as <code>MINING-GUIDE.md</code>. Read the <a href="../whitepaper">whitepaper</a> for how everything works.</p>
+</main>
+<script>
+document.querySelectorAll('.tab').forEach(function(t){t.addEventListener('click',function(){
+  document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('on')});
+  document.querySelectorAll('.os').forEach(function(x){x.classList.remove('on')});
+  t.classList.add('on'); document.getElementById('os-'+t.dataset.os).classList.add('on');
+});});
+</script>
+<footer><div class="wrap">
+  <div>Tachyon Coin contributors · TCH is experimental software.<br>Nothing on this site is financial advice or a promise of value.</div>
+  <div><a href="../whitepaper">Whitepaper</a> &nbsp;·&nbsp; <a href="../mine">Mine TCH</a> &nbsp;·&nbsp; <a href="../stats">Stats</a> &nbsp;·&nbsp; <a href="https://tachyoncoin-explorer.vercel.app">Explorer</a> &nbsp;·&nbsp; <a href="https://tachyoncoin-wallet.vercel.app">Web wallet</a></div>
+</div></footer>
+</body></html>

@@ -1,0 +1,72 @@
+# Example leader config. Replace every secret before use.
+# bitcoin.network may be regtest, signet, or testnet. Mainnet is rejected.
+
+chain_id = "tachyoncoin-dev"
+data_dir = "data/leader"
+listen = "127.0.0.1:18420"
+mode = "leader"
+peer_url = ""
+slot_ms = 400
+max_txs_per_slot = 256
+finality_confirmations = 6
+enable_faucet = false
+display_btc_price_usd = 100000
+genesis_timestamp_ms = 1700000000000
+genesis_block_hex = ""
+
+[fees]
+execution_fee = 1
+anchor_vbytes = 202
+sat_per_vb = 50
+spread_txs = 4096
+
+[batch]
+max_blocks = 30
+max_txs = 4096
+max_interval_ms = 60000
+
+# Production issuance. Mainnet uses pow_limit_bits 503382000 (0x1e0ffff0),
+# easier than 0x1d00ffff so the first 2016 blocks are mineable.
+# The default 545259519 (0x207fffff) is the easy regtest limit
+# so local tests mine immediately. Set mine = true, or pass --mine, to mint
+# empty coinbase blocks. tachyon-miner can also call tachyoncoin_generate.
+[consensus]
+halving_interval = 300000
+initial_subsidy = 5000000000
+max_supply = 3000000000000000
+retarget_interval = 2016
+target_spacing_secs = 600
+pow_limit_bits = 545259519
+mine = false
+
+[genesis]
+sequencer = "tch1..."
+prover = "tch1..."
+faucet = "tch1..."
+federation = "tch1..."
+fee_collector = "tch1..."
+
+[[genesis.allocations]]
+address = "tch1..."
+amount = 0
+
+[keys]
+sequencer_secret = ""
+prover_secret = ""
+faucet_secret = ""
+federation_secret = ""
+
+[bitcoin]
+network = "regtest"
+rpc_url = "http://127.0.0.1:18443"
+rpc_user = "tachyoncoin"
+rpc_password = "tachyoncoin-regtest-only"
+anchor_wallet = "anchor"
+
+[bridge]
+threshold = 2
+pubkey_hex = []
+redeem_script_hex = ""
+address = ""
+sign_wifs = []
+miner_fee_sats = 10000

@@ -1,0 +1,460 @@
+"""Checks for the CRT wallet bridge. No node required."""
+
+import os
+import re
+import threading
+import urllib.request
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+import wallet
+from wallet import Wallet, decode_address, encode_address, format_difficulty, parse_amount, subsidy_at
+from proxy import Bridge, UIServer, parse_block_header, scrub
+
+ROOT = Path(__file__).resolve().parent
+BANNED = re.compile(r"bitcoin|\bBTC\b", re.I)
+
+
+def test_rfc_ed25519():
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    w = Wallet(seed)
+    assert w.public.hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    sig = w.private.sign(b"")
+    assert sig.hex().startswith("e5564300c360ac72")
+    Ed25519PublicKey.from_public_bytes(w.public).verify(sig, b"")
+
+
+def test_address_roundtrip_and_amounts():
+    w = Wallet(bytes([7]) * 32)
+    assert decode_address(w.address) == w.public
+    assert w.address.startswith("tch1")
+    assert parse_amount("12,350") == 12350 * wallet.DECIMALS
+    assert parse_amount("0.00000001") == 1
+    assert subsidy_at(0) == 5_000_000_000
+    assert subsidy_at(300_000) == 2_500_000_000
+    assert subsidy_at(299_999) == 5_000_000_000
+    assert format_difficulty(0x1D00FFFF) == "1.0000"
+    try:
+        parse_amount("1.123456789")
+        raise AssertionError("expected rejection")
+    except ValueError:
+        pass
+    try:
+        decode_address("tch1" + "ab" * 36)
+        raise AssertionError("expected rejection")
+    except ValueError:
+        pass
+
+
+def test_offline_rejects_mining_and_bad_address():
+    data = Path("/tmp/tachyon-ui-offline")
+    data.mkdir(parents=True, exist_ok=True)
+    for child in data.iterdir():
+        if child.is_file():
+            child.unlink()
+    bridge = Bridge(data)
+    try:
+        bridge._stop.set()
+        with bridge._mu:
+            bridge.live_ok = False
+            bridge.live = None
+            bridge.mining_live = False
+        state = bridge.state()
+        assert state["offline"] is True
+        assert state["wallet"]["balance_base"] is None
+        assert state["hashrate"] == 0.0
+        assert state["hashrate_measured"] is False
+        assert "demo" not in state
+        try:
+            bridge.send("not-an-address", "1", False)
+            raise AssertionError("bad address accepted")
+        except ValueError:
+            pass
+        target = encode_address(Wallet(bytes([9]) * 32).public)
+        try:
+            bridge.send(target, "1.25", False)
+            raise AssertionError("send ran without a node")
+        except RuntimeError as exc:
+            assert "offline" in str(exc)
+        try:
+            bridge.set_mining(True)
+            raise AssertionError("mining started without a node")
+        except RuntimeError as exc:
+            assert "offline" in str(exc)
+    finally:
+        bridge.close()
+
+
+def test_block_header_and_scrub():
+    # Minimal header through the miner field. Trailing bytes are ignored.
+    chain = b"node"
+    raw = bytearray(b"TACH.block.v2")
+    raw += len(chain).to_bytes(2, "little") + chain
+    raw += (7).to_bytes(8, "little")
+    raw += bytes(32)
+    raw += (1).to_bytes(8, "little")
+    raw += (1234).to_bytes(8, "little")
+    raw += bytes(32) + bytes(32)
+    raw += (0).to_bytes(4, "little")
+    raw += (5_000_000_000).to_bytes(8, "little")
+    raw += (0x1D00FFFF).to_bytes(4, "little")
+    raw += (99).to_bytes(4, "little")
+    miner = Wallet(bytes([3]) * 32).public
+    raw += miner
+    parsed = parse_block_header(raw.hex())
+    assert parsed["height"] == 7
+    assert parsed["coinbase"] == 5_000_000_000
+    assert parsed["nonce"] == 99
+    assert parsed["miner"] == encode_address(miner)
+    assert scrub("talks to Bitcoin") == "talks to settlement"
+
+
+def test_http_offline_page():
+    data = Path("/tmp/tachyon-ui-http")
+    data.mkdir(parents=True, exist_ok=True)
+    bridge = Bridge(data)
+    server = UIServer("127.0.0.1", 0, bridge)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        page = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
+        assert "SYSTEM STATUS" in page and "START MINING" in page
+        assert "DEMO" not in page
+        assert BANNED.search(page) is None
+        import json
+        state = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state"))
+        assert "demo" not in state
+        assert "offline" in state
+        if state["offline"]:
+            assert state["wallet"]["balance_base"] is None
+            assert state["hashrate"] is None
+        qr = urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/qr.svg?d={bridge.wallet.address}"
+        ).read()
+        assert qr.startswith(b"<svg")
+        css = urllib.request.urlopen(f"http://127.0.0.1:{port}/style.css").read()
+        assert b"Press Start 2P" in css
+    finally:
+        server.shutdown()
+        bridge.close()
+
+
+def test_node_config_testnet_and_regtest():
+    from nodecfg import rpc_url, write_leader
+    assert rpc_url("mainnet") == "http://127.0.0.1:9732"
+    assert rpc_url("testnet") == "http://127.0.0.1:19732"
+    try:
+        rpc_url("nonsense")
+        raise AssertionError("unknown network was accepted")
+    except ValueError:
+        pass
+    data = Path("/tmp/tachyon-ui-nodecfg")
+    wallet = Wallet(bytes([5]) * 32)
+    path = write_leader(data, wallet, "regtest")
+    text = path.read_text()
+    assert 'miner_payout = "' + wallet.address + '"' in text
+    assert 'listen = "127.0.0.1:29732"' in text
+    assert "mainnet" not in text
+
+
+def test_mainnet_config_is_filled_locally_and_stays_safe():
+    from nodecfg import MAINNET_GENESIS_HASH, fill_mainnet_config, write_leader
+    template = (ROOT.parent / "config" / "tachyoncoin.mainnet.conf").read_text()
+    roles = {name: Wallet(bytes([index + 20]) * 32) for index, name in enumerate(["sequencer", "prover", "faucet", "federation", "payout"])}
+    keys = {name: {"secret_hex": w.seed.hex(), "address": w.address} for name, w in roles.items()}
+    text = fill_mainnet_config(template, Path("/tmp/tachyon-mainnet-test/chain"), keys)
+    lines = text.splitlines()
+    assert 'network = "mainnet"' in lines
+    assert 'chain_id = "tachyoncoin"' in lines
+    assert 'listen = "127.0.0.1:9732"' in lines
+    assert 'p2p_listen = "0.0.0.0:9733"' in lines
+    assert "enable_faucet = false" in lines
+    assert 'miner_payout = "' + roles["payout"].address + '"' in lines
+    assert 'sequencer_secret = "' + roles["sequencer"].seed.hex() + '"' in lines
+    assert 'sequencer = "' + roles["sequencer"].address + '"' in lines
+    assert "amount = 0" in lines
+    assert "mine = false" in lines
+    # Anchoring and the bridge stay off, and the bridge keeps no keys.
+    section = {}
+    current = ""
+    for line in lines:
+        if line.startswith("["):
+            current = line
+        elif "=" in line and not line.startswith("#"):
+            section.setdefault(current, {})[line.split("=")[0].strip()] = line.split("=", 1)[1].strip()
+    assert section["[bridge]"]["enable"] == "false"
+    assert section["[bridge]"]["sign_wifs"] == "[]"
+    anchor = [value for name, value in section.items() if name not in ("", "[consensus]", "[genesis]", "[keys]", "[bridge]", "[[genesis.allocations]]")]
+    assert len(anchor) == 1 and anchor[0]["enable"] == "false" and anchor[0]["allow_mainnet"] == "false"
+    assert anchor[0]["rpc_url"] == '""'
+    # Consensus numbers are the template's, untouched.
+    template_consensus = [l for l in template.splitlines() if l.startswith(("halving_interval", "initial_subsidy", "max_supply", "retarget_interval", "target_spacing_secs", "pow_limit_bits"))]
+    for line in template_consensus:
+        assert line in lines
+    assert len(MAINNET_GENESIS_HASH) == 64
+    from nodecfg import make_join_config
+    join = make_join_config(text)
+    for role in roles.values():
+        assert role.seed.hex() not in join
+    assert roles["payout"].address not in join.split("[genesis]")[0]
+    assert 'mode = "follower"' in join and 'listen = "127.0.0.1:9732"' in join
+    assert 'sequencer = "' + roles["sequencer"].address + '"' in join
+    # The throwaway writer refuses mainnet, and a bad key is refused.
+    try:
+        write_leader(Path("/tmp/tachyon-mainnet-test/x"), roles["payout"], "mainnet")
+        raise AssertionError("write_leader accepted mainnet")
+    except ValueError as exc:
+        assert "start-mining.sh mainnet" in str(exc)
+    keys["prover"] = {"secret_hex": "00", "address": "nope"}
+    try:
+        fill_mainnet_config(template, Path("/tmp/x"), keys)
+        raise AssertionError("bad key accepted")
+    except ValueError:
+        pass
+    # An edited template that lost a field is an error, not a silent blank.
+    try:
+        fill_mainnet_config(template.replace("miner_payout", "miner_x"), Path("/tmp/x"), {k: {"secret_hex": w.seed.hex(), "address": w.address} for k, w in roles.items()})
+        raise AssertionError("template drift accepted")
+    except ValueError as exc:
+        assert "miner_payout" in str(exc)
+
+
+def test_ui_accepts_mainnet_but_never_starts_it():
+    import tempfile
+    from pathlib import Path as P
+    import proxy
+    data = P(tempfile.mkdtemp())
+    bridge = Bridge(data)
+    original = proxy.rpc_call
+
+    def down(*args, **kwargs):
+        raise OSError("no node")
+
+    proxy.rpc_call = down  # a mainnet node may be running on this computer
+    try:
+        result = bridge.save_setup("mainnet", 1, 80, True)
+        assert result["setup"]["network"] == "mainnet"
+        assert bridge.state()["mainnet_launched"] is True
+        try:
+            bridge.start_node("mainnet")
+            raise AssertionError("UI started mainnet")
+        except RuntimeError as exc:
+            assert "start-mining.sh mainnet" in str(exc)
+    finally:
+        proxy.rpc_call = original
+        bridge.close()
+
+
+def test_sources_have_no_forbidden_names():
+    roots = [ROOT / "wallet.py", ROOT / "run.sh", ROOT / "regtest.sh", ROOT / "nodecfg.py", ROOT / "start-mining.sh", ROOT / "stop-mining.sh", ROOT.parent / "scripts" / "gen-mainnet-keys.sh"]
+    roots += list((ROOT / "static").rglob("*"))
+    for path in roots:
+        if not path.is_file() or path.suffix.lower() in {".ttf", ".txt"}:
+            continue
+        text = path.read_text(errors="ignore")
+        match = BANNED.search(text)
+        assert match is None, f"{path} contains {match.group(0)}"
+
+
+def json_dump(value):
+    import json
+    return json.dumps(value)
+
+
+if __name__ == "__main__":
+    test_rfc_ed25519()
+    test_address_roundtrip_and_amounts()
+    test_offline_rejects_mining_and_bad_address()
+    test_block_header_and_scrub()
+    test_http_offline_page()
+    test_node_config_testnet_and_regtest()
+    test_mainnet_config_is_filled_locally_and_stays_safe()
+    test_ui_accepts_mainnet_but_never_starts_it()
+    test_sources_have_no_forbidden_names()
+    print("ok")
+
+
+def test_gateway_forwards_only_reads_and_signed_sends():
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import gateway
+
+    payer = Wallet(bytes([9]) * 32)
+    friend = Wallet(bytes([10]) * 32)
+    seen = []
+
+    class FakeNode(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(req["method"])
+            m, p = req["method"], req.get("params") or {}
+            if m == "tachyoncoin_getChainHead":
+                res = {"height": 1, "genesis_hash": "aa" * 32, "chain_id": "tachyoncoin-regtest", "min_fee": "4"}
+            elif m == "tachyoncoin_getBlockByHeight":
+                txs = []
+                if p["height"] == 1:
+                    txs = [{"hash": "bb" * 32, "kind": "transfer", "sender": payer.address, "receiver": friend.address, "amount": "5", "fee": "4"}]
+                res = {"height": p["height"], "hash": "%064x" % p["height"], "timestamp_ms": 1, "txs": txs, "hex": ""}
+            elif m == "tachyoncoin_getAccount":
+                res = {"address": p["address"], "balance": "7", "nonce": 0}
+            else:
+                res = {"method": m}
+            body = _json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    node = ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
+    threading.Thread(target=node.serve_forever, daemon=True).start()
+    rpc = "http://127.0.0.1:%d" % node.server_address[1]
+    index = gateway.Index(rpc)
+    index.sync_once()
+    gw = gateway.Gateway(("127.0.0.1", 0), rpc, index, rate=1000, burst=1000, send_rate=1000)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d" % gw.server_address[1]
+
+    def call(method, params=None):
+        body = _json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.headers["Access-Control-Allow-Origin"] == "*"
+            return _json.loads(resp.read())
+
+    try:
+        for admin in ("tachyoncoin_generate", "tachyoncoin_faucet", "tachyoncoin_getBridgeInfo"):
+            assert call(admin)["error"]["message"] == "method not allowed"
+        assert "tachyoncoin_generate" not in seen and "tachyoncoin_faucet" not in seen
+        regtest_form = "rtch1" + friend.address[4:]
+        assert call("tachyoncoin_getAccount", {"address": regtest_form})["result"]["address"] == friend.address
+        assert call("tachyoncoin_getAccount", {"address": "tch1nothex"})["error"]["message"] == "bad address"
+        hist = call("gateway_getHistory", {"address": friend.address})["result"]
+        assert hist["count"] == 1 and hist["txs"][0]["sender"] == payer.address
+        assert call("tachyoncoin_sendTransaction", {"tx": "00" * 40})["error"]["message"].startswith("only signed")
+        raw, _ = payer.sign_transfer(friend.address, 5, 4, 0, "tachyoncoin-regtest")
+        assert call("tachyoncoin_sendTransaction", {"tx": raw})["result"] == {"method": "tachyoncoin_sendTransaction"}
+        # Soft-receipt methods are forwarded with validated params; bad input never reaches the node.
+        assert call("tachyoncoin_getTxStatus", {"hash": "AB" * 32})["result"] == {"method": "tachyoncoin_getTxStatus"}
+        assert call("tachyoncoin_getTxStatus", {"hash": "xyz"})["error"]["message"].startswith("hash must be")
+        assert call("tachyoncoin_getTxStatuses", {"hashes": ["ab" * 32] * 3})["result"] == {"method": "tachyoncoin_getTxStatuses"}
+        assert "error" in call("tachyoncoin_getTxStatuses", {"hashes": ["ab" * 32] * 51})
+        assert "error" in call("tachyoncoin_getTxStatuses", {"hashes": []})
+        assert call("tachyoncoin_getPendingTransactions", {"address": friend.address})["result"] == {"method": "tachyoncoin_getPendingTransactions"}
+        assert call("tachyoncoin_getMempoolInfo")["result"] == {"method": "tachyoncoin_getMempoolInfo"}
+        assert call("gateway_txStatus", {"hash": "ab" * 32})["result"] == {"method": "tachyoncoin_getTxStatus"}
+        assert call("gateway_txStatus", {"txid": "ab" * 32})["result"] == {"method": "tachyoncoin_getTxStatus"}
+        assert "error" in call("gateway_txStatus", {"hash": "zz"})
+        assert call("gateway_pendingByAddress", {"address": friend.address})["result"] == {"method": "tachyoncoin_getPendingTransactions"}
+        assert "error" in call("gateway_pendingByAddress", {"address": "nope"})
+        assert call("tachyoncoin_getNetworkStats", {"window": 500})["result"] == {"method": "tachyoncoin_getNetworkStats"}
+        assert "error" in call("tachyoncoin_getNetworkStats", {"window": "x"})
+        for local_only in ("tachyoncoin_getPeerInfo", "tachyoncoin_getNetworkInfo"):
+            assert call(local_only)["error"]["message"] == "method not allowed"
+        hist = call("gateway_getHistory", {"address": friend.address})["result"]
+        assert hist["txs"][0]["state"] == "confirmed" and hist["txs"][0]["confirmations"] == 1
+        assert hist["pending"] == []
+        costly = gateway.Bucket(rate=0.001, burst=6)
+        assert costly.take("y", 6.0) and not costly.take("y", 1.0)
+        bucket = gateway.Bucket(rate=0.001, burst=2)
+        assert bucket.take("x") and bucket.take("x") and not bucket.take("x")
+    finally:
+        gw.shutdown()
+        node.shutdown()
+
+
+def _quiet_bridge(name):
+    data = Path("/tmp/" + name)
+    data.mkdir(parents=True, exist_ok=True)
+    for child in data.iterdir():
+        if child.is_file():
+            child.unlink()
+    bridge = Bridge(data)
+    bridge._stop.set()
+    return data, bridge
+
+
+def test_hashrate_is_measured_and_zero_when_stopped():
+    _, bridge = _quiet_bridge("tachyon-ui-rate")
+    try:
+        with bridge._mu:
+            bridge.live_ok = True
+            bridge.live = {"chain_id": "t", "height": 1, "bits": "1d00ffff", "blocks": [], "activity": [],
+                           "wallet": {"address": bridge.wallet.address, "balance_base": "0"}}
+            bridge.hash_supported = True
+            bridge._hash_samples.clear()
+            bridge._hash_samples.extend([(100.0, 1_000), (102.0, 2_001_000)])
+            bridge.mining_live = True
+        state = bridge.state()
+        assert state["mining"] is True
+        assert abs(state["hashrate"] - 1_000_000.0) < 1.0
+        assert state["hashrate_measured"] is True
+        with bridge._mu:
+            bridge.mining_live = False
+        state = bridge.state()
+        assert state["mining"] is False
+        assert state["hashrate"] == 0.0
+    finally:
+        bridge.close()
+
+
+def test_stop_works_offline_and_launch_autostarts():
+    data, bridge = _quiet_bridge("tachyon-ui-persist")
+    try:
+        with bridge._mu:
+            bridge.live_ok = False
+            bridge.mining_live = True
+        assert bridge.set_mining(False)["mining"] is False
+        assert bridge.mining_live is False
+        assert not (data / "mining.json").exists()
+    finally:
+        bridge.close()
+    (data / "setup.json").write_text('{"complete": true, "network": "regtest", "threads": 1, "intensity": 80}\n')
+    again = Bridge(data)
+    again._stop.set()
+    try:
+        # a dev node already running on this computer may have started it already, which is also correct
+        assert again._autostart_pending is True or again.mining_live is True
+    finally:
+        again.close()
+
+
+def test_old_node_without_counter_shows_no_made_up_rate():
+    import proxy as proxy_module
+    _, bridge = _quiet_bridge("tachyon-ui-oldnode")
+    real = proxy_module.rpc_call
+
+    def fake(url, method, params=None, timeout=3.0):
+        raise RuntimeError("unknown method")
+
+    try:
+        proxy_module.rpc_call = fake
+        for thread in bridge._threads:
+            thread.join(timeout=3)
+        with bridge._mu:
+            bridge.live_ok = True
+            bridge.rpc_url = "http://127.0.0.1:1"
+            bridge.live = {"chain_id": "t", "height": 1, "bits": "1d00ffff", "blocks": [], "activity": [],
+                           "wallet": {"address": bridge.wallet.address, "balance_base": "0"}}
+            bridge.mining_live = True
+            bridge.hash_supported = None
+        bridge._stop.clear()
+        sampler = threading.Thread(target=bridge._sample_hashes, daemon=True)
+        sampler.start()
+        for _ in range(40):
+            if bridge.hash_supported is False:
+                break
+            threading.Event().wait(0.05)
+        bridge._stop.set()
+        state = bridge.state()
+        assert state["hash_supported"] is False
+        assert state["hashrate"] == 0.0
+        assert state["hashrate_measured"] is False
+    finally:
+        proxy_module.rpc_call = real
+        bridge._stop.set()
+        bridge.close()

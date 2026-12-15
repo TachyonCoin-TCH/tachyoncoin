@@ -1,0 +1,118 @@
+#include "tachyoncoin/node.hpp"
+
+#include <fstream>
+#include <iostream>
+
+namespace {
+
+void usage() {
+    std::cerr << "usage: tachyoncoin-wallet <keygen|balance|faucet|transfer|withdraw|fees|prove|bridge> [options]\n";
+}
+
+std::string flag(int argc, char** argv, const std::string& name) {
+    for (int i = 1; i < argc - 1; ++i)
+        if (argv[i] == name) return argv[i + 1];
+    return "";
+}
+
+nlohmann::json load_id(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot read " + path);
+    return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), {}));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        usage();
+        return 2;
+    }
+    std::string cmd = argv[1];
+    try {
+        if (cmd == "keygen") {
+            auto out = flag(argc, argv, "--out");
+            if (out.empty()) throw std::runtime_error("--out is required");
+            auto key = tachyoncoin::Keypair::generate();
+            nlohmann::json id = {{"secret_hex", tachyoncoin::hex_encode(key.secret.data(), 32)},
+                                 {"public_hex", tachyoncoin::hex_encode(key.public_key)},
+                                 {"address", key.address()}};
+            std::ofstream file(out);
+            file << id.dump(2) << "\n";
+            std::cout << id.dump(2) << "\n";
+            return 0;
+        }
+        auto rpc = flag(argc, argv, "--rpc");
+        if (cmd == "fees") {
+            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_getFeeSchedule", nlohmann::json::object()).dump(2) << "\n";
+            return 0;
+        }
+        if (cmd == "bridge") {
+            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_getBridgeInfo", nlohmann::json::object()).dump(2) << "\n";
+            return 0;
+        }
+        if (cmd == "balance") {
+            auto id = load_id(flag(argc, argv, "--wallet"));
+            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_getAccount", {{"address", id["address"]}}).dump(2) << "\n";
+            return 0;
+        }
+        if (cmd == "faucet") {
+            auto id = load_id(flag(argc, argv, "--wallet"));
+            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_faucet", {{"address", id["address"]}, {"amount", flag(argc, argv, "--amount")}})
+                             .dump(2)
+                      << "\n";
+            return 0;
+        }
+        if (cmd == "transfer" || cmd == "withdraw") {
+            auto id = load_id(flag(argc, argv, "--wallet"));
+            auto key = tachyoncoin::Keypair::from_secret_hex(id["secret_hex"].get<std::string>());
+            auto acct = tachyoncoin::l2_call(rpc, "tachyoncoin_getAccount", {{"address", id["address"]}});
+            auto fees = tachyoncoin::l2_call(rpc, "tachyoncoin_getFeeSchedule", nlohmann::json::object());
+            auto head = tachyoncoin::l2_call(rpc, "tachyoncoin_getChainHead", nlohmann::json::object());
+            uint64_t fee = std::stoull(fees["min_fee"].get<std::string>());
+            uint64_t amount = tachyoncoin::parse_decimal_amount(flag(argc, argv, "--amount"));
+            tachyoncoin::Transaction tx;
+            if (cmd == "transfer") {
+                tx = tachyoncoin::Transaction::transfer(key.public_key, tachyoncoin::decode_address(flag(argc, argv, "--to")), amount, fee,
+                                                      acct["nonce"].get<uint64_t>(), head.value("chain_id", "tachyoncoin-dev"));
+            } else {
+                tx = tachyoncoin::Transaction::withdraw(key.public_key, amount, fee, acct["nonce"].get<uint64_t>(),
+                                                      head.value("chain_id", "tachyoncoin-dev"), flag(argc, argv, "--btc-address"));
+            }
+            tx.sign(key);
+            auto raw = tx.to_bytes();
+            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_sendTransaction", {{"tx", tachyoncoin::hex_encode(raw.data(), raw.size())}}).dump(2)
+                      << "\n";
+            return 0;
+        }
+        if (cmd == "prove") {
+            auto proof = tachyoncoin::l2_call(rpc, "tachyoncoin_getMerkleProof", {{"address", flag(argc, argv, "--address")}});
+            tachyoncoin::BitcoinRpc btc(flag(argc, argv, "--btc-rpc"), flag(argc, argv, "--btc-user"), flag(argc, argv, "--btc-password"));
+            tachyoncoin::MerkleProof merkle;
+            merkle.address = tachyoncoin::decode_address(proof["address"].get<std::string>());
+            merkle.balance = std::stoull(proof["anchored_balance"].get<std::string>());
+            merkle.xsat = std::stoull(proof.value("anchored_xsat", "0"));
+            merkle.nonce = proof["anchored_nonce"].get<uint64_t>();
+            merkle.leaf = tachyoncoin::parse_hash(proof["leaf"].get<std::string>());
+            merkle.root = tachyoncoin::parse_hash(proof["state_root"].get<std::string>());
+            for (size_t i = 0; i < proof["siblings"].size() && i < merkle.siblings.size(); ++i)
+                merkle.siblings[i] = tachyoncoin::parse_hash(proof["siblings"][i].get<std::string>());
+            if (!merkle.verify()) throw std::runtime_error("Merkle branch does not match the claimed state root");
+            auto tip = btc.block_count();
+            auto scanned = tachyoncoin::scan_range(btc, 0, tip, "");
+            auto batch_hash = tachyoncoin::parse_hash(proof["batch_hash"].get<std::string>());
+            bool found = false;
+            for (const auto& a : std::get<0>(scanned)) {
+                if (a.commitment.state_root == merkle.root && a.commitment.batch_hash == batch_hash) found = true;
+            }
+            if (!found) throw std::runtime_error("the state root is not in a TachyonCoin OP_RETURN");
+            std::cout << proof.dump(2) << "\n";
+            return 0;
+        }
+        usage();
+        return 2;
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+}

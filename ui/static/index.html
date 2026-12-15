@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <title>TachyonCoin</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%23000' width='32' height='32'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='%2339ff14' font-size='16' font-family='monospace'%3ET%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="screen">
+    <canvas id="rain" aria-hidden="true"></canvas>
+    <header class="titlebar">
+      <span>SYSTEM STATUS</span>
+      <span class="chip" id="modeChip">LINK</span>
+    </header>
+    <div class="stage">
+      <section class="panel" id="panel">
+        <div id="wizard" hidden>
+          <p class="step" id="stepLabel">1 / 4</p>
+          <div id="step-wallet">
+            <p class="panel-lead" id="walletLead">THIS WALLET</p>
+            <p class="panel-addr" id="wizardAddr"></p>
+            <div class="row">
+              <button type="button" class="mini" id="wizardCopy">COPY</button>
+              <button type="button" class="mini" id="wizardNew">NEW KEY</button>
+              <button type="button" class="mini" id="wizardImportBtn">IMPORT</button>
+            </div>
+            <img id="wizardQr" class="qr" alt="QR code of the wallet address" hidden>
+            <p class="warn">Save the key file. Without it, the TCH at this address cannot be spent.</p>
+            <a class="mini link" id="backup" href="/api/wallet/export">DOWNLOAD KEY</a>
+            <form id="importForm" hidden>
+              <label for="secret">SECRET HEX OR KEY FILE TEXT</label>
+              <textarea id="secret" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+              <button type="submit" class="mini">LOAD KEY</button>
+              <p class="form-error" id="importError"></p>
+            </form>
+          </div>
+          <div id="step-network" hidden>
+            <p class="panel-lead">NETWORK</p>
+            <div class="nets" id="nets">
+              <button type="button" data-net="testnet" class="mini on">TESTNET</button>
+              <button type="button" data-net="regtest" class="mini">REGTEST</button>
+              <button type="button" data-net="mainnet" class="mini">MAINNET</button>
+            </div>
+            <p class="warn" id="netNote">Testnet is practice. Mainnet is the real chain.</p>
+          </div>
+          <div id="step-payout" hidden>
+            <p class="panel-lead">PAYOUT</p>
+            <p class="panel-copy">Block subsidy pays this wallet. Nothing else to set.</p>
+            <p class="panel-addr" id="payoutAddr"></p>
+          </div>
+          <div id="step-ready" hidden>
+            <p class="panel-lead" id="readyLead">READY</p>
+            <p class="panel-copy" id="readyCopy"></p>
+            <p class="command" id="readyCmd"></p>
+            <button type="button" class="mini" id="startNode" hidden>START NODE</button>
+            <p class="form-error" id="nodeError"></p>
+          </div>
+          <button type="button" class="texty" id="wizardBack">BACK</button>
+        </div>
+        <div id="statusBlock">
+          <p class="status-line" id="statusLine">NODE: ....</p>
+          <p class="hashrate" id="hashrate" hidden>0 H/s</p>
+          <p class="status-sub" id="statusSub"></p>
+          <p class="command" id="offlineCmd" hidden></p>
+          <button type="button" class="mini" id="startNodeIdle" hidden>START NODE</button>
+          <p class="form-error" id="idleError"></p>
+        </div>
+      </section>
+      <div class="labels" aria-hidden="true">
+        <span>BALANCE</span>
+        <span>ASSET</span>
+        <span>TYPE</span>
+        <span>AMOUNT</span>
+      </div>
+      <div class="readout">
+        <span class="balance" id="balance">0</span>
+        <span class="unit">TCH</span>
+      </div>
+      <p class="frac" id="fracLine" hidden></p>
+      <div class="mine-actions">
+        <button type="button" class="go" id="mineBtn">START MINING</button>
+        <button type="button" class="go stop" id="stopBtn" hidden>STOP MINING</button>
+      </div>
+      <p class="hint">M START / STOP · C COPY</p>
+      <div class="controls" id="controls">
+        <label>THREADS
+          <select id="threads"></select>
+        </label>
+        <label class="slider">INTENSITY
+          <input id="intensity" type="range" min="1" max="100" value="80">
+          <span id="intensityVal">80</span>
+        </label>
+        <p id="eta">ETA —</p>
+        <p id="session">SESSION 0 TCH</p>
+      </div>
+      <p class="fine">The node hashes on one core. Threads set how many blocks to seal each round.</p>
+      <ol class="found" id="found"></ol>
+      <details class="wallet">
+        <summary>WALLET</summary>
+        <p class="full-addr" id="fullAddr"></p>
+        <div class="row">
+          <button type="button" class="mini" id="copyBtn">COPY</button>
+          <button type="button" class="mini" id="showQr">QR</button>
+          <a class="mini link" href="/api/wallet/export">DOWNLOAD KEY</a>
+        </div>
+        <img id="qr" class="qr" alt="QR code of the wallet address" hidden>
+        <span class="copied" id="copied">Copied!</span>
+        <form id="sendForm">
+          <p class="panel-lead dark">SEND</p>
+          <label for="sendTo">TO</label>
+          <input id="sendTo" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="tch1">
+          <label for="sendAmt">AMOUNT</label>
+          <input id="sendAmt" inputmode="decimal" autocomplete="off" placeholder="0.00">
+          <p class="fee" id="feeLine">FEE —</p>
+          <p class="form-error" id="formError"></p>
+          <button type="submit" class="mini">REVIEW</button>
+        </form>
+        <div id="confirm" hidden>
+          <p class="panel-lead dark">CONFIRM SEND</p>
+          <p id="confirmAmt"></p>
+          <p class="panel-addr" id="confirmTo"></p>
+          <p id="confirmFee"></p>
+          <div class="row">
+            <button type="button" class="mini" id="confirmYes">YES</button>
+            <button type="button" class="mini" id="confirmNo">NO</button>
+          </div>
+          <p id="sentLine"></p>
+        </div>
+      </details>
+    </div>
+    <div class="fx" aria-hidden="true"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

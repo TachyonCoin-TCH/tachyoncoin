@@ -1,0 +1,41 @@
+#pragma once
+
+#include "tachyoncoin/common.hpp"
+
+#include <optional>
+
+namespace tachyoncoin {
+
+class Store {
+public:
+    explicit Store(const std::string& path);
+    ~Store();
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+    std::optional<uint64_t> tip() const;
+    std::optional<std::vector<uint8_t>> get_block(uint64_t height) const;
+    void commit_block(uint64_t height, const std::vector<uint8_t>& bytes, const std::vector<Hash>& drop_mempool);
+    void put_batch(uint64_t number, const std::vector<uint8_t>& bytes);
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> batches() const;
+    void put_payout(const Hash& tx_hash, const std::string& btc_txid);
+    std::vector<std::pair<Hash, std::string>> payouts() const;
+    void put_mempool(const Hash& hash, const std::vector<uint8_t>& bytes);
+    void delete_mempool(const Hash& hash);
+    std::vector<std::vector<uint8_t>> mempool() const;
+
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
+class BlobStore {
+public:
+    explicit BlobStore(std::string dir);
+    Hash put(const std::vector<uint8_t>& bytes);
+    std::vector<uint8_t> get(const Hash& commitment) const;
+
+private:
+    std::string dir_;
+};
+
+}  // namespace tachyoncoin

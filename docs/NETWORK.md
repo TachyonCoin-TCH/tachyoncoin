@@ -1,0 +1,112 @@
+# TachyonCoin networking (P2P protocol v2)
+
+Relay layer only. Nothing here changes block validity, proof of work, rewards, the fork height
+(6048, already active on mainnet), the checkpoint (5094) or difficulty. Old nodes (protocol v1) keep working with new nodes.
+
+## What a node does
+- **Transaction relay.** A tx accepted into the mempool (from RPC, the gateway or a peer) is announced
+  to every peer. v2 peers get a "txinv" (hashes) and fetch with "gettx"; v1 peers get the raw "tx"
+  pushed. Every tx is fully validated (signature, fee, chain id, nonce window) before it is added or
+  relayed. Per-peer seen-sets stop loops; per-peer token buckets rate-limit "tx" and "txinv".
+- **Retries.** A "gettx" that is not answered in 10 s is retried from another peer that announced the
+  same hash. Txs submitted to this node are re-announced with backoff (60 s, doubling to 30 min); relayed
+  txs every 10 min (doubling to 1 h), until mined or expired (72 h).
+- **Mempool sync on connect.** A new peer gets the whole mempool announced (up to 5000 hashes; v1 peers
+  get up to 200 raw txs), so a node that joins late still learns pending payments.
+- **Blocks.** New tips are announced at once. v1 peers are offered the next 64 blocks after their
+  estimated height. Sync pages through getblocks 64 blocks at a time; an orphan block triggers a re-scan
+  from max-reorg-depth (100) below the tip.
+- **Reorgs.** Txs from disconnected blocks return to the mempool if still valid. A pending tx whose
+  nonce was used by a different confirmed tx is dropped and reported as "conflicted".
+- **Peers.** Seeds come from: the built-in list (mainnet: the public seed listed in src/network.cpp), seednode = [...] in the
+  config, <datadir>/seeds.txt (one HOST:PORT per line), --seednode HOST:PORT, TACHYON_SEEDS=H:P,H:P, and
+  DNS seeds (dnsseed = [...], --dnsseed, TACHYON_DNS_SEEDS; every A record is used).
+  TACHYON_NO_DEFAULT_SEEDS=1 or --no-default-seeds skips the built-in list. Nodes exchange addresses
+  (getaddr/addr, IPv4 literals only, at most 64 per message, private addresses only between private
+  peers) and tell each other their listening port ("hello2"). The address book is saved to
+  <datadir>/peers.json. Target 8 outbound peers; seeds retry every 5-60 s, other addresses back off up to
+  1 h. A node that dials itself (own public IP in the seed list) notices and stops.
+- **Ban score.** Invalid txs (+10), invalid blocks (+10), malformed messages (+20), floods (+5). 100
+  points bans the IP for 24 h. Points decay by 1 per minute.
+
+## Adding seeds
+Extra seeds only help if they are always-on public nodes with TCP 9733 reachable from the internet.
+Add one line per seed to ~/.tachyoncoin/seeds.txt (or SEEDS.txt in the miner package), or add it to
+default_seed_nodes() in src/network.cpp for the next release.
+
+## RPC methods (new)
+Wallet-facing gateway names (same answers as the node methods below):
+- gateway_txStatus  params {"hash": "<64 hex>"} (also accepts "tx", "txid" or "id")  = tachyoncoin_getTxStatus
+- gateway_pendingByAddress  params {"address": "tch1...", "limit": 1-50}  = tachyoncoin_getPendingTransactions
+  (merchants: unconfirmed payments to or from an address, each with its soft-receipt state)
+
+Public through the gateway (rate-limited like other reads):
+
+tachyoncoin_getTxStatus  params {"hash": "<64 hex>"}
+  -> {"hash", "state": "unknown"|"mempool"|"conflicted"|"confirmed", "peers_seen": int,
+      "first_seen": ms-epoch|null, "local": bool, "confirmations": int, "block_height": int|null,
+      "block_hash": hex|null, "conflicts_with": [hex], "tip_height": int, "label": str,
+      "in_mempool": bool (only when conflicted), "rejected_reason": str (only when known rejected)}
+
+tachyoncoin_getTxStatuses  params {"hashes": [up to 50]}  -> {"statuses": [same as above], "tip_height"}
+
+tachyoncoin_getPendingTransactions  params {"address": "tch1...", "limit": 1-50}
+  -> {"address", "count", "tip_height", "txs": [getTxStatus fields + kind, sender, receiver, amount, fee, nonce]}
+
+tachyoncoin_getMempoolInfo -> {"size", "max_size", "local", "conflict_slots", "expiry_hours"}
+
+tachyoncoin_getNetworkStats  params {"window": 1-144, default 30}
+  -> {"height", "tip_hash", "tip_time_ms", "bits" (hex), "difficulty" (relative to the pow limit, 1.0 =
+      easiest), "expected_hashes_per_block", "target_spacing_secs", "retarget_interval",
+      "next_retarget_height", "window_blocks", "avg_block_time_secs"|null, "est_hashrate_hps"|null,
+      "mempool", "peers", "inbound", "outbound"}
+  Hashrate = total work of the last window blocks / time between them. It is an estimate.
+
+gateway_getHistory now adds "state": "confirmed" and "confirmations" to each item, and a "pending"
+list (getPendingTransactions items) for the address.
+
+Local only (127.0.0.1, lists peer IPs; not in the gateway):
+tachyoncoin_getPeerInfo -> {"count", "peers": [{"id", "addr", "inbound", "version", "relay", "ready",
+  "listen_port", "ban_score", "connected_ms", "txs_received", "blocks_received"}]}
+tachyoncoin_getNetworkInfo -> {"p2p", "protocol_version", "listen", "inbound", "outbound",
+  "known_addresses", "banned", "tx_requests_in_flight", "seeds", "height", "mempool"}
+bash ui/net-status.sh prints both in plain words.
+
+
+## Block body check and mutated blocks (Merkle hardening, December 2026)
+
+No consensus change: the fork height (6048), the checkpoint, proof of work and the block and
+transaction formats are untouched. Every block that was valid before is still valid, and every
+block that was invalid is still invalid.
+
+The problem it closes. A block's hash covers the header, and the header holds the tx root, not the
+transactions. So two blocks with different transaction lists can share one hash. The Merkle tree
+repeats the last hash of an odd-sized level, so repeating the last transaction(s) of a block
+gives the same root (the Bitcoin CVE-2012-2459 shape). A node must therefore never treat "this
+hash is bad" as a fact about a block it was only handed a wrong body for.
+
+What changed:
+- merkle_root() can also report a mutated flag: two real (not padding) sibling hashes are equal at
+  some level. The root it returns is the same as before.
+- check_block_body() runs first on every block, before any other check: it computes the tx hashes,
+  the mutated flag and the root (the header-bound root from block 6048 on, the plain root before)
+  and rejects a mutated or mismatched body. A mutated block can never be valid anyway: the repeated
+  transaction fails its nonce.
+- Side-branch blocks (parent known, not the tip) used to be stored after only the proof-of-work check.
+  A mutated twin could take the hash slot, the real block would then be ignored as "known", and
+  the later reorg onto that branch failed. They now pass the body check before they are stored, so
+  everything held in memory matches its hash.
+- Nothing is remembered about a rejected body. There is no "invalid block" cache, and the real block
+  with the same hash is accepted when it arrives from anyone.
+- A peer that sends a block whose body does not match its header gets 10 ban points (the same price
+  as an invalid block; 100 bans the IP for 24 h, points decay 1 per minute). This is the new
+  "BadBody" verdict and is logged as "p2p block: ... mutated merkle tree" or "tx merkle root mismatch".
+  Blocks from honest peers never trigger it, and the orphan, clock-skew and deep-reorg cases still cost nothing.
+
+Not affected: a 64-byte transaction cannot be mistaken for an inner node. Transaction hashes start with
+"TACH.tx.v2" and cover far more than 64 bytes, inner nodes start with "TACH.merkle.v1", and no transaction
+can be 64 bytes long.
+
+Unchanged and deliberately left alone: the signature bytes of a transaction are not part of its hash,
+so a block's raw bytes can differ in signature bytes only while the hash stays the same. The block is
+still accepted or rejected on what the signature proves, and nothing is cached by hash.

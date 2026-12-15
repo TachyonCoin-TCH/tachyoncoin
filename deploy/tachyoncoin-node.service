@@ -1,0 +1,15 @@
+[Unit]
+Description=TachyonCoin node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tachyoncoin
+ExecStart=/usr/local/bin/tachyoncoin-node --config /etc/tachyoncoin/tachyoncoin.mainnet.conf --mine
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

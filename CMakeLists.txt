@@ -1,0 +1,91 @@
+cmake_minimum_required(VERSION 3.20)
+project(tachyoncoin LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(TACHYON_FUZZ "Build libFuzzer harnesses. Requires Clang." OFF)
+if(TACHYON_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "TACHYON_FUZZ=ON requires Clang. Reconfigure with -DCMAKE_CXX_COMPILER=clang++")
+    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+find_package(OpenSSL REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SODIUM REQUIRED libsodium)
+pkg_check_modules(SECP256K1 REQUIRED libsecp256k1)
+find_package(nlohmann_json 3.11 REQUIRED)
+find_package(CURL REQUIRED)
+find_library(LEVELDB_LIB leveldb REQUIRED)
+find_path(LEVELDB_INCLUDE leveldb/db.h REQUIRED)
+find_package(GTest REQUIRED)
+
+add_library(tachyoncoin
+    src/crypto.cpp
+    src/sha256_ni.cpp
+    src/network.cpp
+    src/p2p.cpp
+    src/pow.cpp
+    src/types.cpp
+    src/state.cpp
+    src/anchor.cpp
+    src/btc.cpp
+    src/store.cpp
+    src/node.cpp
+    src/demo.cpp
+)
+target_include_directories(tachyoncoin PUBLIC include ${SODIUM_INCLUDE_DIRS} ${SECP256K1_INCLUDE_DIRS} ${LEVELDB_INCLUDE})
+target_link_libraries(tachyoncoin PUBLIC OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
+    nlohmann_json::nlohmann_json CURL::libcurl ${LEVELDB_LIB} pthread)
+
+add_executable(tachyoncoin-node src/main_node.cpp)
+target_link_libraries(tachyoncoin-node PRIVATE tachyoncoin)
+
+add_executable(tachyoncoin-wallet src/main_wallet.cpp)
+target_link_libraries(tachyoncoin-wallet PRIVATE tachyoncoin)
+
+add_executable(tachyon-miner src/main_miner.cpp)
+target_link_libraries(tachyon-miner PRIVATE tachyoncoin)
+
+add_executable(tachyoncoin-demo src/main_demo.cpp)
+target_link_libraries(tachyoncoin-demo PRIVATE tachyoncoin)
+
+enable_testing()
+add_executable(tachyoncoin_tests tests/tachyoncoin_tests.cpp)
+target_compile_definitions(tachyoncoin_tests PRIVATE TACHYONCOIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(tachyoncoin_tests PRIVATE tachyoncoin GTest::gtest GTest::gtest_main)
+include(GoogleTest)
+gtest_discover_tests(tachyoncoin_tests DISCOVERY_TIMEOUT 60)
+
+add_executable(tachyoncoin-gen-corpus fuzz/gen_corpus.cpp)
+target_link_libraries(tachyoncoin-gen-corpus PRIVATE tachyoncoin)
+
+add_executable(tachyoncoin-bench bench/state_transition_bench.cpp)
+target_link_libraries(tachyoncoin-bench PRIVATE tachyoncoin)
+
+if(TACHYON_FUZZ)
+    foreach(fuzz_target
+            fuzz_tx_deserialize
+            fuzz_block_deserialize
+            fuzz_rpc_json
+            fuzz_merkle_proof
+            fuzz_tach_opreturn
+            fuzz_state_transition)
+        add_executable(${fuzz_target} fuzz/${fuzz_target}.cpp)
+        target_compile_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)
+        target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)
+        target_link_libraries(${fuzz_target} PRIVATE tachyoncoin)
+    endforeach()
+endif()
+
+# CRT wallet. Serves ui/ on 127.0.0.1 and does not build the node.
+add_custom_target(tachyoncoin-ui
+    COMMAND "${CMAKE_SOURCE_DIR}/ui/run.sh"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    USES_TERMINAL
+    COMMENT "TachyonCoin miner and wallet UI on 127.0.0.1:8080"
+)

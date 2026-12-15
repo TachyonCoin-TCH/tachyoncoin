@@ -1,0 +1,1390 @@
+#include "tachyoncoin/p2p.hpp"
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <thread>
+
+namespace tachyoncoin {
+namespace {
+
+uint32_t read_u32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+uint64_t read_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+bool write_all(int fd, const uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = ::send(fd, p + off, n - off, MSG_NOSIGNAL);
+        if (w <= 0) return false;
+        off += static_cast<size_t>(w);
+    }
+    return true;
+}
+bool read_all(int fd, uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = ::recv(fd, p + off, n - off, 0);
+        if (r <= 0) return false;
+        off += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+std::vector<uint8_t> frame(const std::array<uint8_t, 4>& magic, const char* cmd, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out(magic.begin(), magic.end());
+    for (int i = 0; i < 12; ++i) out.push_back(i < (int)std::strlen(cmd) ? static_cast<uint8_t>(cmd[i]) : 0);
+    append_u32(out, static_cast<uint32_t>(payload.size()));
+    Hash sum = sha256d(payload.data(), payload.size());
+    out.insert(out.end(), sum.begin(), sum.begin() + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+int64_t mono_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct Endpoint {
+    std::string host;
+    uint16_t port = 0;
+    std::string str() const { return host + ":" + std::to_string(port); }
+};
+
+std::optional<Endpoint> parse_endpoint(std::string_view text, uint16_t default_port) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r')) text.remove_suffix(1);
+    if (text.empty()) return std::nullopt;
+    auto colon = text.rfind(':');
+    Endpoint ep;
+    if (colon == std::string_view::npos) {
+        ep.host = std::string(text);
+        ep.port = default_port;
+    } else {
+        ep.host = std::string(text.substr(0, colon));
+        try {
+            int port = std::stoi(std::string(text.substr(colon + 1)));
+            if (port <= 0 || port > 65535) return std::nullopt;
+            ep.port = static_cast<uint16_t>(port);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    if (ep.host.empty() || ep.port == 0 || ep.host.size() > 253) return std::nullopt;
+    return ep;
+}
+
+int connect_endpoint(const Endpoint& ep) {
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(ep.host.c_str(), std::to_string(ep.port).c_str(), &hints, &res) != 0) return -1;
+    int fd = -1;
+    for (auto* it = res; it; it = it->ai_next) {
+        fd = ::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0) continue;
+        timeval tv{};
+        tv.tv_sec = 5;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (::connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        ::close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+// Every IPv4 address a DNS seed name resolves to.
+std::vector<std::string> resolve_all(const std::string& host) {
+    std::vector<std::string> out;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0) return out;
+    for (auto* it = res; it && out.size() < 64; it = it->ai_next) {
+        char ip[64];
+        auto* sin = reinterpret_cast<sockaddr_in*>(it->ai_addr);
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+            std::string s(ip);
+            if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+        }
+    }
+    freeaddrinfo(res);
+    return out;
+}
+
+std::string ip_of(const std::string& peer_name) {
+    auto colon = peer_name.rfind(':');
+    return colon == std::string::npos ? peer_name : peer_name.substr(0, colon);
+}
+
+// IPv4 literal -> host-order integer. Gossiped addresses must be literals (never hostnames).
+std::optional<uint32_t> ipv4_of(const std::string& host) {
+    in_addr a{};
+    if (inet_pton(AF_INET, host.c_str(), &a) != 1) return std::nullopt;
+    return ntohl(a.s_addr);
+}
+bool is_local_or_private(uint32_t ip) {
+    uint8_t a = ip >> 24, b = (ip >> 16) & 0xff;
+    return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+           (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127);
+}
+bool is_never_dialable(uint32_t ip) {
+    uint8_t a = ip >> 24;
+    return a == 0 || a >= 224;  // "this network", multicast, reserved, broadcast
+}
+
+}  // namespace
+
+struct P2pNode::Impl {
+    // Connection caps (C-1).
+    static constexpr int kMaxInbound = 64;
+    static constexpr int kMaxOutbound = 16;
+    static constexpr int kMaxPerIp = 4;
+    static constexpr int kMaxPerLoopback = 16;    // several local nodes on one machine (dev / tests)
+    static constexpr size_t kMaxKnown = 1024;      // address book cap (I-6)
+    static constexpr size_t kMaxAddrEntries = 64;  // entries honored per addr message (I-6)
+    static constexpr size_t kAddrReply = 32;
+    static constexpr int kIdleSeconds = 45;        // we keep sessions alive with getblocks every 15 s
+    static constexpr uint32_t kMaxTxInv = 1000;
+    static constexpr size_t kKnownPerPeer = 8000;
+    static constexpr size_t kRecentMax = 20000;
+    static constexpr size_t kMempoolSyncMax = 5000;
+    static constexpr size_t kV1PushMax = 200;
+    static constexpr size_t kMaxTxBytes = 100000;
+    static constexpr int kBanThreshold = 100;
+    static constexpr int64_t kBanMs = 24LL * 3600 * 1000;
+    static constexpr int kMaxDialing = 4;
+
+    struct Peer {
+        uint64_t id = 0;
+        int fd = -1;
+        std::string name;
+        std::string ip;
+        std::string dialed;  // endpoint id for outbound sessions
+        bool inbound = false;
+        int64_t connected_ms = 0;
+        std::atomic<uint32_t> version{0};
+        std::atomic<bool> ready{false};
+        std::atomic<bool> hello{false};
+        std::atomic<uint16_t> listen_port{0};
+        std::atomic<uint64_t> txs{0}, blocks{0};
+        std::atomic<uint64_t> est_height{0};  // v1 peers: best guess of their height (version + what they fetched)
+        std::mutex wmu;  // serializes writes and guards fd against close/reuse
+        std::mutex kmu;
+        std::set<Hash> known;
+        std::deque<Hash> known_order;
+        // session-thread-only state
+        std::atomic<int64_t> cursor{-1};  // getblocks pagination cursor
+        std::atomic<int64_t> cursor_ms{0};
+        int64_t last_orphan_ask = 0;
+        int64_t last_addr = 0;
+        int64_t last_getaddr_reply = 0;
+        double tx_tokens = 5000, inv_tokens = 10000;
+        int64_t tokens_ms = 0;
+        uint64_t dropped = 0;
+
+        bool knows(const Hash& h) {
+            std::lock_guard lock(kmu);
+            return known.count(h) != 0;
+        }
+        void remember(const Hash& h) {
+            std::lock_guard lock(kmu);
+            if (!known.insert(h).second) return;
+            known_order.push_back(h);
+            while (known_order.size() > kKnownPerPeer) {
+                known.erase(known_order.front());
+                known_order.pop_front();
+            }
+        }
+        void refill(int64_t now) {
+            if (tokens_ms == 0) tokens_ms = now;
+            double dt = static_cast<double>(now - tokens_ms) / 1000.0;
+            tokens_ms = now;
+            tx_tokens = std::min(5000.0, tx_tokens + dt * 50.0);
+            inv_tokens = std::min(10000.0, inv_tokens + dt * 500.0);
+        }
+    };
+    struct Addr {
+        Endpoint ep;
+        int64_t last_success = 0;  // wall-clock ms
+        int64_t next_try = 0;      // monotonic ms
+        int fails = 0;
+        bool configured = false;
+        bool self = false;
+    };
+    struct Score {
+        int score = 0;
+        int64_t updated = 0;       // wall ms
+        int64_t banned_until = 0;  // wall ms
+    };
+
+    P2pConfig cfg;
+    std::atomic<bool> stop{false};
+    int listen_fd = -1;
+    std::string bound;
+    mutable std::mutex mu;
+    std::map<uint64_t, std::shared_ptr<Peer>> peers;
+    uint64_t next_peer_id = 1;
+    std::set<std::string> connected;
+    std::map<std::string, Addr> addrs;
+    std::map<std::string, int> per_ip;
+    std::map<std::string, Score> scores;
+    std::vector<std::thread> threads;
+    std::atomic<int> inbound{0};
+    std::atomic<int> outbound{0};
+    std::atomic<int> dialing{0};
+    std::atomic<int> sessions{0};
+    uint64_t local_nonce = 0;
+    int64_t last_dns = 0;
+    std::atomic<bool> dirty{false};  // address book changed since the last save
+
+    std::mutex qmu;
+    std::condition_variable qcv;
+    std::deque<std::pair<Hash, uint64_t>> queue;
+    std::deque<uint64_t> sync_jobs;
+    std::atomic<bool> rebroadcast_now{false};
+
+    std::mutex rmu;
+    std::map<Hash, int64_t> recent_bad;
+    std::deque<Hash> recent_order;
+    // gettx requests in flight: who announced the hash, who we asked, when. A request that is not
+    // answered within kGetTxTimeoutMs is retried from another peer that announced the same hash.
+    struct Want {
+        int64_t requested_ms = 0;
+        int64_t created_ms = 0;
+        uint64_t asked = 0;
+        std::vector<uint64_t> announcers;
+        std::set<uint64_t> tried;
+    };
+    static constexpr int64_t kGetTxTimeoutMs = 10000;
+    static constexpr int64_t kWantGiveUpMs = 120000;
+    std::map<Hash, Want> inflight;
+    // Rebroadcast schedule with exponential backoff: hash -> (next due, current interval).
+    std::map<Hash, std::pair<int64_t, int64_t>> rebroadcast_plan;
+
+    Impl() {
+        std::random_device rd;
+        local_nonce = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ static_cast<uint64_t>(mono_ms());
+        if (local_nonce == 0) local_nonce = 1;
+    }
+
+    // ---------- bookkeeping ----------
+    void track(std::thread t) {
+        std::lock_guard lock(mu);
+        threads.push_back(std::move(t));
+    }
+    bool claim(const std::string& id) {
+        std::lock_guard lock(mu);
+        return connected.insert(id).second;
+    }
+    void release(const std::string& id) {
+        std::lock_guard lock(mu);
+        connected.erase(id);
+    }
+    bool reserve_ip(const std::string& ip) {
+        std::lock_guard lock(mu);
+        int cap = ip.rfind("127.", 0) == 0 ? kMaxPerLoopback : kMaxPerIp;
+        if (per_ip[ip] >= cap) return false;
+        ++per_ip[ip];
+        return true;
+    }
+    void release_ip(const std::string& ip) {
+        std::lock_guard lock(mu);
+        auto it = per_ip.find(ip);
+        if (it != per_ip.end() && --it->second <= 0) per_ip.erase(it);
+    }
+    bool banned_locked(const std::string& ip) const {
+        auto it = scores.find(ip);
+        return it != scores.end() && it->second.banned_until > static_cast<int64_t>(now_ms());
+    }
+    bool banned(const std::string& ip) const {
+        std::lock_guard lock(mu);
+        return banned_locked(ip);
+    }
+    int score_of_locked(const std::string& ip) const {
+        auto it = scores.find(ip);
+        return it == scores.end() ? 0 : it->second.score;
+    }
+    // Basic ban scoring: points decay 1 per minute; reaching 100 bans the IP for 24 h.
+    void misbehave(const std::shared_ptr<Peer>& p, int points, const std::string& why) {
+        bool ban = false;
+        {
+            std::lock_guard lock(mu);
+            auto& s = scores[p->ip];
+            int64_t now = static_cast<int64_t>(now_ms());
+            if (s.updated) s.score = std::max<int64_t>(0, s.score - (now - s.updated) / 60000);
+            s.updated = now;
+            s.score += points;
+            if (s.score >= kBanThreshold && s.banned_until <= now) {
+                s.banned_until = now + kBanMs;
+                ban = true;
+                dirty = true;
+            }
+        }
+        if (ban) {
+            log_line("warn", "p2p: banned " + p->ip + " for 24h (" + why + ")");
+            std::lock_guard w(p->wmu);
+            if (p->fd >= 0) ::shutdown(p->fd, SHUT_RDWR);
+        }
+    }
+    bool send(const std::shared_ptr<Peer>& p, const char* cmd, const std::vector<uint8_t>& payload) {
+        auto bytes = frame(cfg.magic, cmd, payload);
+        std::lock_guard lock(p->wmu);
+        if (p->fd < 0) return false;
+        return write_all(p->fd, bytes.data(), bytes.size());
+    }
+    std::vector<std::shared_ptr<Peer>> ready_peers() const {
+        std::vector<std::shared_ptr<Peer>> out;
+        std::lock_guard lock(mu);
+        for (const auto& [id, p] : peers)
+            if (p->ready.load()) out.push_back(p);
+        return out;
+    }
+    bool is_recent_bad(const Hash& h) {
+        std::lock_guard lock(rmu);
+        return recent_bad.count(h) != 0;
+    }
+    void mark_bad(const Hash& h) {
+        std::lock_guard lock(rmu);
+        if (recent_bad.emplace(h, mono_ms()).second) recent_order.push_back(h);
+        while (recent_order.size() > kRecentMax) {
+            recent_bad.erase(recent_order.front());
+            recent_order.pop_front();
+        }
+    }
+    // Record that 'peer' announced h. Returns true if we should ask this peer for it now.
+    bool claim_inflight(const Hash& h, uint64_t peer) {
+        std::lock_guard lock(rmu);
+        int64_t now = mono_ms();
+        auto it = inflight.find(h);
+        if (it == inflight.end()) {
+            if (inflight.size() >= 50000) {
+                for (auto i = inflight.begin(); i != inflight.end();)
+                    i = (now - i->second.created_ms >= kWantGiveUpMs) ? inflight.erase(i) : std::next(i);
+                if (inflight.size() >= 50000) return false;
+            }
+            Want w;
+            w.created_ms = now;
+            w.requested_ms = now;
+            w.asked = peer;
+            w.announcers.push_back(peer);
+            w.tried.insert(peer);
+            inflight.emplace(h, std::move(w));
+            return true;
+        }
+        Want& w = it->second;
+        if (w.announcers.size() < 16 && std::find(w.announcers.begin(), w.announcers.end(), peer) == w.announcers.end())
+            w.announcers.push_back(peer);
+        if (now - w.requested_ms < kGetTxTimeoutMs || w.tried.count(peer)) return false;
+        w.requested_ms = now;
+        w.asked = peer;
+        w.tried.insert(peer);
+        return true;
+    }
+
+    // Retry timed-out gettx requests from another announcer that is still connected.
+    void retry_wants() {
+        int64_t now = mono_ms();
+        std::vector<std::pair<Hash, uint64_t>> asks;
+        std::set<uint64_t> live;
+        {
+            std::lock_guard lock(mu);
+            for (const auto& [id, p] : peers)
+                if (p->ready.load()) live.insert(id);
+        }
+        std::vector<Hash> stale;
+        {
+            std::lock_guard lock(rmu);
+            for (auto& [h, w] : inflight) {
+                if (now - w.requested_ms < kGetTxTimeoutMs) continue;
+                if (now - w.created_ms > kWantGiveUpMs) {
+                    stale.push_back(h);
+                    continue;
+                }
+                uint64_t next = 0;
+                for (uint64_t a : w.announcers)
+                    if (!w.tried.count(a) && live.count(a)) {
+                        next = a;
+                        break;
+                    }
+                if (!next) {
+                    // Everyone was tried once: start another round with any live announcer.
+                    for (uint64_t a : w.announcers)
+                        if (live.count(a) && a != w.asked) {
+                            next = a;
+                            w.tried.clear();
+                            break;
+                        }
+                }
+                if (!next) continue;
+                w.tried.insert(next);
+                w.asked = next;
+                w.requested_ms = now;
+                asks.emplace_back(h, next);
+            }
+            for (const auto& h : stale) inflight.erase(h);
+        }
+        for (const auto& [h, peer_id] : asks) {
+            if (cfg.have_tx && cfg.have_tx(h)) {
+                done_inflight(h);
+                continue;
+            }
+            std::shared_ptr<Peer> p;
+            {
+                std::lock_guard lock(mu);
+                auto it = peers.find(peer_id);
+                if (it != peers.end()) p = it->second;
+            }
+            if (p) send_hash_list(p, "gettx", {h}, 1);
+        }
+    }
+
+    size_t inflight_count() {
+        std::lock_guard lock(rmu);
+        return inflight.size();
+    }
+    void done_inflight(const Hash& h) {
+        std::lock_guard lock(rmu);
+        inflight.erase(h);
+    }
+
+    // ---------- address book ----------
+    int64_t backoff_ms(const Addr& a) const {
+        int f = std::min(a.fails, a.configured ? 4 : 7);
+        int64_t base = a.configured ? 5000 : 30000;
+        int64_t cap = a.configured ? 60000 : 3600000;
+        return std::min<int64_t>(base << f, cap);
+    }
+    void add_addr_locked(const Endpoint& ep, bool configured) {
+        std::string id = ep.str();
+        auto it = addrs.find(id);
+        if (it != addrs.end()) {
+            if (configured) it->second.configured = true;
+            return;
+        }
+        if (addrs.size() >= kMaxKnown) {
+            // Evict the worst gossiped entry: never succeeded, most failures.
+            auto worst = addrs.end();
+            for (auto i = addrs.begin(); i != addrs.end(); ++i) {
+                if (i->second.configured || i->second.last_success) continue;
+                if (worst == addrs.end() || i->second.fails > worst->second.fails) worst = i;
+            }
+            if (worst == addrs.end()) return;
+            addrs.erase(worst);
+        }
+        Addr a;
+        a.ep = ep;
+        a.configured = configured;
+        addrs.emplace(id, a);
+        dirty = true;
+    }
+    void add_addr(const Endpoint& ep, bool configured) {
+        std::lock_guard lock(mu);
+        add_addr_locked(ep, configured);
+    }
+    void dial_failed(const std::string& id) {
+        std::lock_guard lock(mu);
+        auto it = addrs.find(id);
+        if (it == addrs.end()) return;
+        ++it->second.fails;
+        it->second.next_try = mono_ms() + backoff_ms(it->second);
+    }
+    void dial_ok(const std::string& id) {
+        dirty = true;
+        std::lock_guard lock(mu);
+        auto it = addrs.find(id);
+        if (it == addrs.end()) return;
+        it->second.fails = 0;
+        it->second.last_success = static_cast<int64_t>(now_ms());
+    }
+    // A gossiped address is only accepted if it is an IPv4 literal that can be dialed.
+    // Private/loopback addresses are only taken from peers that are themselves private/loopback.
+    bool sane_gossip(const std::string& host, uint16_t port, const std::string& from_ip) const {
+        if (port == 0) return false;
+        auto ip = ipv4_of(host);
+        if (!ip || is_never_dialable(*ip)) return false;
+        if (is_local_or_private(*ip)) {
+            auto src = ipv4_of(from_ip);
+            if (!src || !is_local_or_private(*src)) return false;
+        }
+        return true;
+    }
+
+    void load_peers() {
+        if (cfg.peers_file.empty()) return;
+        std::ifstream in(cfg.peers_file);
+        if (!in) return;
+        try {
+            std::string text((std::istreambuf_iterator<char>(in)), {});
+            auto j = nlohmann::json::parse(text);
+            std::lock_guard lock(mu);
+            if (j.contains("peers") && j["peers"].is_array()) {
+                for (const auto& e : j["peers"]) {
+                    if (addrs.size() >= kMaxKnown) break;
+                    if (!e.is_object() || !e.contains("addr") || !e["addr"].is_string()) continue;
+                    auto ep = parse_endpoint(e["addr"].get<std::string>(), cfg.default_port);
+                    if (!ep || !ipv4_of(ep->host)) continue;
+                    add_addr_locked(*ep, false);
+                    auto& a = addrs[ep->str()];
+                    if (e.contains("last_success") && e["last_success"].is_number_integer()) a.last_success = e["last_success"].get<int64_t>();
+                    if (e.contains("fails") && e["fails"].is_number_integer()) a.fails = std::clamp(e["fails"].get<int>(), 0, 1000);
+                }
+            }
+            if (j.contains("banned") && j["banned"].is_array()) {
+                int64_t now = static_cast<int64_t>(now_ms());
+                for (const auto& e : j["banned"]) {
+                    if (!e.is_object() || !e.contains("ip") || !e["ip"].is_string() || !e.contains("until") || !e["until"].is_number_integer()) continue;
+                    int64_t until = e["until"].get<int64_t>();
+                    if (until > now && until < now + 2 * kBanMs && ipv4_of(e["ip"].get<std::string>()))
+                        scores[e["ip"].get<std::string>()].banned_until = until;
+                }
+            }
+        } catch (...) {
+            log_line("warn", "p2p: ignoring unreadable peers file " + cfg.peers_file);
+        }
+    }
+    void save_peers() {
+        if (cfg.peers_file.empty()) return;
+        nlohmann::json j = {{"version", 1}, {"peers", nlohmann::json::array()}, {"banned", nlohmann::json::array()}};
+        {
+            std::lock_guard lock(mu);
+            int64_t now = static_cast<int64_t>(now_ms());
+            for (const auto& [id, a] : addrs) {
+                if (a.self || !ipv4_of(a.ep.host)) continue;
+                if (!a.last_success && a.fails >= 10) continue;
+                j["peers"].push_back({{"addr", id}, {"last_success", a.last_success}, {"fails", a.fails}});
+            }
+            for (const auto& [ip, s] : scores)
+                if (s.banned_until > now) j["banned"].push_back({{"ip", ip}, {"until", s.banned_until}});
+        }
+        try {
+            std::string tmp = cfg.peers_file + ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::trunc);
+                if (!out) return;
+                out << j.dump(1) << "\n";
+            }
+            std::filesystem::rename(tmp, cfg.peers_file);
+        } catch (...) {
+        }
+    }
+
+    // ---------- sessions ----------
+    bool spawn_session(int fd, const std::string& peer_name, bool is_inbound, const std::string& dialed_id) {
+        auto p = std::make_shared<Peer>();
+        p->fd = fd;
+        p->name = peer_name;
+        p->ip = ip_of(peer_name);
+        p->inbound = is_inbound;
+        p->dialed = dialed_id;
+        p->connected_ms = static_cast<int64_t>(now_ms());
+        {
+            std::lock_guard lock(mu);
+            p->id = next_peer_id++;
+            peers[p->id] = p;
+        }
+        if (is_inbound) ++inbound; else ++outbound;
+        ++sessions;
+        auto cleanup = [this, p, is_inbound] {
+            {
+                std::lock_guard lock(mu);
+                peers.erase(p->id);
+            }
+            {
+                std::lock_guard w(p->wmu);
+                if (p->fd >= 0) ::close(p->fd);
+                p->fd = -1;
+            }
+            if (is_inbound) --inbound; else --outbound;
+            release_ip(p->ip);
+            release(p->name);
+            --sessions;
+        };
+        try {
+            std::thread([this, p, cleanup] {
+                try {
+                    session(p);
+                } catch (...) {
+                }
+                cleanup();
+            }).detach();
+            return true;
+        } catch (...) {
+            cleanup();
+            return false;
+        }
+    }
+
+    void ask_blocks(const std::shared_ptr<Peer>& p, uint64_t from) {
+        std::vector<uint8_t> ask;
+        append_u64(ask, from);
+        p->cursor = static_cast<int64_t>(from);
+        p->cursor_ms = mono_ms();
+        send(p, "getblocks", ask);
+    }
+
+    void send_hash_list(const std::shared_ptr<Peer>& p, const char* cmd, const std::vector<Hash>& hashes, size_t chunk) {
+        for (size_t i = 0; i < hashes.size(); i += chunk) {
+            size_t n = std::min(chunk, hashes.size() - i);
+            std::vector<uint8_t> out;
+            append_u32(out, static_cast<uint32_t>(n));
+            for (size_t k = 0; k < n; ++k) out.insert(out.end(), hashes[i + k].begin(), hashes[i + k].end());
+            if (!send(p, cmd, out)) return;
+        }
+    }
+
+    void handle_tx(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw) {
+        p->refill(mono_ms());
+        if (raw.size() > kMaxTxBytes) {
+            misbehave(p, 20, "oversized tx");
+            return;
+        }
+        if (p->tx_tokens < 1.0) {  // per-peer tx rate limit
+            if (++p->dropped % 100 == 0) misbehave(p, 5, "tx flood");
+            return;
+        }
+        p->tx_tokens -= 1.0;
+        ++p->txs;
+        if (!cfg.on_tx) return;
+        Hash h{};
+        TxVerdict v = TxVerdict::Invalid;
+        try {
+            v = cfg.on_tx(raw, p->id, h);
+        } catch (...) {
+            v = TxVerdict::Invalid;
+        }
+        if (h != Hash{}) {
+            p->remember(h);
+            done_inflight(h);
+        }
+        switch (v) {
+            case TxVerdict::Accepted:
+            case TxVerdict::ConflictNew:
+                announce(h, p->id);
+                break;
+            case TxVerdict::Known:
+                break;
+            case TxVerdict::Rejected:
+                if (h != Hash{}) mark_bad(h);
+                break;
+            case TxVerdict::Invalid:
+                if (h != Hash{}) mark_bad(h);
+                misbehave(p, 10, "invalid tx");
+                break;
+        }
+    }
+
+    void handle_txinv(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        if (payload.size() < 4) return;
+        uint32_t n = read_u32(payload.data());
+        if (n > kMaxTxInv || payload.size() != 4 + static_cast<size_t>(n) * 32) {
+            misbehave(p, 20, "bad txinv");
+            return;
+        }
+        p->refill(mono_ms());
+        if (p->inv_tokens < n) {
+            if (++p->dropped % 100 == 0) misbehave(p, 5, "txinv flood");
+            return;
+        }
+        p->inv_tokens -= n;
+        std::vector<Hash> want;
+        for (uint32_t i = 0; i < n; ++i) {
+            Hash h{};
+            std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+            p->remember(h);
+            if (cfg.tx_seen) cfg.tx_seen(h, p->id);
+            if (is_recent_bad(h)) continue;
+            if (cfg.have_tx && cfg.have_tx(h)) continue;
+            if (!claim_inflight(h, p->id)) continue;
+            want.push_back(h);
+        }
+        if (!want.empty()) send_hash_list(p, "gettx", want, kMaxTxInv);
+    }
+
+    void handle_gettx(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        if (payload.size() < 4) return;
+        uint32_t n = read_u32(payload.data());
+        if (n > kMaxTxInv || payload.size() != 4 + static_cast<size_t>(n) * 32) {
+            misbehave(p, 20, "bad gettx");
+            return;
+        }
+        for (uint32_t i = 0; i < n && !stop.load(); ++i) {
+            Hash h{};
+            std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+            if (!cfg.tx_bytes) break;
+            if (auto raw = cfg.tx_bytes(h)) {
+                p->remember(h);
+                if (!send(p, "tx", *raw)) return;
+            }
+        }
+    }
+
+    void handle_addr(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        int64_t now = mono_ms();
+        if (p->last_addr && now - p->last_addr < 10000) return;  // one addr message per 10 s per peer
+        p->last_addr = now;
+        size_t i = 4;
+        size_t taken = 0;
+        while (i < payload.size() && taken < kMaxAddrEntries) {
+            auto start = payload.begin() + static_cast<std::ptrdiff_t>(i);
+            auto zero = std::find(start, payload.end(), 0);
+            if (zero == payload.end() || zero + 3 > payload.end()) break;
+            std::string host(start, zero);
+            size_t at = static_cast<size_t>(zero - payload.begin()) + 1;
+            uint16_t port = payload[at] | (uint16_t(payload[at + 1]) << 8);
+            i = at + 2;
+            ++taken;
+            if (host.size() > 64) continue;
+            if (sane_gossip(host, port, p->ip)) add_addr({host, port}, false);
+        }
+    }
+
+    void reply_addr(const std::shared_ptr<Peer>& p) {
+        int64_t nowm = mono_ms();
+        if (p->last_getaddr_reply && nowm - p->last_getaddr_reply < 60000) return;  // at most once a minute per peer
+        p->last_getaddr_reply = nowm;
+        std::vector<Endpoint> out;
+        {
+            std::lock_guard lock(mu);
+            int64_t now = static_cast<int64_t>(now_ms());
+            std::set<std::string> seen;
+            auto push = [&](const Endpoint& ep) {
+                if (out.size() >= kAddrReply) return;
+                if (ep.host == p->ip && p->listen_port.load() == ep.port) return;  // do not echo the asker
+                if (!ipv4_of(ep.host)) return;
+                if (seen.insert(ep.str()).second) out.push_back(ep);
+            };
+            // Live peers first: outbound endpoints we reached, and inbound peers' advertised ports.
+            for (const auto& [id, q] : peers) {
+                if (!q->ready.load()) continue;
+                if (!q->inbound) {
+                    if (auto ep = parse_endpoint(q->dialed, cfg.default_port)) push(*ep);
+                } else if (q->listen_port.load()) {
+                    push({q->ip, q->listen_port.load()});
+                }
+            }
+            for (const auto& [id, a] : addrs)
+                if (!a.self && a.last_success && now - a.last_success < 24LL * 3600 * 1000) push(a.ep);
+        }
+        std::vector<uint8_t> addr;
+        append_u32(addr, static_cast<uint32_t>(out.size()));
+        for (const auto& ep : out) {
+            addr.insert(addr.end(), ep.host.begin(), ep.host.end());
+            addr.push_back(0);
+            append_u16(addr, ep.port);
+        }
+        send(p, "addr", addr);
+    }
+
+    void queue_sync(uint64_t peer_id) {
+        {
+            std::lock_guard lock(qmu);
+            sync_jobs.push_back(peer_id);
+        }
+        qcv.notify_one();
+    }
+
+    void session(const std::shared_ptr<Peer>& p) {
+        int fd = p->fd;
+        timeval tv{};
+        tv.tv_sec = kIdleSeconds;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        timeval stv{};
+        stv.tv_sec = 10;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        std::vector<uint8_t> version;
+        append_u32(version, kP2pProtocolVersion);  // old nodes do not read this field
+        append_u64(version, 1);
+        append_u64(version, now_ms() / 1000);
+        append_u64(version, cfg.height ? cfg.height() : 0);
+        version.insert(version.end(), cfg.genesis.begin(), cfg.genesis.end());  // must stay last (old nodes read the tail)
+        if (!send(p, "version", version)) return;
+        while (!stop.load()) {
+            uint8_t hdr[24];
+            if (!read_all(fd, hdr, 24)) break;
+            if (!std::equal(cfg.magic.begin(), cfg.magic.end(), hdr)) break;
+            char cmd[13]{};
+            std::memcpy(cmd, hdr + 4, 12);
+            uint32_t len = read_u32(hdr + 16);
+            if (len > 2'000'000) {
+                misbehave(p, 20, "oversized message");
+                break;
+            }
+            std::vector<uint8_t> payload(len);
+            if (len && !read_all(fd, payload.data(), len)) break;
+            Hash sum = sha256d(payload.data(), payload.size());
+            if (!std::equal(sum.begin(), sum.begin() + 4, hdr + 20)) {
+                misbehave(p, 20, "bad checksum");
+                break;
+            }
+            std::string name(cmd);
+            if (name == "version") {
+                if (payload.size() < 4 + 8 + 8 + 8 + 32) break;
+                Hash remote{};
+                std::memcpy(remote.data(), payload.data() + payload.size() - 32, 32);
+                if (remote != cfg.genesis) break;
+                p->version = read_u32(payload.data());
+                p->est_height = read_u64(payload.data() + 20);
+                if (!send(p, "verack", {})) break;
+                if (p->version.load() >= 2) {
+                    std::vector<uint8_t> hello;
+                    append_u32(hello, kP2pProtocolVersion);
+                    append_u64(hello, local_nonce);
+                    uint16_t port = 0;
+                    if (auto c = bound.rfind(':'); c != std::string::npos) port = static_cast<uint16_t>(std::stoi(bound.substr(c + 1)));
+                    append_u16(hello, port);
+                    append_u64(hello, 0);  // reserved
+                    send(p, "hello2", hello);
+                }
+            } else if (name == "verack") {
+                if (p->ready.exchange(true)) continue;
+                if (!p->inbound && !p->dialed.empty()) dial_ok(p->dialed);
+                // Ask from a little below our tip, so a peer on a different branch sends the fork point.
+                uint64_t mine = cfg.height ? cfg.height() : 0;
+                ask_blocks(p, mine > 32 ? mine - 32 : 0);
+                send(p, "getaddr", {});
+                if (p->version.load() < 2) queue_sync(p->id);  // v2 peers sync after hello2
+            } else if (name == "hello2") {
+                if (payload.size() < 4 + 8 + 2) continue;
+                uint64_t nonce = read_u64(payload.data() + 4);
+                if (nonce == local_nonce) {  // we dialed ourselves (own public IP in the seed list)
+                    if (!p->dialed.empty()) {
+                        std::lock_guard lock(mu);
+                        if (auto it = addrs.find(p->dialed); it != addrs.end()) it->second.self = true;
+                    }
+                    break;
+                }
+                uint16_t port = payload[12] | (uint16_t(payload[13]) << 8);
+                p->listen_port = port;
+                if (p->hello.exchange(true)) continue;
+                if (p->inbound && port && sane_gossip(p->ip, port, p->ip)) add_addr({p->ip, port}, false);
+                queue_sync(p->id);
+            } else if (name == "ping" && payload.size() >= 8) {
+                send(p, "pong", payload);
+            } else if (name == "tx") {
+                handle_tx(p, payload);
+            } else if (name == "txinv" && p->ready.load()) {
+                handle_txinv(p, payload);
+            } else if (name == "gettx" && p->ready.load()) {
+                handle_gettx(p, payload);
+            } else if (name == "getblocks" && payload.size() >= 8 && cfg.hashes_after) {
+                auto hashes = cfg.hashes_after(read_u64(payload.data()));
+                if (hashes.size() > 64) hashes.resize(64);
+                std::vector<uint8_t> inv;
+                append_u32(inv, static_cast<uint32_t>(hashes.size()));
+                for (const auto& h : hashes) inv.insert(inv.end(), h.begin(), h.end());
+                send(p, "inv", inv);
+            } else if (name == "inv" && p->ready.load() && cfg.block_bytes) {
+                if (payload.size() < 4) continue;
+                uint32_t n = read_u32(payload.data());
+                if (4ull + n * 32ull > payload.size()) continue;
+                std::vector<Hash> missing;
+                for (uint32_t i = 0; i < n && i < 64; ++i) {
+                    Hash h{};
+                    std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+                    if (!cfg.block_bytes(h)) missing.push_back(h);
+                }
+                if (!missing.empty()) send_hash_list(p, "getdata", missing, 64);
+                // Pagination: a full page answering our getblocks means the peer has more after it.
+                if (p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
+                    if (n >= 64) ask_blocks(p, static_cast<uint64_t>(p->cursor.load()) + 64);
+                    else p->cursor = -1;
+                }
+            } else if (name == "getdata" && cfg.block_bytes) {
+                if (payload.size() < 4) continue;
+                uint32_t n = std::min<uint32_t>(read_u32(payload.data()), 128);
+                for (uint32_t i = 0; i < n && 4 + (i + 1) * 32 <= payload.size(); ++i) {
+                    Hash h{};
+                    std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+                    if (auto raw = cfg.block_bytes(h)) {
+                        send(p, "block", *raw);
+                        if (cfg.block_height)
+                            if (auto bh = cfg.block_height(h); bh && *bh > p->est_height.load()) p->est_height = *bh;
+                    }
+                }
+            } else if (name == "block" && cfg.on_block) {
+                ++p->blocks;
+                BlockVerdict v = BlockVerdict::Invalid;
+                try {
+                    v = cfg.on_block(payload);
+                } catch (...) {
+                }
+                if (v == BlockVerdict::Orphan) {
+                    // Parent unknown: our fork point is further back. Re-scan from max reorg depth below our tip.
+                    int64_t now = mono_ms();
+                    if (now - p->last_orphan_ask > 10000) {
+                        p->last_orphan_ask = now;
+                        uint64_t mine = cfg.height ? cfg.height() : 0;
+                        ask_blocks(p, mine > cfg.max_reorg_depth ? mine - cfg.max_reorg_depth : 0);
+                    }
+                } else if (v == BlockVerdict::Invalid) {
+                    misbehave(p, 10, "invalid block");
+                } else if (v == BlockVerdict::BadBody) {
+                    // Same price as an invalid block, but nothing is cached about the hash. The real block
+                    // will come from another peer through the normal inv/getblocks path.
+                    misbehave(p, 10, "block body does not match its header (mutated)");
+                }
+            } else if (name == "getaddr") {
+                reply_addr(p);
+            } else if (name == "addr" && payload.size() >= 4) {
+                handle_addr(p, payload);
+            }
+        }
+    }
+
+    void dial(const Endpoint& ep) {
+        std::string id = ep.str();
+        if (outbound.load() >= kMaxOutbound) return;
+        if (banned(ep.host)) return;
+        if (!claim(id)) return;
+        if (!reserve_ip(ep.host)) {
+            release(id);
+            return;
+        }
+        {
+            std::lock_guard lock(mu);
+            auto it = addrs.find(id);
+            if (it != addrs.end()) it->second.next_try = mono_ms() + backoff_ms(it->second);
+        }
+        int fd = connect_endpoint(ep);
+        if (fd < 0) {
+            release_ip(ep.host);
+            release(id);
+            dial_failed(id);
+            return;
+        }
+        if (stop.load()) {
+            ::close(fd);
+            release_ip(ep.host);
+            release(id);
+            return;
+        }
+        spawn_session(fd, id, false, id);
+    }
+
+    void dial_async(const Endpoint& ep) {
+        if (dialing.load() >= kMaxDialing) return;
+        ++dialing;
+        try {
+            std::thread([this, ep] {
+                try {
+                    dial(ep);
+                } catch (...) {
+                }
+                --dialing;
+            }).detach();
+        } catch (...) {
+            --dialing;
+        }
+    }
+
+    void accept_loop() {
+        while (!stop.load() && listen_fd >= 0) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(listen_fd, &fds);
+            timeval tv{};
+            tv.tv_usec = 200000;
+            if (::select(listen_fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+            sockaddr_in in{};
+            socklen_t len = sizeof(in);
+            int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&in), &len);
+            if (fd < 0) continue;
+            char ip[64];
+            inet_ntop(AF_INET, &in.sin_addr, ip, sizeof(ip));
+            std::string ipstr(ip);
+            std::string name = ipstr + ":" + std::to_string(ntohs(in.sin_port));
+            if (inbound.load() >= kMaxInbound || banned(ipstr)) {
+                ::close(fd);
+                continue;
+            }
+            if (!reserve_ip(ipstr)) {
+                ::close(fd);
+                continue;
+            }
+            if (!claim(name)) {
+                release_ip(ipstr);
+                ::close(fd);
+                continue;
+            }
+            spawn_session(fd, name, true, "");
+        }
+    }
+
+    void sleep_ms(int ms) {
+        for (int i = 0; i < ms / 100 && !stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    void maintain() {
+        // Configured endpoints: --connect, addnode, seednode. Always kept connected (short backoff).
+        std::vector<std::string> configured = cfg.connect;
+        configured.insert(configured.end(), cfg.addnode.begin(), cfg.addnode.end());
+        configured.insert(configured.end(), cfg.seed_nodes.begin(), cfg.seed_nodes.end());
+        for (const auto& raw : configured)
+            if (auto ep = parse_endpoint(raw, cfg.default_port)) add_addr(*ep, true);
+        while (!stop.load()) {
+            int64_t now = mono_ms();
+            // DNS seeds: every A record becomes a gossip-grade candidate. Refresh every 30 min,
+            // or every minute while we have no outbound peers at all.
+            if (!cfg.dns_seeds.empty() && (last_dns == 0 || now - last_dns > 30 * 60000 || (outbound.load() == 0 && now - last_dns > 60000))) {
+                last_dns = now;
+                for (const auto& raw : cfg.dns_seeds) {
+                    auto ep = parse_endpoint(raw, cfg.default_port);
+                    if (!ep) continue;
+                    for (const auto& ip : resolve_all(ep->host)) {
+                        auto v = ipv4_of(ip);
+                        if (v && !is_never_dialable(*v)) add_addr({ip, ep->port}, false);
+                    }
+                }
+            }
+            std::vector<Endpoint> to_dial;
+            {
+                std::lock_guard lock(mu);
+                std::set<std::string> live_adverts;
+                for (const auto& [id, q] : peers)
+                    if (q->listen_port.load()) live_adverts.insert(q->ip + ":" + std::to_string(q->listen_port.load()));
+                auto usable = [&](const std::string& id, const Addr& a) {
+                    return !a.self && !connected.count(id) && !live_adverts.count(id) && a.next_try <= now && !banned_locked(a.ep.host);
+                };
+                for (const auto& [id, a] : addrs)
+                    if (a.configured && usable(id, a)) to_dial.push_back(a.ep);
+                int want = static_cast<int>(cfg.target_outbound) - outbound.load() - static_cast<int>(to_dial.size());
+                if (want > 0) {
+                    std::vector<const Addr*> cands;
+                    for (const auto& [id, a] : addrs)
+                        if (!a.configured && usable(id, a)) cands.push_back(&a);
+                    std::sort(cands.begin(), cands.end(), [](const Addr* x, const Addr* y) {
+                        if ((x->last_success != 0) != (y->last_success != 0)) return x->last_success != 0;
+                        if (x->fails != y->fails) return x->fails < y->fails;
+                        return x->last_success > y->last_success;
+                    });
+                    for (size_t i = 0; i < cands.size() && want > 0; ++i, --want) to_dial.push_back(cands[i]->ep);
+                }
+                // Forget gossip that never worked.
+                for (auto it = addrs.begin(); it != addrs.end();) {
+                    if (!it->second.configured && !it->second.last_success && it->second.fails >= 10) it = addrs.erase(it);
+                    else ++it;
+                }
+            }
+            for (const auto& ep : to_dial) {
+                if (stop.load() || outbound.load() >= kMaxOutbound) break;
+                dial_async(ep);
+            }
+            sleep_ms(1000);
+        }
+    }
+
+    // ---------- relay ----------
+    void announce(const Hash& h, uint64_t from_peer) {
+        if (h == Hash{}) return;
+        {
+            std::lock_guard lock(qmu);
+            if (queue.size() < 100000) queue.emplace_back(h, from_peer);
+        }
+        qcv.notify_one();
+    }
+
+    // Announce hashes: v2 peers get "txinv"; v1 peers get the raw tx pushed (they only know "tx").
+    void relay_items(const std::vector<std::pair<Hash, uint64_t>>& items, bool force) {
+        auto list = ready_peers();
+        std::map<Hash, std::optional<std::vector<uint8_t>>> raw_cache;
+        for (const auto& p : list) {
+            std::vector<Hash> inv;
+            std::vector<Hash> push;
+            for (const auto& [h, from] : items) {
+                if (from == p->id) continue;
+                if (!force && p->knows(h)) continue;
+                p->remember(h);
+                if (p->version.load() >= 2) inv.push_back(h);
+                else push.push_back(h);
+            }
+            if (!inv.empty()) send_hash_list(p, "txinv", inv, kMaxTxInv);
+            for (const auto& h : push) {
+                auto it = raw_cache.find(h);
+                if (it == raw_cache.end()) it = raw_cache.emplace(h, cfg.tx_bytes ? cfg.tx_bytes(h) : std::nullopt).first;
+                if (it->second && !send(p, "tx", *it->second)) break;
+            }
+        }
+    }
+
+    void sync_peer(uint64_t peer_id) {
+        std::shared_ptr<Peer> p;
+        {
+            std::lock_guard lock(mu);
+            auto it = peers.find(peer_id);
+            if (it == peers.end()) return;
+            p = it->second;
+        }
+        if (!cfg.relay_candidates) return;
+        auto cands = cfg.relay_candidates();
+        std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.second && !b.second; });
+        size_t cap = p->version.load() >= 2 ? kMempoolSyncMax : kV1PushMax;
+        if (cands.size() > cap) cands.resize(cap);
+        std::vector<Hash> hashes;
+        for (const auto& c : cands) {
+            if (p->knows(c.first)) continue;
+            p->remember(c.first);
+            hashes.push_back(c.first);
+        }
+        if (p->version.load() >= 2) {
+            send_hash_list(p, "txinv", hashes, kMaxTxInv);
+        } else {
+            for (const auto& h : hashes) {
+                auto raw = cfg.tx_bytes ? cfg.tx_bytes(h) : std::nullopt;
+                if (raw && !send(p, "tx", *raw)) break;
+            }
+        }
+    }
+
+    // Old (v1) nodes only ask for blocks once per connection and cannot fetch a missing parent.
+    // Offer them the next blocks after their estimated height (from 32 below it, like their own getblocks),
+    // so they keep syncing over a long-lived session instead of waiting for a reconnect.
+    void catch_up_v1(const std::shared_ptr<Peer>& p, uint64_t tip_height) {
+        if (!cfg.hashes_after) return;
+        uint64_t est = p->est_height.load();
+        if (est >= tip_height) return;
+        auto hashes = cfg.hashes_after(est > 32 ? est - 32 : 0);
+        if (hashes.empty()) return;
+        if (hashes.size() > 64) hashes.resize(64);
+        send_hash_list(p, "inv", hashes, 64);
+    }
+
+    void relay_loop() {
+        Hash last_tip{};
+        int64_t start = mono_ms();
+        int64_t last_keep = start, last_local = start, last_all = start, last_save = start, last_getaddr = start;
+        while (!stop.load()) {
+            std::deque<std::pair<Hash, uint64_t>> items;
+            std::deque<uint64_t> jobs;
+            {
+                std::unique_lock lk(qmu);
+                qcv.wait_for(lk, std::chrono::milliseconds(250), [&] { return stop.load() || !queue.empty() || !sync_jobs.empty(); });
+                items.swap(queue);
+                jobs.swap(sync_jobs);
+            }
+            if (stop.load()) break;
+            try {
+                if (!items.empty()) relay_items({items.begin(), items.end()}, false);
+                for (uint64_t id : jobs) sync_peer(id);
+                int64_t now = mono_ms();
+                // New tip (mined here or accepted from a peer): announce it with a one-hash "inv".
+                // Old nodes answer with getdata, so blocks spread without waiting for reconnects.
+                if (cfg.tip_hash) {
+                    Hash tip = cfg.tip_hash();
+                    if (tip != last_tip) {
+                        if (last_tip != Hash{}) {
+                            std::vector<uint8_t> inv;
+                            append_u32(inv, 1);
+                            inv.insert(inv.end(), tip.begin(), tip.end());
+                            uint64_t th = cfg.height ? cfg.height() : 0;
+                            for (const auto& p : ready_peers()) {
+                                if (p->version.load() >= 2) send(p, "inv", inv);
+                                else catch_up_v1(p, th);
+                            }
+                        }
+                        last_tip = tip;
+                    }
+                }
+                // Keepalive + poll: getblocks every 15 s keeps sessions open and picks up blocks from
+                // peers (old nodes never announce new blocks themselves).
+                if (now - last_keep >= 15000) {
+                    last_keep = now;
+                    uint64_t mine = cfg.height ? cfg.height() : 0;
+                    for (const auto& p : ready_peers()) {
+                        if (p->version.load() < 2) catch_up_v1(p, mine);
+                        if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
+                        std::vector<uint8_t> ask;
+                        append_u64(ask, mine > 32 ? mine - 32 : 0);
+                        send(p, "getblocks", ask);
+                    }
+                }
+                // Rebroadcast: txs submitted here every 60 s, the whole mempool every 10 min, until mined
+                // or expired. Peers that already have a tx ignore the announcement.
+                // Rebroadcast with exponential backoff until mined or expired: txs submitted here start at
+                // 60 s (doubling to 30 min), relayed txs at 10 min (doubling to 1 h). Peers that already have
+                // a tx ignore the announcement; peers that lost it (restart, late join) fetch it again.
+                bool now_flag = rebroadcast_now.exchange(false);
+                if (cfg.relay_candidates && (now_flag || now - last_local >= 5000)) {
+                    last_local = now;
+                    (void)last_all;
+                    std::vector<std::pair<Hash, uint64_t>> again;
+                    std::set<Hash> live;
+                    for (const auto& [h, local] : cfg.relay_candidates()) {
+                        live.insert(h);
+                        int64_t first = local ? 60000 : 600000;
+                        int64_t cap = local ? 1800000 : 3600000;
+                        auto [it, fresh] = rebroadcast_plan.try_emplace(h, now + first, first);
+                        if (now_flag || (!fresh && now >= it->second.first)) {
+                            again.emplace_back(h, 0);
+                            it->second.second = std::min(it->second.second * 2, cap);
+                            it->second.first = now + it->second.second;
+                        }
+                    }
+                    for (auto it = rebroadcast_plan.begin(); it != rebroadcast_plan.end();)
+                        it = live.count(it->first) ? std::next(it) : rebroadcast_plan.erase(it);
+                    if (!again.empty()) relay_items(again, true);
+                }
+                retry_wants();
+                // Ask peers for fresh addresses every 10 minutes (and every minute while below target).
+                if (now - last_getaddr >= 600000 || (outbound.load() < static_cast<int>(cfg.target_outbound) && now - last_getaddr >= 60000)) {
+                    last_getaddr = now;
+                    for (const auto& p : ready_peers()) send(p, "getaddr", {});
+                }
+                if ((dirty.load() && now - last_save >= 30000) || now - last_save >= 300000) {
+                    last_save = now;
+                    dirty = false;
+                    save_peers();
+                }
+            } catch (const std::exception& e) {
+                log_line("warn", std::string("p2p relay: ") + e.what());
+            }
+        }
+    }
+};
+
+P2pNode::P2pNode(P2pConfig cfg) : impl_(std::make_unique<Impl>()) { impl_->cfg = std::move(cfg); }
+P2pNode::~P2pNode() { stop(); }
+
+void P2pNode::start() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw Error("p2p socket");
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(impl_->cfg.bind_port);
+    if (inet_pton(AF_INET, impl_->cfg.bind_host.c_str(), &addr.sin_addr) != 1) {
+        ::close(fd);
+        throw Error("p2p bind host");
+    }
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || ::listen(fd, 32) < 0) {
+        ::close(fd);
+        throw Error("p2p bind");
+    }
+    socklen_t len = sizeof(addr);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    impl_->listen_fd = fd;
+    impl_->bound = impl_->cfg.bind_host + ":" + std::to_string(ntohs(addr.sin_port));
+    impl_->load_peers();
+    impl_->track(std::thread([this] { impl_->accept_loop(); }));
+    impl_->track(std::thread([this] { impl_->maintain(); }));
+    impl_->track(std::thread([this] { impl_->relay_loop(); }));
+}
+
+void P2pNode::announce_tx(const Hash& hash, uint64_t from_peer) {
+    if (impl_ && !impl_->stop.load()) impl_->announce(hash, from_peer);
+}
+
+void P2pNode::testing_rebroadcast_now() {
+    if (!impl_) return;
+    impl_->rebroadcast_now = true;
+    impl_->qcv.notify_one();
+}
+
+std::vector<PeerInfo> P2pNode::peers() const {
+    std::vector<PeerInfo> out;
+    if (!impl_) return out;
+    std::lock_guard lock(impl_->mu);
+    for (const auto& [id, p] : impl_->peers) {
+        PeerInfo i;
+        i.id = id;
+        i.addr = p->inbound ? p->name : p->dialed;
+        i.inbound = p->inbound;
+        i.version = p->version.load();
+        i.ready = p->ready.load();
+        i.listen_port = p->listen_port.load();
+        i.ban_score = impl_->score_of_locked(p->ip);
+        i.connected_ms = static_cast<uint64_t>(p->connected_ms);
+        i.txs_received = p->txs.load();
+        i.blocks_received = p->blocks.load();
+        i.height = p->est_height.load();
+        out.push_back(i);
+    }
+    return out;
+}
+
+P2pStats P2pNode::stats() const {
+    P2pStats s;
+    if (!impl_) return s;
+    s.tx_requests_in_flight = impl_->inflight_count();
+    std::lock_guard lock(impl_->mu);
+    s.known_addresses = impl_->addrs.size();
+    for (const auto& [ip, sc] : impl_->scores)
+        if (sc.banned_until > static_cast<int64_t>(now_ms())) ++s.banned;
+    s.inbound = impl_->inbound.load();
+    s.outbound = impl_->outbound.load();
+    for (const auto& [id, a] : impl_->addrs)
+        if (a.configured) s.seeds.push_back(id);
+    return s;
+}
+
+void P2pNode::stop() {
+    if (!impl_ || impl_->stop.exchange(true)) return;
+    impl_->qcv.notify_all();
+    if (impl_->listen_fd >= 0) {
+        ::shutdown(impl_->listen_fd, SHUT_RDWR);
+        ::close(impl_->listen_fd);
+        impl_->listen_fd = -1;
+    }
+    {
+        std::lock_guard lock(impl_->mu);
+        for (const auto& [id, p] : impl_->peers) {
+            std::lock_guard w(p->wmu);
+            if (p->fd >= 0) ::shutdown(p->fd, SHUT_RDWR);
+        }
+    }
+    for (;;) {
+        std::thread t;
+        {
+            std::lock_guard lock(impl_->mu);
+            if (impl_->threads.empty()) break;
+            t = std::move(impl_->threads.back());
+            impl_->threads.pop_back();
+        }
+        if (t.joinable()) t.join();
+    }
+    // Wait for detached sessions and in-flight dials (connect timeout is 5 s) so none outlive us.
+    for (int i = 0; i < 400 && (impl_->sessions.load() > 0 || impl_->dialing.load() > 0); ++i) {
+        {
+            std::lock_guard lock(impl_->mu);
+            for (const auto& [id, p] : impl_->peers) {
+                std::lock_guard w(p->wmu);
+                if (p->fd >= 0) ::shutdown(p->fd, SHUT_RDWR);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    impl_->save_peers();
+}
+
+std::string P2pNode::bound() const { return impl_ ? impl_->bound : std::string(); }
+
+}  // namespace tachyoncoin

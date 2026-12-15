@@ -1,0 +1,2873 @@
+#include "tachyoncoin/node.hpp"
+#include "tachyoncoin/hashstats.hpp"
+#include "tachyoncoin/p2p.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <vector>
+#include <cctype>
+
+namespace tachyoncoin {
+namespace detail {
+static constexpr size_t kMaxMempool = 10000;  // bound the mempool (M-1)
+static constexpr uint64_t kMempoolExpiryMs = 72ULL * 3600 * 1000;  // unmined txs are dropped after 72 h
+static constexpr size_t kMaxSeenTxs = 50000;       // soft-receipt tracking entries
+static constexpr size_t kMaxSeenPeers = 64;        // distinct peers remembered per tx
+static constexpr size_t kMaxConflictSlots = 2000;  // (sender, nonce) slots with competing txs
+static constexpr size_t kMaxPerConflictSlot = 4;
+
+enum class AdmitCode { Accepted, Known, Rejected, Invalid, ConflictNew, ConflictKnown };
+struct AdmitResult {
+    AdmitCode code = AdmitCode::Invalid;
+    Hash hash{};
+    std::string error;
+};
+// Relay-only bookkeeping for soft receipts. None of it touches consensus.
+struct TxSeen {
+    uint64_t first_seen_ms = 0;
+    std::set<uint64_t> peers;
+    bool local = false;
+};
+
+std::string trim(std::string s) {
+    auto a = s.find_first_not_of(" \t\r");
+    if (a == std::string::npos) return "";
+    auto b = s.find_last_not_of(" \t\r");
+    return s.substr(a, b - a + 1);
+}
+
+std::string unquote(std::string s) {
+    s = trim(s);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') return s.substr(1, s.size() - 2);
+    return s;
+}
+
+uint64_t parse_u64(const std::string& s, uint64_t fallback) {
+    if (s.empty()) return fallback;
+    try {
+        return std::stoull(s);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+struct MempoolTx {
+    Transaction tx;
+    uint64_t received_ms = 0;
+};
+struct Receipt {
+    Hash tx_hash{};
+    uint64_t block_height = 0;
+    Hash block_hash{};
+    Hash state_root{};
+    uint64_t latency_ms = 0;
+    std::optional<Sig> preconf;
+};
+struct Withdrawal {
+    Hash tx_hash{};
+    uint64_t amount = 0;
+    std::string btc_address;
+    uint64_t height = 0;
+    std::optional<std::string> payout_txid;
+    std::optional<std::string> error;
+};
+struct LiveBatch {
+    BatchHeader header;
+    Hash batch_hash{};
+    Proof proof;
+    std::optional<std::string> anchor_txid;
+    uint64_t anchor_sent_ms = 0;
+    Finality finality = Finality::Proven;
+    int64_t confirmations = 0;
+    std::vector<std::string> history;
+};
+struct PayoutJob {
+    Hash tx_hash{};
+    std::string btc_address;
+    uint64_t amount = 0;
+    std::vector<BridgeUtxo> inputs;
+};
+struct AnchorJob {
+    uint64_t number = 0;
+    std::array<uint8_t, 80> payload{};
+};
+
+nlohmann::json batch_json(const LiveBatch& b) {
+    nlohmann::json j;
+    j["chain_id"] = b.header.chain_id;
+    j["number"] = b.header.number;
+    j["first_height"] = b.header.first_height;
+    j["last_height"] = b.header.last_height;
+    j["prev_root"] = hex_encode(b.header.prev_root);
+    j["new_root"] = hex_encode(b.header.new_root);
+    j["tx_root"] = hex_encode(b.header.tx_root);
+    j["da_commitment"] = hex_encode(b.header.da_commitment);
+    j["batch_hash"] = hex_encode(b.batch_hash);
+    j["proof_pubkey"] = hex_encode(b.proof.prover_pubkey);
+    j["proof_sig"] = hex_encode(b.proof.signature.data(), 64);
+    if (b.anchor_txid) j["anchor_txid"] = *b.anchor_txid;
+    else j["anchor_txid"] = nullptr;
+    j["anchor_sent_ms"] = b.anchor_sent_ms;
+    j["finality"] = finality_str(b.finality);
+    j["confirmations"] = b.confirmations;
+    j["history"] = b.history;
+    return j;
+}
+
+LiveBatch batch_from_json(const nlohmann::json& j) {
+    LiveBatch b;
+    b.header.chain_id = j.value("chain_id", "");
+    b.header.number = j.value("number", 0);
+    b.header.first_height = j.value("first_height", 0);
+    b.header.last_height = j.value("last_height", 0);
+    b.header.prev_root = parse_hash(j.value("prev_root", ""));
+    b.header.new_root = parse_hash(j.value("new_root", ""));
+    b.header.tx_root = parse_hash(j.value("tx_root", ""));
+    b.header.da_commitment = parse_hash(j.value("da_commitment", ""));
+    b.batch_hash = parse_hash(j.value("batch_hash", ""));
+    b.proof.prover_pubkey = parse_hash(j.value("proof_pubkey", ""));
+    auto sig = hex_decode(j.value("proof_sig", ""));
+    if (sig.size() != 64) throw Error("bad proof signature length");
+    std::memcpy(b.proof.signature.data(), sig.data(), 64);
+    if (j.contains("anchor_txid") && j["anchor_txid"].is_string()) b.anchor_txid = j["anchor_txid"].get<std::string>();
+    b.anchor_sent_ms = j.value("anchor_sent_ms", 0);
+    b.finality = finality_from(j.value("finality", "soft"));
+    b.confirmations = j.value("confirmations", 0);
+    if (j.contains("history")) b.history = j["history"].get<std::vector<std::string>>();
+    return b;
+}
+
+struct ParsedGenesis {
+    Pubkey sequencer{}, prover{}, faucet{}, federation{}, fee_collector{};
+    std::vector<std::pair<Pubkey, uint64_t>> allocations;
+};
+
+Pubkey parse_account(const std::string& s) {
+    if (s.rfind("tch1", 0) == 0) return decode_address(s);
+    return parse_hash(s);
+}
+
+ParsedGenesis parse_genesis(const GenesisConfig& g) {
+    ParsedGenesis p;
+    p.sequencer = parse_account(g.sequencer);
+    p.prover = parse_account(g.prover);
+    p.faucet = parse_account(g.faucet);
+    p.federation = parse_account(g.federation);
+    p.fee_collector = parse_account(g.fee_collector);
+    for (const auto& a : g.allocations) p.allocations.emplace_back(parse_account(a.address), a.amount);
+    return p;
+}
+
+std::optional<Keypair> optional_key(const std::string& hex) {
+    if (trim(hex).empty()) return std::nullopt;
+    return Keypair::from_secret_hex(hex);
+}
+
+void mine_block(Block& block) {
+    auto header = block.pow_header();
+    auto nonce = mine_nonce(header.data(), header.size(), block.bits);
+    if (!nonce) throw Error("no nonce satisfied the proof-of-work target");
+    block.nonce = *nonce;
+    if (!block.meets_pow()) throw Error("mined header does not meet the target");
+}
+
+std::pair<State, uint64_t> genesis_state(const ParsedGenesis& parsed, const Pubkey& miner, const EmissionParams& emission) {
+    State state = State::apply_genesis(parsed.allocations);
+    uint64_t coinbase = subsidy_coinbase(state, 0, 0, emission);
+    state = apply_coinbase(std::move(state), miner, coinbase, 0, 0, emission);
+    return {state, coinbase};
+}
+
+class Node {
+public:
+    NodeConfig cfg;
+    ParsedGenesis parsed;
+    std::optional<Keypair> sequencer, faucet, federation, prover_key;
+    uint64_t min_fee = 0;
+    Store store;
+    BlobStore da;
+    State state;
+    std::map<uint64_t, Block> blocks;
+    std::map<Hash, uint64_t> by_hash;
+    std::map<Hash, Block> all_blocks;
+    std::map<Hash, Hash> work;
+    Hash genesis_hash{};
+    std::vector<MempoolTx> mempool;
+    std::set<Hash> included;
+    std::map<Hash, std::string> rejections;
+    std::map<Hash, Receipt> receipts;
+    std::map<uint64_t, State> snapshots;
+    std::vector<LiveBatch> batches;
+    std::map<Hash, Withdrawal> withdrawals;
+    std::set<Hash> inflight_payouts;
+    std::optional<uint64_t> anchor_inflight;
+    std::vector<BridgeUtxo> utxos;
+    std::optional<uint64_t> last_slot;
+    uint64_t last_seal_ms = 0;
+    bool bridge_paused = false;
+    std::optional<std::string> pause_reason;
+    std::optional<std::string> sync_halted;
+    std::optional<std::string> btc_fatal;
+    // Soft-receipt tracking (relay layer only).
+    std::map<Hash, TxSeen> seen_txs;
+    std::map<std::pair<Pubkey, uint64_t>, std::set<Hash>> nonce_slots;
+    std::deque<std::pair<Pubkey, uint64_t>> slot_order;
+    std::map<Hash, std::pair<Pubkey, uint64_t>> conflicted;
+    std::map<Hash, Transaction> conflict_txs;  // signed competing txs we did not admit (served to peers once)
+    Hash last_pruned_tip{};
+    uint64_t last_prune_ms = 0;
+
+    explicit Node(NodeConfig c)
+        : cfg(std::move(c)),
+          parsed(parse_genesis(cfg.genesis)),
+          store(cfg.data_dir + "/chain.leveldb"),
+          da(cfg.data_dir + "/da") {
+        sequencer = optional_key(cfg.keys.sequencer_secret);
+        prover_key = optional_key(cfg.keys.prover_secret);
+        faucet = optional_key(cfg.keys.faucet_secret);
+        federation = optional_key(cfg.keys.federation_secret);
+        if (sequencer && sequencer->public_key != parsed.sequencer) throw Error("sequencer secret does not match genesis");
+        if (prover_key && prover_key->public_key != parsed.prover) throw Error("prover secret does not match genesis");
+        if (cfg.is_leader() && !sequencer) throw Error("leader requires keys.sequencer_secret");
+        if (cfg.is_leader() && !prover_key) throw Error("leader requires keys.prover_secret");
+        min_fee = quote_fee(cfg.fees.schedule(), cfg.display_btc_price_usd).total_sats;
+        if (min_fee == 0) throw Error("fee schedule quoted a zero minimum fee");
+        Block genesis = load_genesis();
+        verify_genesis(genesis);
+        bootstrap(std::move(genesis));
+        last_seal_ms = now_ms();
+    }
+
+    Block load_genesis() {
+        if (cfg.network == NetworkKind::Mainnet && (!cfg.genesis_block_hex || cfg.genesis_block_hex->empty())) {
+            auto raw = mainnet_genesis_bytes();
+            if (!raw) throw Error("mainnet genesis block is not installed");
+            return Block::from_bytes(*raw);
+        }
+        if (cfg.genesis_block_hex && !cfg.genesis_block_hex->empty()) {
+            return Block::from_bytes(hex_decode(*cfg.genesis_block_hex));
+        }
+        if (!sequencer) throw Error("genesis_block_hex is required when the sequencer secret is not configured");
+        return build_genesis(cfg, *sequencer);
+    }
+
+    void verify_genesis(const Block& block) const {
+        if (block.height != 0 || !block.txs.empty()) throw Error("bad genesis block");
+        if (block.chain_id != cfg.chain_id || block.parent != Hash{}) throw Error("genesis parent or chain mismatch");
+        if (!block.meets_pow()) throw Error("genesis proof of work is not valid");
+        if (auto expect = checkpoint_hash(cfg.network, 0)) {
+            if (block.hash() != *expect) throw Error("genesis does not match the checkpoint");
+        }
+        if (cfg.network == NetworkKind::Mainnet) {
+            if (block.coinbase != 0) throw Error("mainnet genesis coinbase must be zero");
+            if (block.coinbase_message != kMainnetGenesisMessage) throw Error("genesis message mismatch");
+            block.verify_signature(block.miner);
+            State st = apply_coinbase(State{}, block.miner, 0, 0, 0, cfg.consensus.emission());
+            if (st.tch_minted != 0 || st.root() != block.state_root) throw Error("genesis coinbase or root mismatch");
+            return;
+        }
+        block.verify_signature(parsed.sequencer);
+        auto [st, coinbase] = genesis_state(parsed, block.miner, cfg.consensus.emission());
+        if (block.coinbase != coinbase || st.root() != block.state_root) throw Error("genesis coinbase or root mismatch");
+    }
+
+    void bootstrap(Block genesis) {
+        if (auto tip = store.tip()) {
+            std::map<uint64_t, Block> loaded;
+            for (uint64_t h = 0; h <= *tip; ++h) {
+                auto bytes = store.get_block(h);
+                if (!bytes) throw Error("missing block in the database");
+                loaded.emplace(h, Block::from_bytes(*bytes));
+            }
+            Block stored = loaded[0];
+            if (stored.hash() != genesis.hash()) throw Error("database genesis does not match this config");
+            install_genesis(std::move(stored), false);
+            for (uint64_t h = 1; h <= *tip; ++h) check_and_apply(std::move(loaded[h]), {}, false);
+        } else {
+            install_genesis(std::move(genesis), true);
+        }
+        for (const auto& [number, bytes] : store.batches()) {
+            auto live = batch_from_json(nlohmann::json::parse(std::string(bytes.begin(), bytes.end())));
+            check_batch(live);
+            da.put(blob_bytes(live.header.first_height, live.header.last_height, live.header.number));
+            batches.push_back(std::move(live));
+        }
+        std::sort(batches.begin(), batches.end(), [](const LiveBatch& a, const LiveBatch& b) { return a.header.number < b.header.number; });
+        auto pays = store.payouts();
+        for (const auto& bytes : store.mempool()) {
+            auto tx = Transaction::from_bytes(bytes);
+            if (included.count(tx.hash())) {
+                store.delete_mempool(tx.hash());
+                continue;
+            }
+            Hash h = tx.hash();
+            auto res = try_admit(std::move(tx), false, 0, true);
+            if (res.code != AdmitCode::Accepted) store.delete_mempool(h);
+        }
+        for (const auto& [hash, txid] : pays) {
+            if (auto it = withdrawals.find(hash); it != withdrawals.end()) it->second.payout_txid = txid;
+        }
+    }
+
+    void install_genesis(Block block, bool persist) {
+        verify_genesis(block);
+        State st;
+        uint64_t coinbase = 0;
+        if (cfg.network == NetworkKind::Mainnet) {
+            st = apply_coinbase(State{}, block.miner, 0, 0, 0, cfg.consensus.emission());
+        } else {
+            auto built = genesis_state(parsed, block.miner, cfg.consensus.emission());
+            st = std::move(built.first);
+            coinbase = built.second;
+        }
+        if (coinbase != block.coinbase || st.root() != block.state_root) throw Error("genesis mismatch");
+        state = std::move(st);
+        if (persist) store.commit_block(0, block.to_bytes(), {});
+        snapshots[0] = state;
+        genesis_hash = block.hash();
+        remember(std::move(block));
+    }
+
+    const Block& tip() const { return blocks.rbegin()->second; }
+
+    void remember(Block block) {
+        Hash hash = block.hash();
+        uint64_t height = block.height;
+        for (const auto& tx : block.txs) {
+            included.insert(tx.hash());
+            if (tx.kind == TxKind::Withdraw) {
+                withdrawals.emplace(tx.hash(), Withdrawal{tx.hash(), tx.amount, tx.btc_address, height, std::nullopt, std::nullopt});
+            }
+        }
+        by_hash[hash] = height;
+        Hash parent_work{};
+        if (block.parent != Hash{}) {
+            auto it = work.find(block.parent);
+            if (it != work.end()) parent_work = it->second;
+        }
+        work[hash] = add_work(parent_work, block_work(block.bits));
+        all_blocks[hash] = block;
+        blocks[height] = std::move(block);
+    }
+
+    uint32_t expected_bits(uint64_t height, const Hash& parent) const {
+        auto params = cfg.consensus.pow();
+        if (cfg.consensus.force_pow_limit) return params.pow_limit_bits;
+        if (height == 0) return params.pow_limit_bits;
+        auto it = all_blocks.find(parent);
+        if (it == all_blocks.end()) throw Error("unknown parent while computing difficulty");
+        uint32_t parent_bits = it->second.bits;
+        uint64_t parent_time = it->second.timestamp_ms;
+        Hash parent_hash = it->second.hash();
+        if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
+        uint64_t window = height - params.retarget_interval;
+        uint64_t first_time = ancestor_time(parent_hash, window);
+        int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+        return retarget_bits(parent_bits, span, params);
+    }
+
+    uint64_t ancestor_time(Hash start, uint64_t height) const {
+        auto it = all_blocks.find(start);
+        if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
+        const Block* cursor = &it->second;
+        while (cursor->height > height) {
+            auto p = all_blocks.find(cursor->parent);
+            if (p == all_blocks.end()) throw Error("missing ancestor");
+            cursor = &p->second;
+        }
+        if (cursor->height != height) throw Error("chain does not contain height");
+        return cursor->timestamp_ms;
+    }
+
+    // H-2: median timestamp (seconds) of up to the last 11 blocks ending at 'from'.
+    uint64_t median_time_past(const Hash& from) const {
+        std::vector<uint64_t> times;
+        Hash cursor = from;
+        for (int i = 0; i < 11; ++i) {
+            auto it = all_blocks.find(cursor);
+            if (it == all_blocks.end()) break;
+            times.push_back(it->second.timestamp_ms / 1000);
+            if (it->second.parent == Hash{}) break;
+            cursor = it->second.parent;
+        }
+        if (times.empty()) return 0;
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    }
+
+    void check_pow(const Block& block) const {
+        uint32_t expected = expected_bits(block.height, block.parent);
+        if (block.bits != expected) throw Error("proof-of-work bits do not match the retarget");
+        auto header = block.pow_header();
+        if (!header_meets(header.data(), header.size(), block.bits)) throw Error("proof of work is not valid");
+    }
+
+    std::tuple<State, uint32_t, uint64_t> execute_coinbase(const Block& block) const {
+        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation);
+        uint64_t fees = 0;
+        for (const auto& tx : block.txs) fees += tx.fee;
+        State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
+        return {std::move(next), exec.waves, fees};
+    }
+
+    void check_and_apply(Block block, const std::map<Hash, uint64_t>& received, bool persist) {
+        // Body first (CVE-2012-2459): a mutated or mismatched body has the same hash as the real
+        // block, so it must fail here, before anything else looks at it and before it can be stored.
+        std::vector<Hash> hashes;
+        check_block_body(block, cfg.consensus.fork1_height, &hashes);
+        const Block& tipb = tip();
+        if (block.height != tipb.height + 1) throw Error("block height does not follow tip");
+        if (block.parent != tipb.hash()) throw Error("parent hash mismatch");
+        if (block.chain_id != cfg.chain_id) throw Error("block chain id mismatch");
+        if (auto expect = checkpoint_hash(cfg.network, block.height)) {
+            if (block.hash() != *expect) throw Error("block does not match the checkpoint");
+        }
+        const bool post_fork = block.height >= cfg.consensus.fork1_height;
+        if (post_fork) {
+            // H-2: median-time-past, 2h future drift, and BIP-94 time-warp limit.
+            uint64_t ts = block.timestamp_ms / 1000;
+            if (ts <= median_time_past(block.parent))
+                throw Error("block time must be after the median of the last 11 blocks");
+            if (ts > now_ms() / 1000 + 7200)
+                throw Error("block time is more than 2 hours in the future");
+            auto pp = cfg.consensus.pow();
+            if (pp.retarget_interval && block.height % pp.retarget_interval == 0) {
+                auto pit = all_blocks.find(block.parent);
+                if (pit != all_blocks.end() && ts + 600 < pit->second.timestamp_ms / 1000)
+                    throw Error("block time violates the time-warp limit");
+            }
+            // L-3: reject duplicate transactions (CVE-2012-2459 merkle mutation).
+            std::set<Hash> seen;
+            for (const auto& h : hashes)
+                if (!seen.insert(h).second) throw Error("duplicate transaction in block");
+        }
+        check_pow(block);
+        // (C-2: the post-fork tx_root that binds the header fields was already checked above.)
+        auto [next, waves, fees] = execute_coinbase(block);
+        (void)fees;
+        if (waves != block.waves) throw Error("wave count mismatch");
+        if (next.root() != block.state_root) throw Error("state root mismatch");
+        if (persist) store.commit_block(block.height, block.to_bytes(), hashes);
+        Hash block_hash = block.hash();
+        uint64_t height = block.height;
+        Hash root = block.state_root;
+        state = std::move(next);
+        snapshots[height] = state;
+        for (const auto& tx : block.txs) {
+            Receipt r;
+            r.tx_hash = tx.hash();
+            r.block_height = height;
+            r.block_hash = block_hash;
+            r.state_root = root;
+            auto it = received.find(tx.hash());
+            r.latency_ms = it == received.end() ? 0 : block.timestamp_ms - it->second;
+            if (sequencer) r.preconf = Preconfirmation::sign(*sequencer, tx.hash(), block_hash, root, height).signature;
+            receipts[tx.hash()] = r;
+            rejections.erase(tx.hash());
+        }
+        remember(std::move(block));
+    }
+
+    Hash tip_work() const {
+        auto it = work.find(tip().hash());
+        return it == work.end() ? Hash{} : it->second;
+    }
+
+    bool accept_block(Block block) {
+        Hash hash = block.hash();
+        if (all_blocks.count(hash)) return false;
+        // Every block that gets into all_blocks has passed the body check, so a stored block always
+        // matches its hash. A mutated twin therefore never shadows the real block (the old code stored
+        // side blocks after the PoW check only, so one could poison a branch and make a later reorg fail).
+        // Nothing is remembered about a rejected body: the real block has the same hash.
+        check_block_body(block, cfg.consensus.fork1_height);
+        if (block.parent == tip().hash()) {
+            check_and_apply(std::move(block), {}, true);
+            prune_mempool(now_ms());
+            return true;
+        }
+        if (block.parent != Hash{} && !all_blocks.count(block.parent)) throw Error("block parent is not known");
+        check_pow(block);
+        // A block at a checkpointed height must match the checkpoint, even on a side branch (H-3/H-4).
+        if (auto expect = checkpoint_hash(cfg.network, block.height)) {
+            if (hash != *expect) throw Error("side block does not match the checkpoint");
+        }
+        Hash parent_work{};
+        if (block.parent != Hash{}) {
+            auto it = work.find(block.parent);
+            if (it != work.end()) parent_work = it->second;
+        }
+        Hash w = add_work(parent_work, block_work(block.bits));
+        // Bound memory: a side block that cannot outweigh the tip is only kept while the
+        // off-chain set is small, so valid-PoW spam cannot grow memory without bound (C-2).
+        if (!(w > tip_work()) && all_blocks.size() > static_cast<size_t>(tip().height) + 1024)
+            return false;
+        work[hash] = w;
+        all_blocks[hash] = block;
+        // Only switch to a heavier branch that also clears the minimum-chain-work floor (H-3/H-4).
+        if (w > tip_work() && !(w < min_chain_work(cfg.network))) {
+            reorg_to(hash);
+            return true;
+        }
+        return false;
+    }
+
+    void reorg_to(Hash new_tip) {
+        std::vector<Block> path;
+        Hash cursor = new_tip;
+        while (true) {
+            auto it = all_blocks.find(cursor);
+            if (it == all_blocks.end()) throw Error("reorg is missing a block");
+            Hash parent = it->second.parent;
+            path.push_back(it->second);
+            if (parent == Hash{}) break;
+            cursor = parent;
+        }
+        std::reverse(path.begin(), path.end());
+        // Max reorg depth (H-3/H-4): find the highest shared height, refuse to rewrite too much.
+        uint64_t common = 0;
+        for (size_t i = 0; i < path.size(); ++i) {
+            auto bit = blocks.find(path[i].height);
+            if (bit != blocks.end() && bit->second.hash() == path[i].hash()) common = path[i].height;
+            else break;
+        }
+        uint64_t cur_height = tip().height;
+        if (cur_height > common && cur_height - common > kMaxReorgDepth)
+            throw Error("reorg deeper than the max allowed depth");
+        // Atomicity (C-2/H-1): rebuild into a validated view; restore on any failure so a
+        // bad branch can never leave the node with a half-applied chain.
+        auto b_blocks = blocks; auto b_by_hash = by_hash; auto b_included = included;
+        auto b_receipts = receipts; auto b_snapshots = snapshots; auto b_withdrawals = withdrawals;
+        auto b_state = state;
+        // Txs in the blocks this reorg disconnects go back to the mempool if still valid.
+        std::vector<Transaction> disconnected;
+        for (uint64_t h = common + 1; h <= cur_height; ++h)
+            if (auto bit = blocks.find(h); bit != blocks.end())
+                for (const auto& t : bit->second.txs) disconnected.push_back(t);
+        try {
+            blocks.clear(); by_hash.clear(); included.clear();
+            receipts.clear(); snapshots.clear(); withdrawals.clear();
+            install_genesis(path.front(), false);
+            for (size_t i = 1; i < path.size(); ++i) check_and_apply(path[i], {}, false);
+        } catch (...) {
+            blocks = std::move(b_blocks); by_hash = std::move(b_by_hash); included = std::move(b_included);
+            receipts = std::move(b_receipts); snapshots = std::move(b_snapshots);
+            withdrawals = std::move(b_withdrawals); state = std::move(b_state);
+            throw;
+        }
+        // Validated: persist the new canonical branch so a restart loads it (H-1).
+        // Blocks at or below the fork point are unchanged, so only the new branch is written.
+        for (size_t i = 0; i < path.size(); ++i)
+            if (path[i].height > common || i + 1 == path.size()) store.commit_block(path[i].height, path[i].to_bytes(), {});
+        size_t back = resurrect(disconnected, common);
+        prune_mempool(now_ms());
+        log_line("info", "reorg to height " + std::to_string(tip().height) + " (fork at " + std::to_string(common) +
+                             ", " + std::to_string(disconnected.size()) + " txs disconnected, " + std::to_string(back) +
+                             " back in mempool)");
+    }
+
+    // Re-admit txs from disconnected blocks. A disconnected tx was already confirmed once, so it wins
+    // over a mempool tx that spends the same (sender, nonce); that one is kept as a recorded conflict.
+    size_t resurrect(const std::vector<Transaction>& txs, uint64_t common) {
+        size_t back = 0;
+        for (const auto& tx : txs) {
+            Hash h = tx.hash();
+            if (included.count(h) || in_mempool(h)) continue;
+            for (auto it = mempool.begin(); it != mempool.end(); ++it) {
+                if (it->tx.sender == tx.sender && it->tx.nonce == tx.nonce && it->tx.hash() != h) {
+                    Transaction loser = it->tx;
+                    store.delete_mempool(loser.hash());
+                    mempool.erase(it);
+                    record_conflict(h, loser);
+                    break;
+                }
+            }
+            auto res = try_admit(tx, true, 0, false);
+            if (res.code == AdmitCode::Accepted) {
+                ++back;
+            } else if (res.code == AdmitCode::Rejected) {
+                // The new branch confirmed a different tx with the same (sender, nonce): flag it.
+                for (uint64_t ht = common + 1; ht <= tip().height; ++ht) {
+                    auto bit = blocks.find(ht);
+                    if (bit == blocks.end()) continue;
+                    for (const auto& other : bit->second.txs)
+                        if (other.sender == tx.sender && other.nonce == tx.nonce && other.hash() != h) record_conflict(other.hash(), tx);
+                }
+            }
+        }
+        return back;
+    }
+
+    bool in_mempool(const Hash& h) const {
+        for (const auto& m : mempool)
+            if (m.tx.hash() == h) return true;
+        return false;
+    }
+    const Transaction* mempool_tx(const Hash& h) const {
+        for (const auto& m : mempool)
+            if (m.tx.hash() == h) return &m.tx;
+        return nullptr;
+    }
+
+    void note_seen(const Hash& h, uint64_t peer, bool local) {
+        auto [it, fresh] = seen_txs.try_emplace(h);
+        if (fresh) it->second.first_seen_ms = now_ms();
+        if (peer && it->second.peers.size() < kMaxSeenPeers) it->second.peers.insert(peer);
+        if (local) it->second.local = true;
+        if (fresh && seen_txs.size() > kMaxSeenTxs) prune_seen();
+    }
+    void prune_seen() {
+        std::set<Hash> keep;
+        for (const auto& m : mempool) keep.insert(m.tx.hash());
+        std::vector<std::pair<uint64_t, Hash>> order;
+        for (const auto& [h, s] : seen_txs)
+            if (!keep.count(h)) order.emplace_back(s.first_seen_ms, h);
+        std::sort(order.begin(), order.end());
+        size_t target = kMaxSeenTxs * 4 / 5;
+        for (const auto& [t, h] : order) {
+            if (seen_txs.size() <= target) break;
+            seen_txs.erase(h);
+        }
+    }
+
+    // Two different signed txs for the same (sender, nonce). Returns true the first time 'tx' is seen
+    // in that slot, so the caller relays it once and the conflict becomes visible network-wide.
+    bool record_conflict(const Hash& existing, const Transaction& tx) {
+        Hash h = tx.hash();
+        auto slot = std::make_pair(tx.sender, tx.nonce);
+        auto [sit, fresh_slot] = nonce_slots.try_emplace(slot);
+        if (fresh_slot) {
+            slot_order.push_back(slot);
+            while (slot_order.size() > kMaxConflictSlots) {
+                auto old = slot_order.front();
+                slot_order.pop_front();
+                if (auto o = nonce_slots.find(old); o != nonce_slots.end()) {
+                    for (const auto& oh : o->second) {
+                        conflicted.erase(oh);
+                        conflict_txs.erase(oh);
+                    }
+                    nonce_slots.erase(o);
+                }
+            }
+            sit = nonce_slots.find(slot);
+            if (sit == nonce_slots.end()) return false;
+        }
+        sit->second.insert(existing);
+        conflicted[existing] = slot;
+        if (sit->second.count(h)) return false;
+        if (sit->second.size() >= kMaxPerConflictSlot) return false;
+        sit->second.insert(h);
+        conflicted[h] = slot;
+        if (!in_mempool(h)) conflict_txs[h] = tx;
+        log_line("warn", "conflicting tx " + hex_encode(h).substr(0, 16) + " spends the same nonce as " + hex_encode(existing).substr(0, 16));
+        return true;
+    }
+
+    // Drop mempool txs that a block already included, whose nonce is now used, or that expired.
+    // Relay bookkeeping only: block validity never looks at the mempool.
+    void prune_mempool(uint64_t now) {
+        last_pruned_tip = tip().hash();
+        last_prune_ms = now;
+        std::vector<MempoolTx> keep;
+        std::vector<Transaction> replaced;  // nonce used by a different confirmed tx
+        keep.reserve(mempool.size());
+        for (auto& m : mempool) {
+            Hash h = m.tx.hash();
+            bool mined = included.count(h) != 0;
+            bool stale = !mined && m.tx.nonce < state.account(m.tx.sender).nonce;
+            bool expired = m.received_ms && now > m.received_ms && now - m.received_ms > kMempoolExpiryMs;
+            if (mined || stale || expired) {
+                store.delete_mempool(h);
+                if (stale) replaced.push_back(m.tx);
+            } else {
+                keep.push_back(std::move(m));
+            }
+        }
+        mempool = std::move(keep);
+        // A pending tx whose nonce was taken by a different confirmed tx was double-spent: flag it.
+        uint64_t th = tip().height;
+        for (const auto& tx : replaced) {
+            Hash h = tx.hash();
+            for (uint64_t ht = th; ht > 0 && th - ht < kMaxReorgDepth; --ht) {
+                auto bit = blocks.find(ht);
+                if (bit == blocks.end()) break;
+                bool hit = false;
+                for (const auto& other : bit->second.txs)
+                    if (other.sender == tx.sender && other.nonce == tx.nonce && other.hash() != h) {
+                        record_conflict(other.hash(), tx);
+                        hit = true;
+                    }
+                if (hit) break;
+            }
+        }
+        for (auto it = conflict_txs.begin(); it != conflict_txs.end();) {
+            if (it->second.nonce < state.account(it->second.sender).nonce) it = conflict_txs.erase(it);
+            else ++it;
+        }
+    }
+    void maybe_prune(uint64_t now) {
+        if (tip().hash() != last_pruned_tip || now - last_prune_ms > 30000) prune_mempool(now);
+    }
+
+    AdmitResult try_admit(Transaction tx, bool persist, uint64_t peer, bool local) {
+        Hash hash = tx.hash();
+        if (included.count(hash)) {
+            if (peer || local) note_seen(hash, peer, local);
+            return {AdmitCode::Known, hash, "transaction is already in a block"};
+        }
+        if (in_mempool(hash)) {
+            if (peer || local) note_seen(hash, peer, local);
+            return {AdmitCode::Known, hash, "transaction is already in the mempool"};
+        }
+        if (conflict_txs.count(hash)) {
+            if (peer || local) note_seen(hash, peer, local);
+            return {AdmitCode::ConflictKnown, hash, "that nonce is already pending"};
+        }
+        if (mempool.size() >= kMaxMempool) return {AdmitCode::Rejected, hash, "mempool is full"};
+        try {
+            static_check(tx, cfg.chain_id, min_fee, parsed.federation);
+        } catch (const std::exception& e) {
+            return {AdmitCode::Invalid, hash, e.what()};
+        }
+        uint64_t cur = state.account(tx.sender).nonce;
+        if (tx.nonce < cur) return {AdmitCode::Rejected, hash, "nonce too low: account is at " + std::to_string(cur)};
+        if (tx.nonce > cur + 32) return {AdmitCode::Rejected, hash, "nonce is too far ahead of the account"};
+        for (const auto& m : mempool) {
+            if (m.tx.sender == tx.sender && m.tx.nonce == tx.nonce) {
+                note_seen(hash, peer, local);
+                bool fresh = record_conflict(m.tx.hash(), tx);
+                return {fresh ? AdmitCode::ConflictNew : AdmitCode::ConflictKnown, hash, "that nonce is already pending"};
+            }
+        }
+        note_seen(hash, peer, local);
+        if (persist) store.put_mempool(hash, tx.to_bytes());
+        mempool.push_back({std::move(tx), now_ms()});
+        return {AdmitCode::Accepted, hash, ""};
+    }
+
+    Hash admit(Transaction tx, bool persist, bool local = true) {
+        auto res = try_admit(std::move(tx), persist, 0, local);
+        if (res.code != AdmitCode::Accepted) throw Error(res.error);
+        return res.hash;
+    }
+
+    Hash enqueue_faucet(Pubkey to, uint64_t amount) {
+        if (!cfg.is_leader() || !cfg.enable_faucet) throw Error("faucet is disabled on this node");
+        if (!sequencer) throw Error("sequencer key is not configured");
+        uint64_t available = state.account(sequencer->public_key).balance;
+        if (available < amount + min_fee) throw Error("miner TCH balance cannot cover the faucet plus the fee");
+        uint64_t nonce = state.account(sequencer->public_key).nonce;
+        for (const auto& m : mempool)
+            if (m.tx.sender == sequencer->public_key) nonce = std::max(nonce, m.tx.nonce + 1);
+        auto tx = Transaction::transfer(sequencer->public_key, to, amount, min_fee, nonce, cfg.chain_id);
+        tx.sign(*sequencer);
+        return admit(std::move(tx), true);
+    }
+
+    void produce(uint64_t now) {
+        if (!cfg.is_leader()) return;
+        uint64_t slot = cfg.slot_ms == 0 ? now : now / cfg.slot_ms;
+        if (last_slot && *last_slot == slot) return;
+        last_slot = slot;
+        if (mempool.empty() && !cfg.consensus.mine) return;
+        std::map<Hash, uint64_t> received;
+        std::vector<Transaction> pool;
+        for (const auto& m : mempool) {
+            received[m.tx.hash()] = m.received_ms;
+            pool.push_back(m.tx);
+        }
+        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot);
+        std::vector<Hash> remove;
+        for (const auto& [hash, reason] : prepared.rejected) {
+            if (hash != Hash{}) {
+                if (!receipts.count(hash)) rejections[hash] = reason;
+                remove.push_back(hash);
+            }
+        }
+        if (prepared.txs.empty() && !cfg.consensus.mine) {
+            mempool.erase(std::remove_if(mempool.begin(), mempool.end(),
+                                         [&](const MempoolTx& m) {
+                                             return std::find(remove.begin(), remove.end(), m.tx.hash()) != remove.end();
+                                         }),
+                          mempool.end());
+            for (const auto& h : remove) store.delete_mempool(h);
+            return;
+        }
+        Hash parent = tip().hash();
+        uint64_t height = tip().height + 1;
+        std::vector<Hash> tx_hashes;
+        uint64_t fees = 0;
+        for (const auto& tx : prepared.txs) {
+            tx_hashes.push_back(tx.hash());
+            fees += tx.fee;
+        }
+        auto emission = cfg.consensus.emission();
+        uint64_t coinbase = subsidy_coinbase(state, fees, height, emission);
+        Pubkey payer = cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer;
+        State mined = apply_coinbase(prepared.state, payer, coinbase, fees, height, emission);
+        Block block;
+        block.chain_id = cfg.chain_id;
+        block.height = height;
+        block.parent = parent;
+        block.slot = slot;
+        block.timestamp_ms = now;
+        block.state_root = mined.root();
+        block.waves = prepared.waves;
+        block.tx_root = (height >= cfg.consensus.fork1_height) ? fork1_tx_root(block, tx_hashes)
+                                                              : merkle_root(tx_hashes);
+        block.coinbase = coinbase;
+        block.bits = expected_bits(height, parent);
+        block.miner = cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer;
+        block.txs = prepared.txs;
+        mine_block(block);
+        if (!sequencer) throw Error("leader is missing the sequencer key");
+        block.sign(*sequencer);
+        std::set<Hash> included_now;
+        for (const auto& tx : block.txs) included_now.insert(tx.hash());
+        check_and_apply(block, received, true);
+        std::vector<MempoolTx> next_pool;
+        for (auto& tx : prepared.deferred) {
+            if (!included_now.count(tx.hash()) && std::find(remove.begin(), remove.end(), tx.hash()) == remove.end()) {
+                uint64_t rec = received.count(tx.hash()) ? received[tx.hash()] : now;
+                next_pool.push_back({std::move(tx), rec});
+            }
+        }
+        mempool = std::move(next_pool);
+        for (const auto& h : remove)
+            if (!included_now.count(h)) store.delete_mempool(h);
+        log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()));
+    }
+
+    Hash force_mine(uint64_t now) {
+        uint64_t before = tip().height;
+        last_slot.reset();
+        bool previous = cfg.consensus.mine;
+        cfg.consensus.mine = true;
+        try {
+            produce(now);
+        } catch (...) {
+            cfg.consensus.mine = previous;  // a failed nonce search must not leave the node mining on its own
+            throw;
+        }
+        cfg.consensus.mine = previous;
+        if (tip().height == before) throw Error("the miner did not extend the chain");
+        return tip().hash();
+    }
+
+    void maybe_seal(uint64_t now) {
+        if (!cfg.is_leader()) return;
+        uint64_t first = batches.empty() ? 1 : batches.back().header.last_height + 1;
+        uint64_t tip_h = tip().height;
+        if (tip_h < first) return;
+        uint64_t tx_count = 0;
+        for (uint64_t h = first; h <= tip_h; ++h) {
+            auto it = blocks.find(h);
+            if (it != blocks.end()) tx_count += it->second.txs.size();
+        }
+        BatchPolicy policy{cfg.batch.max_blocks, cfg.batch.max_txs, cfg.batch.max_interval_ms};
+        if (!should_seal(tip_h - first + 1, tx_count, now - last_seal_ms, policy)) return;
+        seal(first, tip_h);
+        last_seal_ms = now;
+    }
+
+    void seal(uint64_t first, uint64_t last) {
+        uint64_t number = batches.empty() ? 1 : batches.back().header.number + 1;
+        auto [header, proof, blob] = prove_range(first, last, number);
+        Hash batch_hash = header.batch_hash();
+        da.put(blob);
+        LiveBatch live;
+        live.header = header;
+        live.batch_hash = batch_hash;
+        live.proof = proof;
+        live.finality = Finality::Proven;
+        auto dumped = batch_json(live).dump();
+        store.put_batch(number, std::vector<uint8_t>(dumped.begin(), dumped.end()));
+        log_line("info", "proved batch " + std::to_string(number));
+        batches.push_back(std::move(live));
+    }
+
+    std::tuple<BatchHeader, Proof, std::vector<uint8_t>> prove_range(uint64_t first, uint64_t last, uint64_t number) const {
+        if (!prover_key) throw Error("prover key is required to seal a batch");
+        auto prev = snapshots.find(first - 1);
+        auto next = snapshots.find(last);
+        if (prev == snapshots.end() || next == snapshots.end()) throw Error("missing snapshot");
+        DaBlob blob = blob_for(first, last, number, next->second);
+        auto bytes = blob.to_bytes();
+        BatchHeader header;
+        header.chain_id = cfg.chain_id;
+        header.number = number;
+        header.first_height = first;
+        header.last_height = last;
+        header.prev_root = prev->second.root();
+        header.new_root = next->second.root();
+        std::vector<Hash> tx_hashes;
+        for (uint64_t h = first; h <= last; ++h) {
+            for (const auto& tx : blocks.at(h).txs) tx_hashes.push_back(tx.hash());
+        }
+        header.tx_root = merkle_root(tx_hashes);
+        header.da_commitment = sha256(bytes);
+        Statement st{header.prev_root, header.new_root, header.batch_hash(), header.da_commitment};
+        Proof proof;
+        prove_statement(*prover_key, st, proof);
+        return {header, proof, bytes};
+    }
+
+    DaBlob blob_for(uint64_t first, uint64_t last, uint64_t number, const State& st) const {
+        DaBlob blob;
+        blob.chain_id = cfg.chain_id;
+        blob.batch_number = number;
+        blob.first_height = first;
+        blob.last_height = last;
+        blob.tch_minted = st.tch_minted;
+        for (uint64_t h = first; h <= last; ++h)
+            for (const auto& tx : blocks.at(h).txs) blob.tx_hashes.push_back(tx.hash());
+        for (const auto& [addr, acct] : st.accounts) {
+            if (acct.empty()) continue;
+            blob.accounts.push_back({addr, acct.balance, acct.xsat, acct.nonce});
+        }
+        blob.deposits.assign(st.deposits.begin(), st.deposits.end());
+        return blob;
+    }
+    std::vector<uint8_t> blob_bytes(uint64_t first, uint64_t last, uint64_t number) const {
+        return blob_for(first, last, number, snapshots.at(last)).to_bytes();
+    }
+    void check_batch(const LiveBatch& live) const {
+        auto st = snapshots.at(live.header.last_height);
+        if (st.root() != live.header.new_root) throw Error("stored batch new_root mismatch");
+        if (snapshots.at(live.header.first_height - 1).root() != live.header.prev_root) throw Error("stored batch prev_root mismatch");
+        if (blob_for(live.header.first_height, live.header.last_height, live.header.number, st).commitment() != live.header.da_commitment)
+            throw Error("stored batch data-availability commitment mismatch");
+        if (live.header.batch_hash() != live.batch_hash) throw Error("stored batch hash mismatch");
+        Statement statement{live.header.prev_root, live.header.new_root, live.batch_hash, live.header.da_commitment};
+        verify_with_key(statement, live.proof, parsed.prover);
+    }
+    Finality finality_of(uint64_t height) const {
+        for (auto it = batches.rbegin(); it != batches.rend(); ++it) {
+            if (height >= it->header.first_height && height <= it->header.last_height) return it->finality;
+        }
+        return Finality::Soft;
+    }
+
+    void refresh_anchors(const std::vector<AnchorObservation>& anchors, const std::vector<TxObs>& obs) {
+        uint64_t required = cfg.finality_confirmations;
+        std::vector<uint64_t> changed;
+        for (auto& batch : batches) {
+            const AnchorObservation* found = nullptr;
+            for (const auto& a : anchors) {
+                if (a.commitment.batch_number == batch.header.number && a.commitment.batch_hash == batch.batch_hash &&
+                    a.commitment.state_root == batch.header.new_root) {
+                    if (!found || a.height >= found->height) found = &a;
+                }
+            }
+            if (found) {
+                batch.anchor_txid = found->txid;
+                batch.confirmations = static_cast<int64_t>(found->confs);
+                batch.finality = found->confs >= required ? Finality::Finalized : Finality::Anchored;
+                changed.push_back(batch.header.number);
+                continue;
+            }
+            if (!batch.anchor_txid) continue;
+            const TxObs* observation = nullptr;
+            for (const auto& o : obs)
+                if (o.txid == *batch.anchor_txid) observation = &o;
+            if (!observation) continue;
+            if (observation->step.kind == FinalityStepKind::Conflicted) {
+                uint64_t age = now_ms() - batch.anchor_sent_ms;
+                if (batch.anchor_sent_ms == 0 || age > 5000) {
+                    log_line("warn", "anchor " + *batch.anchor_txid + " for batch " + std::to_string(batch.header.number) +
+                                         " left the settlement chain; will anchor again");
+                    batch.history.push_back(*batch.anchor_txid);
+                    batch.anchor_txid.reset();
+                    batch.confirmations = -1;
+                    batch.finality = Finality::Proven;
+                    changed.push_back(batch.header.number);
+                }
+            } else if (observation->step.kind == FinalityStepKind::InMempool) {
+                batch.finality = Finality::Broadcast;
+                batch.confirmations = 0;
+                changed.push_back(batch.header.number);
+            } else if (observation->step.kind == FinalityStepKind::Anchored) {
+                batch.finality = Finality::Anchored;
+                batch.confirmations = static_cast<int64_t>(observation->step.confs);
+                changed.push_back(batch.header.number);
+            } else {
+                batch.finality = Finality::Finalized;
+                batch.confirmations = static_cast<int64_t>(observation->step.confs);
+                changed.push_back(batch.header.number);
+            }
+        }
+        for (auto number : changed) {
+            for (const auto& batch : batches)
+                if (batch.header.number == number) {
+                    auto dumped = batch_json(batch).dump();
+                    store.put_batch(number, std::vector<uint8_t>(dumped.begin(), dumped.end()));
+                }
+        }
+    }
+
+    void consider_deposits(const std::vector<SeenDeposit>& deposits) {
+        if (!cfg.is_leader()) return;
+        uint64_t required = cfg.finality_confirmations;
+        std::vector<Hash> in_chain;
+        for (const auto& d : deposits)
+            if (d.txid_bytes != Hash{}) in_chain.push_back(d.txid_bytes);
+        std::vector<Hash> credited(state.deposits.begin(), state.deposits.end());
+        BridgeBook book;
+        book.paused = bridge_paused;
+        book.pause_reason = pause_reason;
+        book.observe_credited(credited, in_chain);
+        if (book.paused) {
+            if (!bridge_paused) log_line("error", "bridge paused");
+            bridge_paused = true;
+            pause_reason = book.pause_reason;
+            return;
+        }
+        if (!federation) return;
+        uint64_t nonce = state.account(federation->public_key).nonce;
+        for (const auto& m : mempool)
+            if (m.tx.sender == federation->public_key) nonce = std::max(nonce, m.tx.nonce + 1);
+        for (const auto& deposit : deposits) {
+            if (deposit.confs < required || deposit.txid_bytes == Hash{}) continue;
+            if (state.deposits.count(deposit.txid_bytes)) continue;
+            bool pending = false;
+            for (const auto& m : mempool)
+                if (m.tx.btc_txid && *m.tx.btc_txid == deposit.txid_bytes) pending = true;
+            if (pending || deposit.recipient == kSystemDepositsKey) continue;
+            auto tx = Transaction::deposit(federation->public_key, deposit.recipient, deposit.sats, nonce, cfg.chain_id,
+                                           deposit.txid_bytes);
+            tx.sign(*federation);
+            try {
+                admit(std::move(tx), true);
+                ++nonce;
+            } catch (const std::exception& e) {
+                log_line("warn", std::string("deposit not queued: ") + e.what());
+            }
+        }
+    }
+
+    std::optional<AnchorJob> take_anchor_job() {
+        if (!cfg.is_leader() || btc_fatal || anchor_inflight) return std::nullopt;
+        for (const auto& batch : batches) {
+            if (batch.finality == Finality::Proven && !batch.anchor_txid) {
+                AnchorCommitment c{batch.header.number, batch.header.new_root, batch.batch_hash};
+                anchor_inflight = batch.header.number;
+                return AnchorJob{batch.header.number, c.encode()};
+            }
+        }
+        return std::nullopt;
+    }
+    void note_anchor(uint64_t number, const std::optional<std::string>& txid, const std::optional<std::string>& err) {
+        anchor_inflight.reset();
+        for (auto& batch : batches) {
+            if (batch.header.number != number) continue;
+            if (txid) {
+                log_line("info", "anchored batch " + std::to_string(number) + " in " + *txid);
+                batch.anchor_txid = txid;
+                batch.finality = Finality::Broadcast;
+                batch.confirmations = 0;
+                batch.anchor_sent_ms = now_ms();
+            } else {
+                log_line("warn", "anchor broadcast failed: " + err.value_or(""));
+                batch.finality = Finality::Proven;
+                batch.anchor_txid.reset();
+            }
+            auto dumped = batch_json(batch).dump();
+            store.put_batch(number, std::vector<uint8_t>(dumped.begin(), dumped.end()));
+        }
+    }
+
+    std::optional<PayoutJob> take_payout() {
+        if (!cfg.is_leader() || bridge_paused || btc_fatal || !cfg.bridge) return std::nullopt;
+        if (cfg.bridge->sign_wifs.size() < cfg.bridge->threshold) return std::nullopt;
+        const Withdrawal* candidate = nullptr;
+        for (const auto& [hash, w] : withdrawals) {
+            (void)hash;
+            if (!w.payout_txid && !w.error && !inflight_payouts.count(w.tx_hash) && finality_of(w.height) == Finality::Finalized) {
+                candidate = &w;
+                break;
+            }
+        }
+        if (!candidate) return std::nullopt;
+        if (candidate->amount <= cfg.bridge->miner_fee_sats) {
+            withdrawals[candidate->tx_hash].error = "withdrawal does not cover the settlement miner fee";
+            return std::nullopt;
+        }
+        auto inputs = select_utxos(utxos, candidate->amount);
+        if (!inputs) return std::nullopt;
+        inflight_payouts.insert(candidate->tx_hash);
+        for (const auto& input : *inputs) {
+            utxos.erase(std::remove_if(utxos.begin(), utxos.end(),
+                                       [&](const BridgeUtxo& u) { return u.txid == input.txid && u.vout == input.vout; }),
+                        utxos.end());
+        }
+        return PayoutJob{candidate->tx_hash, candidate->btc_address, candidate->amount, *inputs};
+    }
+    void finish_payout(const Hash& hash, const std::optional<std::string>& txid, const std::string& err) {
+        inflight_payouts.erase(hash);
+        if (txid) {
+            withdrawals[hash].payout_txid = txid;
+            store.put_payout(hash, *txid);
+            log_line("info", "paid withdrawal " + hex_encode(hash));
+        } else {
+            log_line("warn", "withdrawal payout failed: " + err);
+        }
+    }
+
+    static std::optional<std::vector<BridgeUtxo>> select_utxos(std::vector<BridgeUtxo> utxos, uint64_t need) {
+        std::sort(utxos.begin(), utxos.end(), [](const BridgeUtxo& a, const BridgeUtxo& b) {
+            return std::tie(a.sats, a.vout) < std::tie(b.sats, b.vout);
+        });
+        for (const auto& u : utxos)
+            if (u.sats >= need) return std::vector<BridgeUtxo>{u};
+        std::vector<BridgeUtxo> chosen;
+        uint64_t sum = 0;
+        for (const auto& u : utxos) {
+            sum += u.sats;
+            chosen.push_back(u);
+            if (sum >= need) return chosen;
+        }
+        return std::nullopt;
+    }
+};
+
+}  // namespace detail
+
+namespace {
+
+using namespace detail;
+
+// RPC server limits (hardening, not consensus).
+static constexpr size_t kMaxRpcHeaderBytes = 16 * 1024;        // request line + headers
+static constexpr size_t kMaxRpcBodyBytes = 1024 * 1024;        // 1 MB body cap (M-3)
+static constexpr int kMaxRpcNesting = 64;                      // JSON nesting depth limit (H-1)
+static constexpr int kRpcIoTimeoutSecs = 10;                   // socket read/write timeout (M-3)
+static constexpr int kMaxRpcConnections = 32;                  // concurrent RPC connections (M-3)
+static constexpr int kRpcBusyWaitMs = 2000;                    // how long a request may wait for a free slot
+
+struct HttpRequest {
+    std::string headers;  // request line + header lines, as received
+    std::string body;
+};
+
+struct HttpReject {
+    int status;
+    std::string message;
+};
+
+std::string lower_copy(std::string v) {
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
+    return v;
+}
+
+std::string trim_copy(const std::string& v) {
+    size_t a = v.find_first_not_of(" \t");
+    if (a == std::string::npos) return "";
+    size_t b = v.find_last_not_of(" \t\r");
+    return v.substr(a, b - a + 1);
+}
+
+// Collects the values of one header (lower-case name), in order.
+std::vector<std::string> header_values(const std::string& headers, const std::string& name) {
+    std::vector<std::string> out;
+    std::istringstream in(headers);
+    std::string line;
+    std::getline(in, line);  // request line
+    while (std::getline(in, line)) {
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        if (lower_copy(trim_copy(line.substr(0, colon))) == name) out.push_back(trim_copy(line.substr(colon + 1)));
+    }
+    return out;
+}
+
+bool is_loopback_host_name(std::string name) {
+    name = lower_copy(trim_copy(name));
+    if (name.size() >= 2 && name.front() == '[' && name.back() == ']') name = name.substr(1, name.size() - 2);
+    return name == "127.0.0.1" || name == "localhost" || name == "::1";
+}
+
+// "host[:port]" with an optional [ipv6] form. Returns the host part.
+std::string host_without_port(const std::string& value) {
+    std::string v = trim_copy(value);
+    if (!v.empty() && v.front() == '[') {
+        auto close = v.find(']');
+        return close == std::string::npos ? v : v.substr(0, close + 1);
+    }
+    auto first = v.find(':');
+    if (first != std::string::npos && v.find(':', first + 1) == std::string::npos) return v.substr(0, first);
+    return v;  // no port, or a bare IPv6 literal
+}
+
+// M-2: the node RPC is for local callers only (the gateway and the miner UI on this machine).
+// Reject requests whose Host is not a loopback name (DNS rebinding) and any request that carries an
+// Origin header (browsers send one on cross-site POSTs; the gateway and UI never do).
+void check_rpc_headers(const HttpRequest& req) {
+    auto hosts = header_values(req.headers, "host");
+    if (hosts.size() > 1) throw HttpReject{400, "duplicate Host header"};
+    if (hosts.size() == 1 && !is_loopback_host_name(host_without_port(hosts[0])))
+        throw HttpReject{403, "forbidden: Host must be a loopback name"};
+    for (const auto& o : header_values(req.headers, "origin"))
+        if (!o.empty()) throw HttpReject{403, "forbidden: browser Origin not allowed on the node RPC"};
+    if (header_values(req.headers, "content-length").size() > 1) throw HttpReject{400, "duplicate Content-Length header"};
+    if (!header_values(req.headers, "transfer-encoding").empty())
+        throw HttpReject{400, "Transfer-Encoding is not supported"};
+}
+
+HttpRequest read_http(int fd) {
+    std::string buf;
+    char tmp[4096];
+    while (buf.find("\r\n\r\n") == std::string::npos) {
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) throw Error("no http headers");
+        buf.append(tmp, tmp + n);
+        auto e = buf.find("\r\n\r\n");
+        if ((e == std::string::npos ? buf.size() : e) > kMaxRpcHeaderBytes) throw HttpReject{431, "request headers too large"};
+    }
+    auto end = buf.find("\r\n\r\n");
+    HttpRequest req;
+    req.headers = buf.substr(0, end);
+    check_rpc_headers(req);
+    size_t content_len = 0;
+    auto lengths = header_values(req.headers, "content-length");
+    if (!lengths.empty()) {
+        const std::string& v = lengths[0];
+        if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) throw HttpReject{400, "bad Content-Length"};
+        if (v.size() > 12) throw HttpReject{413, "request body too large"};
+        content_len = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+    }
+    if (content_len > kMaxRpcBodyBytes) throw HttpReject{413, "request body too large"};
+    std::string body = buf.substr(end + 4);
+    if (body.size() > kMaxRpcBodyBytes) throw HttpReject{413, "request body too large"};
+    while (body.size() < content_len) {
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        body.append(tmp, tmp + n);
+        if (body.size() > kMaxRpcBodyBytes) throw HttpReject{413, "request body too large"};
+    }
+    if (body.size() < content_len) throw Error("short body");
+    req.body = body.substr(0, content_len);
+    return req;
+}
+
+// H-1: true if the JSON text nests arrays/objects deeper than limit. Brackets inside strings are ignored.
+bool json_nesting_exceeds(const std::string& text, int limit) {
+    int depth = 0;
+    bool in_string = false, escaped = false;
+    for (unsigned char c : text) {
+        if (in_string) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') in_string = true;
+        else if (c == '[' || c == '{') { if (++depth > limit) return true; }
+        else if (c == ']' || c == '}') { if (depth > 0) --depth; }
+    }
+    return false;
+}
+
+// M-1: compare without leaking how many leading bytes matched.
+bool constant_time_equal(const std::string& a, const std::string& b) {
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    size_t n = std::max<size_t>(std::max(a.size(), b.size()), 1);
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char x = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        unsigned char y = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(x ^ y);
+    }
+    return diff == 0;
+}
+
+nlohmann::json arg(const nlohmann::json& params, const char* key, size_t pos) {
+    if (params.is_object() && params.contains(key)) return params[key];
+    if (params.is_array()) {
+        if (!params.empty() && params[0].is_object() && params[0].contains(key)) return params[0][key];
+        if (pos < params.size()) return params[pos];
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+bool NodeConfig::is_leader() const { return mode == "leader" || mode == "Leader"; }
+
+NodeConfig NodeConfig::from_toml(const std::string& text) {
+    std::map<std::string, std::map<std::string, std::string>> tables;
+    std::vector<std::map<std::string, std::string>> allocs;
+    std::string current = "root";
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        line = trim(line);
+        if (line.empty()) continue;
+        if (line.rfind("[[", 0) == 0) {
+            current = "alloc";
+            allocs.push_back({});
+            continue;
+        }
+        if (line.front() == '[') {
+            current = line.substr(1, line.find(']') - 1);
+            continue;
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto key = trim(line.substr(0, eq));
+        auto val = trim(line.substr(eq + 1));
+        if (current == "alloc" && !allocs.empty()) allocs.back()[key] = val;
+        else tables[current][key] = val;
+    }
+    auto get = [&](const std::string& table, const std::string& key, const std::string& fallback = "") {
+        auto t = tables.find(table);
+        if (t == tables.end()) return fallback;
+        auto it = t->second.find(key);
+        return it == t->second.end() ? fallback : unquote(it->second);
+    };
+    auto getu = [&](const std::string& table, const std::string& key, uint64_t fallback) {
+        auto raw = get(table, key, "");
+        return raw.empty() ? fallback : parse_u64(raw, fallback);
+    };
+    NodeConfig cfg;
+    cfg.network = network_from_name(get("root", "network"));
+    auto params = network_params(cfg.network);
+    bool listen_set = tables["root"].count("listen") != 0;
+    bool pow_set = tables["consensus"].count("pow_limit_bits") != 0;
+    cfg.chain_id = get("root", "chain_id");
+    if (cfg.chain_id.empty()) cfg.chain_id = params.chain_id;
+    cfg.data_dir = get("root", "data_dir");
+    if (cfg.data_dir.empty()) cfg.data_dir = default_data_dir(cfg.network);
+    cfg.listen = listen_set ? get("root", "listen")
+                            : (cfg.network == NetworkKind::Regtest ? "127.0.0.1:0"
+                                                                   : "127.0.0.1:" + std::to_string(params.rpc_port));
+    auto p2p_flag = get("root", "p2p", "");
+    if (p2p_flag == "false") cfg.p2p_enabled = false;
+    else if (p2p_flag == "true") cfg.p2p_enabled = true;
+    else cfg.p2p_enabled = cfg.network != NetworkKind::Regtest;
+    cfg.p2p_listen = get("root", "p2p_listen");
+    if (cfg.p2p_listen.empty() && cfg.p2p_enabled) cfg.p2p_listen = "127.0.0.1:" + std::to_string(params.p2p_port);
+    auto csv = [](std::string raw) {
+        std::vector<std::string> out;
+        raw = trim(raw);
+        if (raw.size() >= 2 && raw.front() == '[') raw = raw.substr(1, raw.size() - 2);
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            item = unquote(trim(item));
+            if (!item.empty()) out.push_back(item);
+        }
+        return out;
+    };
+    cfg.addnode = csv(get("root", "addnode"));
+    cfg.connect_peers = csv(get("root", "connect"));
+    cfg.dns_seeds = csv(get("root", "dnsseed"));
+    cfg.seed_nodes = csv(get("root", "seednode"));
+    cfg.mode = get("root", "mode", "leader");
+    cfg.rpc_token = get("root", "rpc_token");
+    cfg.peer_url = get("root", "peer_url");
+    cfg.slot_ms = getu("root", "slot_ms", 400);
+    cfg.max_txs_per_slot = static_cast<size_t>(getu("root", "max_txs_per_slot", 512));
+    cfg.finality_confirmations = getu("root", "finality_confirmations", 6);
+    cfg.enable_faucet = get("root", "enable_faucet", cfg.network == NetworkKind::Mainnet ? "false" : "true") != "false";
+    cfg.display_btc_price_usd = getu("root", "display_btc_price_usd", 100000);
+    cfg.genesis_timestamp_ms = getu("root", "genesis_timestamp_ms", 0);
+    auto ghex = get("root", "genesis_block_hex");
+    if (!ghex.empty()) cfg.genesis_block_hex = ghex;
+    cfg.fees.execution_fee = getu("fees", "execution_fee", 1);
+    cfg.fees.anchor_vbytes = getu("fees", "anchor_vbytes", 202);
+    cfg.fees.sat_per_vb = getu("fees", "sat_per_vb", 50);
+    cfg.fees.spread_txs = getu("fees", "spread_txs", 4096);
+    cfg.batch.max_blocks = getu("batch", "max_blocks", 30);
+    cfg.batch.max_txs = getu("batch", "max_txs", 4096);
+    cfg.batch.max_interval_ms = getu("batch", "max_interval_ms", 60000);
+    cfg.consensus.halving_interval = getu("consensus", "halving_interval", kHalvingInterval);
+    cfg.consensus.initial_subsidy = getu("consensus", "initial_subsidy", kInitialSubsidy);
+    cfg.consensus.max_supply = getu("consensus", "max_supply", kMaxSupplyBase);
+    cfg.consensus.retarget_interval = getu("consensus", "retarget_interval", kRetargetInterval);
+    cfg.consensus.fork1_height = getu("consensus", "fork1_height", kFork1Height);
+    cfg.consensus.target_spacing_secs = getu("consensus", "target_spacing_secs", kTargetSpacingSecs);
+    cfg.consensus.pow_limit_bits = static_cast<uint32_t>(getu("consensus", "pow_limit_bits", params.pow_limit_bits));
+    if (!pow_set) cfg.consensus.pow_limit_bits = params.pow_limit_bits;
+    cfg.consensus.force_pow_limit = get("consensus", "force_pow_limit", "false") == "true";
+    auto payout = get("root", "miner_payout");
+    if (!payout.empty()) cfg.miner_payout = decode_address(payout);
+    cfg.consensus.mine = get("consensus", "mine", "false") == "true";
+    cfg.genesis.sequencer = get("genesis", "sequencer");
+    cfg.genesis.prover = get("genesis", "prover");
+    cfg.genesis.faucet = get("genesis", "faucet");
+    cfg.genesis.federation = get("genesis", "federation");
+    cfg.genesis.fee_collector = get("genesis", "fee_collector");
+    for (const auto& a : allocs) {
+        Allocation al;
+        al.address = unquote(a.count("address") ? a.at("address") : "");
+        al.amount = parse_u64(unquote(a.count("amount") ? a.at("amount") : "0"), 0);
+        cfg.genesis.allocations.push_back(al);
+    }
+    cfg.keys.sequencer_secret = get("keys", "sequencer_secret");
+    cfg.keys.prover_secret = get("keys", "prover_secret");
+    cfg.keys.faucet_secret = get("keys", "faucet_secret");
+    cfg.keys.federation_secret = get("keys", "federation_secret");
+    if (tables.count("bitcoin")) {
+        bool enable = get("bitcoin", "enable", cfg.network == NetworkKind::Mainnet ? "false" : "true") == "true";
+        if (enable) {
+        BitcoinConfig b;
+        b.enable = true;
+        b.allow_mainnet = get("bitcoin", "allow_mainnet", "false") == "true";
+        b.network = get("bitcoin", "network");
+        b.rpc_url = get("bitcoin", "rpc_url");
+        b.rpc_user = get("bitcoin", "rpc_user");
+        b.rpc_password = get("bitcoin", "rpc_password");
+        b.anchor_wallet = get("bitcoin", "anchor_wallet");
+        if (b.network == "mainnet") {
+            if (!b.allow_mainnet) throw Error("settlement mainnet stays off until bitcoin.allow_mainnet = true");
+        } else if (b.network != "regtest" && b.network != "signet" && b.network != "testnet") {
+            throw Error("bitcoin.network '" + b.network + "' is not allowed (regtest, signet, testnet)");
+        }
+        cfg.bitcoin = b;
+        }
+    }
+    if (tables.count("bridge")) {
+        bool bridge_on = get("bridge", "enable", cfg.network == NetworkKind::Mainnet ? "false" : "true") == "true";
+        if (!bridge_on) {
+            // left unset
+        } else {
+        BridgeConfig b;
+        b.enable = true;
+        b.threshold = static_cast<uint8_t>(getu("bridge", "threshold", 2));
+        b.redeem_script_hex = get("bridge", "redeem_script_hex");
+        b.address = get("bridge", "address");
+        b.miner_fee_sats = getu("bridge", "miner_fee_sats", 10000);
+        auto parse_list = [](std::string raw) {
+            std::vector<std::string> out;
+            raw = trim(raw);
+            if (raw.size() >= 2 && raw.front() == '[') raw = raw.substr(1, raw.size() - 2);
+            std::stringstream ss(raw);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                item = unquote(trim(item));
+                if (!item.empty()) out.push_back(item);
+            }
+            return out;
+        };
+        b.pubkey_hex = parse_list(tables["bridge"].count("pubkey_hex") ? tables["bridge"]["pubkey_hex"] : "");
+        b.sign_wifs = parse_list(tables["bridge"].count("sign_wifs") ? tables["bridge"]["sign_wifs"] : "");
+        cfg.bridge = b;
+        }
+    }
+    if (cfg.network == NetworkKind::Mainnet) {
+        for (const auto& alloc : cfg.genesis.allocations)
+            if (alloc.amount != 0) throw Error("mainnet genesis has no premine");
+    }
+    if (cfg.chain_id.empty() || cfg.chain_id.size() > 64) throw Error("chain_id must be 1..=64 bytes");
+    if (cfg.slot_ms == 0) throw Error("slot_ms must be > 0");
+    return cfg;
+}
+
+Block build_genesis(const NodeConfig& cfg, const Keypair& sequencer) {
+    auto parsed = detail::parse_genesis(cfg.genesis);
+    if (sequencer.public_key != parsed.sequencer) throw Error("sequencer secret does not match the genesis sequencer account");
+    auto emission = cfg.consensus.emission();
+    auto [state, coinbase] = detail::genesis_state(parsed, sequencer.public_key, emission);
+    Block block;
+    block.chain_id = cfg.chain_id;
+    block.height = 0;
+    block.timestamp_ms = cfg.genesis_timestamp_ms;
+    block.state_root = state.root();
+    block.tx_root = merkle_root({});
+    block.coinbase = coinbase;
+    block.bits = cfg.consensus.pow_limit_bits;
+    block.miner = sequencer.public_key;
+    detail::mine_block(block);
+    block.sign(sequencer);
+    return block;
+}
+
+struct Handle::Shared {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+    std::atomic<int> inflight{0};
+    std::string rpc_url;
+    std::unique_ptr<detail::Node> node;
+    std::unique_ptr<P2pNode> p2p;
+    int listen_fd = -1;
+};
+
+namespace {
+
+// M-3: admin methods (generate, faucet) require the local RPC token when one is set.
+// The token is auto-generated by start-mining.sh into a 0600 file and handed to the
+// miner UI, so only local, authorized callers can mine or use the faucet. Empty token
+// keeps the old behavior so regtest/testnet dev flows are unaffected.
+void require_admin_token(detail::Node& node, const nlohmann::json& params) {
+    if (node.cfg.rpc_token.empty()) return;
+    std::string given;
+    if (params.is_object() && params.contains("token") && params["token"].is_string()) given = params["token"].get<std::string>();
+    else if (params.is_array() && !params.empty() && params[0].is_object() && params[0].contains("token") && params[0]["token"].is_string())
+        given = params[0]["token"].get<std::string>();
+    if (!constant_time_equal(given, node.cfg.rpc_token)) throw Error("admin method requires the local RPC token");
+}
+
+nlohmann::json full_block_json(detail::Node& node, const Block& block) {
+    nlohmann::json txs = nlohmann::json::array();
+    for (const auto& tx : block.txs) {
+        txs.push_back({{"hash", hex_encode(tx.hash())},
+                       {"kind", kind_str(tx.kind)},
+                       {"sender", encode_address(tx.sender)},
+                       {"receiver", encode_address(tx.receiver)},
+                       {"amount", std::to_string(tx.amount)},
+                       {"fee", std::to_string(tx.fee)},
+                       {"nonce", tx.nonce}});
+    }
+    auto block_bytes = block.to_bytes();
+    return {{"height", block.height},
+            {"hash", hex_encode(block.hash())},
+            {"parent", hex_encode(block.parent)},
+            {"slot", block.slot},
+            {"timestamp_ms", block.timestamp_ms},
+            {"state_root", hex_encode(block.state_root)},
+            {"tx_root", hex_encode(block.tx_root)},
+            {"waves", block.waves},
+            {"miner", encode_address(block.miner)},
+            {"coinbase", std::to_string(block.coinbase)},
+            {"coinbase_tch", format_amount(block.coinbase)},
+            {"tx_count", block.txs.size()},
+            {"txs", txs},
+            {"hex", hex_encode(block_bytes.data(), block_bytes.size())},
+            {"finality", finality_str(node.finality_of(block.height))}};
+}
+
+nlohmann::json block_summary_json(detail::Node& node, const Block& block) {
+    return {{"height", block.height},
+            {"hash", hex_encode(block.hash())},
+            {"parent", hex_encode(block.parent)},
+            {"timestamp_ms", block.timestamp_ms},
+            {"tx_count", block.txs.size()},
+            {"waves", block.waves},
+            {"miner", encode_address(block.miner)},
+            {"coinbase", std::to_string(block.coinbase)},
+            {"coinbase_tch", format_amount(block.coinbase)},
+            {"finality", finality_str(node.finality_of(block.height))}};
+}
+
+// Soft-receipt status of one tx, from this node's point of view. Read-only.
+//   state: "confirmed" (in a block on our best chain), "conflicted" (another signed tx spends the same
+//   sender nonce), "mempool" (valid, waiting for a block), or "unknown".
+nlohmann::json tx_status_json(const detail::Node& node, const Hash& hash) {
+    nlohmann::json r = {{"hash", hex_encode(hash)},
+                        {"state", "unknown"},
+                        {"peers_seen", 0},
+                        {"first_seen", nullptr},
+                        {"local", false},
+                        {"confirmations", 0},
+                        {"block_height", nullptr},
+                        {"block_hash", nullptr},
+                        {"conflicts_with", nlohmann::json::array()},
+                        {"tip_height", node.tip().height}};
+    if (auto it = node.seen_txs.find(hash); it != node.seen_txs.end()) {
+        r["peers_seen"] = it->second.peers.size();
+        r["first_seen"] = it->second.first_seen_ms;
+        r["local"] = it->second.local;
+    }
+    bool is_conflicted = false;
+    if (auto c = node.conflicted.find(hash); c != node.conflicted.end()) {
+        if (auto slot = node.nonce_slots.find(c->second); slot != node.nonce_slots.end()) {
+            for (const auto& other : slot->second)
+                if (other != hash) r["conflicts_with"].push_back(hex_encode(other));
+            is_conflicted = slot->second.size() > 1;
+        }
+    }
+    if (auto it = node.receipts.find(hash); it != node.receipts.end()) {
+        uint64_t tip = node.tip().height;
+        uint64_t conf = tip >= it->second.block_height ? tip - it->second.block_height + 1 : 0;
+        r["state"] = "confirmed";
+        r["confirmations"] = conf;
+        r["block_height"] = it->second.block_height;
+        r["block_hash"] = hex_encode(it->second.block_hash);
+        r["label"] = conf >= node.cfg.finality_confirmations
+                         ? "Confirmed (" + std::to_string(conf) + " confirmations)"
+                         : "In a block, " + std::to_string(conf) + (conf == 1 ? " confirmation" : " confirmations") + " (not final yet)";
+        return r;
+    }
+    bool pooled = node.in_mempool(hash);
+    if (is_conflicted) {
+        r["state"] = "conflicted";
+        r["in_mempool"] = pooled;
+        r["label"] = "Warning: another payment from the same sender uses the same nonce. Only one can confirm. Wait for a block.";
+        return r;
+    }
+    if (pooled) {
+        r["state"] = "mempool";
+        size_t peers = r["peers_seen"].get<size_t>();
+        r["label"] = "Soft receipt: valid and waiting for a block" +
+                     (peers ? ", seen from " + std::to_string(peers) + (peers == 1 ? " peer" : " peers") : std::string()) +
+                     ". Not final until mined.";
+        return r;
+    }
+    if (auto it = node.rejections.find(hash); it != node.rejections.end()) r["rejected_reason"] = it->second;
+    r["label"] = "Not known to this node";
+    return r;
+}
+
+double work_to_double(const Hash& be) {
+    double d = 0;
+    for (uint8_t b : be) d = d * 256.0 + b;
+    return d;
+}
+
+// Public mining stats, estimated from the last 'window' blocks on our best chain. Read-only.
+nlohmann::json network_stats_json(const detail::Node& node, const Handle::Shared& shared, uint64_t window) {
+    const Block& tip = node.tip();
+    auto pow = node.cfg.consensus.pow();
+    auto hex_bits = [](uint32_t bits) {
+        std::ostringstream os;
+        os << std::hex << std::setw(8) << std::setfill('0') << bits;
+        return os.str();
+    };
+    double limit_work = work_to_double(block_work(pow.pow_limit_bits));
+    double tip_work_one = work_to_double(block_work(tip.bits));
+    nlohmann::json r = {{"height", tip.height},
+                        {"tip_hash", hex_encode(tip.hash())},
+                        {"tip_time_ms", tip.timestamp_ms},
+                        {"bits", hex_bits(tip.bits)},
+                        {"difficulty", limit_work > 0 ? tip_work_one / limit_work : 0.0},
+                        {"expected_hashes_per_block", tip_work_one},
+                        {"target_spacing_secs", pow.target_spacing_secs},
+                        {"retarget_interval", pow.retarget_interval},
+                        {"next_retarget_height", (tip.height / std::max<uint64_t>(pow.retarget_interval, 1) + 1) * std::max<uint64_t>(pow.retarget_interval, 1)},
+                        {"window_blocks", 0},
+                        {"avg_block_time_secs", nullptr},
+                        {"est_hashrate_hps", nullptr},
+                        {"mempool", node.mempool.size()},
+                        {"peers", 0},
+                        {"inbound", 0},
+                        {"outbound", 0}};
+    uint64_t n = std::min<uint64_t>(window, tip.height);
+    if (n >= 1) {
+        auto first = node.blocks.find(tip.height - n);
+        if (first != node.blocks.end()) {
+            double work = 0;
+            for (uint64_t ht = tip.height - n + 1; ht <= tip.height; ++ht)
+                if (auto it = node.blocks.find(ht); it != node.blocks.end()) work += work_to_double(block_work(it->second.bits));
+            double span = (static_cast<double>(tip.timestamp_ms) - static_cast<double>(first->second.timestamp_ms)) / 1000.0;
+            r["window_blocks"] = n;
+            if (span > 0) {
+                r["avg_block_time_secs"] = span / static_cast<double>(n);
+                r["est_hashrate_hps"] = work / span;
+            }
+        }
+    }
+    if (shared.p2p) {
+        auto st = shared.p2p->stats();
+        r["peers"] = st.inbound + st.outbound;
+        r["inbound"] = st.inbound;
+        r["outbound"] = st.outbound;
+    }
+    return r;
+}
+
+nlohmann::json pending_tx_json(const detail::Node& node, const Transaction& tx) {
+    auto st = tx_status_json(node, tx.hash());
+    st["kind"] = kind_str(tx.kind);
+    st["sender"] = encode_address(tx.sender);
+    st["receiver"] = encode_address(tx.receiver);
+    st["amount"] = std::to_string(tx.amount);
+    st["fee"] = std::to_string(tx.fee);
+    st["nonce"] = tx.nonce;
+    return st;
+}
+
+uint64_t uint_arg(const nlohmann::json& v, uint64_t dflt) {
+    if (v.is_number_unsigned()) return v.get<uint64_t>();
+    if (v.is_number_integer()) { auto x = v.get<long long>(); return x < 0 ? dflt : static_cast<uint64_t>(x); }
+    if (v.is_string()) { const auto& t = v.get<std::string>(); if (!t.empty()) { try { return std::stoull(t); } catch (...) {} } }
+    return dflt;
+}
+
+nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
+    if (json_nesting_exceeds(body, kMaxRpcNesting)) {
+        return {{"jsonrpc", "2.0"}, {"id", nullptr},
+                {"error", {{"code", -32600}, {"message", "request JSON nested too deeply"}}}};
+    }
+    auto request = nlohmann::json::parse(body, nullptr, false);
+    if (request.is_discarded()) {
+        return {{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32700}, {"message", "parse error"}}}};
+    }
+    auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
+    std::string method = request.value("method", "");
+    auto params = request.contains("params") ? request["params"] : nlohmann::json::object();
+    try {
+        nlohmann::json result;
+        if (method == "tachyoncoin_gethashstats") {
+            // Answered without the node lock, so it stays live while a nonce search is running.
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            result = {{"hashes_total", std::to_string(hashes_tried_total())}, {"server_ms", std::to_string(ms)}};
+            return {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}, {"__id_keep", true}};
+        }
+        std::lock_guard lock(shared.mu);
+        detail::Node& node = *shared.node;
+        if (method == "tachyoncoin_getChainHead") {
+            auto& tip = node.tip();
+            result = {{"chain_id", node.cfg.chain_id},
+                      {"mode", node.cfg.mode},
+                      {"height", tip.height},
+                      {"state_root", hex_encode(tip.state_root)},
+                      {"block_hash", hex_encode(tip.hash())},
+                      {"genesis_hash", hex_encode(node.genesis_hash)},
+                      {"sequencer", encode_address(node.parsed.sequencer)},
+                      {"slot_ms", node.cfg.slot_ms},
+                      {"finality_confirmations", node.cfg.finality_confirmations},
+                      {"min_fee", std::to_string(node.min_fee)}};
+        } else if (method == "tachyoncoin_getsupply") {
+            auto em = node.cfg.consensus.emission();
+            uint64_t height = node.tip().height;
+            result = {{"circulating", std::to_string(node.state.tch_minted)},
+                      {"circulating_tch", format_amount(node.state.tch_minted)},
+                      {"max", std::to_string(em.max_supply)},
+                      {"max_tch", format_amount(em.max_supply)},
+                      {"current_reward", std::to_string(em.subsidy_at(height))},
+                      {"current_reward_tch", format_amount(em.subsidy_at(height))},
+                      {"next_block_reward", std::to_string(em.subsidy_at(height + 1))},
+                      {"next_halving_height", em.next_halving_height(height)},
+                      {"height", height},
+                      {"halving_interval", em.halving_interval},
+                      {"initial_subsidy", std::to_string(em.initial_subsidy)}};
+        } else if (method == "tachyoncoin_getmininginfo") {
+            auto pow = node.cfg.consensus.pow();
+            auto& tip = node.tip();
+            uint32_t next_bits = tip.bits;
+            try {
+                next_bits = node.expected_bits(tip.height + 1, tip.hash());
+            } catch (...) {
+            }
+            uint64_t interval = std::max<uint64_t>(pow.retarget_interval, 1);
+            result = {{"height", tip.height},
+                      {"bits", [&] {
+                           std::ostringstream os;
+                           os << std::hex << std::setw(8) << std::setfill('0') << tip.bits;
+                           return os.str();
+                       }()},
+                      {"next_bits", [&] {
+                           std::ostringstream os;
+                           os << std::hex << std::setw(8) << std::setfill('0') << next_bits;
+                           return os.str();
+                       }()},
+                      {"chainwork", hex_encode(node.tip_work())},
+                      {"retarget_interval", pow.retarget_interval},
+                      {"target_spacing_secs", pow.target_spacing_secs},
+                      {"next_retarget_height", (tip.height / interval + 1) * interval},
+                      {"pow_limit_bits", [&] {
+                           std::ostringstream os;
+                           os << std::hex << std::setw(8) << std::setfill('0') << pow.pow_limit_bits;
+                           return os.str();
+                       }()},
+                      {"mining", node.cfg.consensus.mine || node.cfg.is_leader()}};
+        } else if (method == "tachyoncoin_generate") {
+            require_admin_token(node, params);
+            if (!node.cfg.is_leader()) throw Error("only the leader mines");
+            uint64_t count = 1;
+            auto v = arg(params, "blocks", 0);
+            if (v.is_number()) count = std::min<uint64_t>(v.get<uint64_t>(), 50);
+            nlohmann::json hashes = nlohmann::json::array();
+            for (uint64_t i = 0; i < count; ++i) hashes.push_back(hex_encode(node.force_mine(now_ms() + i * 1000)));
+            result = {{"blocks", hashes}};
+        } else if (method == "tachyoncoin_getFeeSchedule") {
+            auto q = quote_fee(node.cfg.fees.schedule(), node.cfg.display_btc_price_usd);
+            result = {{"execution_fee", std::to_string(q.execution_fee)},
+                      {"anchor_share", std::to_string(q.anchor_share)},
+                      {"min_fee", std::to_string(q.total_sats)},
+                      {"min_fee_tch", format_amount(q.total_sats)},
+                      {"anchor_vbytes", q.anchor_vbytes},
+                      {"sat_per_vb", q.sat_per_vb},
+                      {"anchor_cost_sats", std::to_string(q.anchor_cost_sats)},
+                      {"spread_txs", q.spread_txs},
+                      {"display_btc_price_usd", q.btc_price_usd},
+                      {"min_fee_usd", q.format_usd()},
+                      {"under_one_cent", q.is_subcent()},
+                      {"note", "USD uses display_btc_price_usd. Fees are TCH. 1 xSAT base unit is 1 satoshi by federation policy."}};
+        } else if (method == "tachyoncoin_getBlockByHeight") {
+            uint64_t height = uint_arg(arg(params, "height", 0), 0);
+            auto it = node.blocks.find(height);
+            if (it == node.blocks.end()) throw Error("no block at height " + std::to_string(height));
+            result = full_block_json(node, it->second);
+        } else if (method == "tachyoncoin_getBlockByHash") {
+            Hash h = parse_hash(arg(params, "hash", 0).get<std::string>());
+            auto bit = node.by_hash.find(h);
+            if (bit == node.by_hash.end()) throw Error("no block with that hash on the main chain");
+            auto it = node.blocks.find(bit->second);
+            if (it == node.blocks.end() || it->second.hash() != h) throw Error("no block with that hash on the main chain");
+            result = full_block_json(node, it->second);
+        } else if (method == "tachyoncoin_getRecentBlocks") {
+            uint64_t tip = node.tip().height;
+            uint64_t before = uint_arg(arg(params, "before", 0), tip);
+            if (before > tip) before = tip;
+            uint64_t limit = std::min<uint64_t>(std::max<uint64_t>(uint_arg(arg(params, "limit", 1), 20), 1), 50);
+            nlohmann::json arr = nlohmann::json::array();
+            uint64_t h = before;
+            for (uint64_t n = 0; n < limit; ++n) {
+                auto it = node.blocks.find(h);
+                if (it != node.blocks.end()) arr.push_back(block_summary_json(node, it->second));
+                if (h == 0) break;
+                --h;
+            }
+            nlohmann::json next = nullptr;
+            if (!arr.empty()) {
+                uint64_t last = arr.back()["height"].get<uint64_t>();
+                if (last > 0) next = last - 1;
+            }
+            result = {{"tip", tip}, {"count", arr.size()}, {"blocks", arr}, {"next_before", next}};
+        } else if (method == "tachyoncoin_getRecentTransactions") {
+            uint64_t tip = node.tip().height;
+            uint64_t before = uint_arg(arg(params, "before", 0), tip);
+            if (before > tip) before = tip;
+            uint64_t limit = std::min<uint64_t>(std::max<uint64_t>(uint_arg(arg(params, "limit", 1), 20), 1), 50);
+            const uint64_t kScanCap = 5000;  // bound work per call (M-5 spirit)
+            nlohmann::json arr = nlohmann::json::array();
+            uint64_t h = before;
+            uint64_t scanned = 0;
+            uint64_t last_h = before;
+            while (true) {
+                auto it = node.blocks.find(h);
+                if (it != node.blocks.end()) {
+                    const auto& b = it->second;
+                    for (const auto& tx : b.txs) {
+                        arr.push_back({{"hash", hex_encode(tx.hash())},
+                                       {"kind", kind_str(tx.kind)},
+                                       {"sender", encode_address(tx.sender)},
+                                       {"receiver", encode_address(tx.receiver)},
+                                       {"amount", std::to_string(tx.amount)},
+                                       {"fee", std::to_string(tx.fee)},
+                                       {"height", b.height},
+                                       {"block_hash", hex_encode(b.hash())},
+                                       {"timestamp_ms", b.timestamp_ms}});
+                        if (arr.size() >= limit) break;
+                    }
+                }
+                last_h = h;
+                if (arr.size() >= limit) break;
+                if (h == 0) break;
+                --h;
+                ++scanned;
+                if (scanned >= kScanCap) break;
+            }
+            nlohmann::json next = nullptr;
+            if (last_h > 0) next = last_h - 1;
+            result = {{"tip", tip}, {"count", arr.size()}, {"txs", arr}, {"scanned", scanned}, {"next_before", next}};
+        } else if (method == "tachyoncoin_getTransaction") {
+            auto key = arg(params, "hash", 0);
+            if (key.is_null()) key = arg(params, "tx", 0);
+            Hash hash = parse_hash(key.get<std::string>());
+            if (auto it = node.rejections.find(hash); it != node.rejections.end()) {
+                result = {{"hash", hex_encode(hash)}, {"status", "rejected"}, {"reason", it->second}};
+            } else if (auto it = node.receipts.find(hash); it != node.receipts.end()) {
+                uint64_t conf = node.tip().height >= it->second.block_height
+                                    ? node.tip().height - it->second.block_height + 1 : 0;
+                Finality fin = node.finality_of(it->second.block_height);
+                std::string lbl = fin == Finality::Soft
+                    ? ("Received by node, not yet confirmed (" + std::to_string(conf) +
+                       (conf == 1 ? " confirmation)" : " confirmations)"))
+                    : (std::string("Final: ") + finality_str(fin) + " (" + std::to_string(conf) + " confirmations)");
+                result = {{"hash", hex_encode(hash)},
+                          {"status", "included"},
+                          {"confirmations", conf},
+                          {"label", lbl},
+                          {"finality", finality_str(fin)},
+                          {"block_height", it->second.block_height},
+                          {"block_hash", hex_encode(it->second.block_hash)},
+                          {"state_root", hex_encode(it->second.state_root)},
+                          {"latency_ms", it->second.latency_ms}};
+                if (it->second.preconf) {
+                    result["preconfirmation"] = nlohmann::json{{"signature", hex_encode(it->second.preconf->data(), 64)},
+                                                                {"sequencer", encode_address(node.parsed.sequencer)}};
+                }
+            } else {
+                bool pending = false;
+                for (const auto& m : node.mempool)
+                    if (m.tx.hash() == hash) pending = true;
+                result = {{"hash", hex_encode(hash)}, {"status", pending ? "pending" : "unknown"}};
+                if (pending) result["label"] = "Received by node, not yet confirmed";
+            }
+        } else if (method == "tachyoncoin_getAccount") {
+            auto address = parse_account(arg(params, "address", 0).get<std::string>());
+            auto account = node.state.account(address);
+            result = {{"address", encode_address(address)},
+                      {"balance", std::to_string(account.balance)},
+                      {"balance_tch", format_amount(account.balance)},
+                      {"xsat", std::to_string(account.xsat)},
+                      {"xsat_amount", format_amount(account.xsat)},
+                      {"nonce", account.nonce}};
+        } else if (method == "tachyoncoin_sendTransaction") {
+            auto raw = hex_decode(arg(params, "tx", 0).get<std::string>());
+            auto tx = Transaction::from_bytes(raw);
+            Hash hash = tx.hash();
+            auto res = node.try_admit(std::move(tx), true, 0, true);
+            // Relay to peers: accepted txs, and a newly seen double-spend once so others can flag it.
+            if (shared.p2p && (res.code == detail::AdmitCode::Accepted || res.code == detail::AdmitCode::ConflictNew))
+                shared.p2p->announce_tx(hash, 0);
+            if (res.code != detail::AdmitCode::Accepted) throw Error(res.error);
+            shared.cv.notify_all();
+            // The slot thread includes it. Release the lock while waiting.
+            result = nlohmann::json{{"status", "pending"}, {"tx_hash", hex_encode(hash)}};
+            // Filled after wait outside. Use a sentinel.
+            result["__wait"] = hex_encode(hash);
+        } else if (method == "tachyoncoin_faucet") {
+            if (node.cfg.network == NetworkKind::Mainnet) throw Error("faucet is disabled on mainnet");
+            require_admin_token(node, params);
+            auto address = parse_account(arg(params, "address", 0).get<std::string>());
+            uint64_t amount = 0;
+            auto base = arg(params, "amount_base", 1);
+            if (base.is_number()) amount = base.get<uint64_t>();
+            else amount = parse_decimal_amount(arg(params, "amount", 1).get<std::string>());
+            Hash hash = node.enqueue_faucet(address, amount);
+            shared.cv.notify_all();
+            result = {{"__wait", hex_encode(hash)}};
+        } else if (method == "tachyoncoin_getBatchesAfter") {
+            uint64_t after = arg(params, "after", 0).is_number() ? arg(params, "after", 0).get<uint64_t>() : 0;
+            result = nlohmann::json::array();
+            for (const auto& b : node.batches)
+                if (b.header.number > after) result.push_back(batch_json(b));
+        } else if (method == "tachyoncoin_getBatch") {
+            uint64_t number = arg(params, "number", 0).get<uint64_t>();
+            const LiveBatch* found = nullptr;
+            for (const auto& b : node.batches)
+                if (b.header.number == number) found = &b;
+            if (!found) throw Error("no batch " + std::to_string(number));
+            result = batch_json(*found);
+        } else if (method == "tachyoncoin_getMerkleProof") {
+            auto address = parse_account(arg(params, "address", 0).get<std::string>());
+            const LiveBatch* batch = nullptr;
+            for (auto it = node.batches.rbegin(); it != node.batches.rend(); ++it) {
+                if (it->finality == Finality::Anchored || it->finality == Finality::Finalized) {
+                    batch = &(*it);
+                    break;
+                }
+            }
+            if (!batch) throw Error("no batch has been anchored on the settlement chain yet");
+            auto snap = node.snapshots.at(batch->header.last_height);
+            auto proof = snap.prove(address);
+            auto current = node.state.account(address);
+            nlohmann::json siblings = nlohmann::json::array();
+            for (const auto& s : proof.siblings) siblings.push_back(hex_encode(s));
+            result = {{"address", encode_address(address)},
+                      {"anchored_balance", std::to_string(proof.balance)},
+                      {"anchored_balance_tch", format_amount(proof.balance)},
+                      {"anchored_xsat", std::to_string(proof.xsat)},
+                      {"anchored_nonce", proof.nonce},
+                      {"current_balance", std::to_string(current.balance)},
+                      {"current_balance_tch", format_amount(current.balance)},
+                      {"current_nonce", current.nonce},
+                      {"leaf", hex_encode(proof.leaf)},
+                      {"siblings", siblings},
+                      {"state_root", hex_encode(proof.root)},
+                      {"batch_number", batch->header.number},
+                      {"batch_hash", hex_encode(batch->batch_hash)},
+                      {"anchor_txid", batch->anchor_txid ? nlohmann::json(*batch->anchor_txid) : nlohmann::json(nullptr)},
+                      {"finality", finality_str(batch->finality)},
+                      {"confirmations", batch->confirmations}};
+        } else if (method == "tachyoncoin_getBridgeInfo") {
+            if (!node.cfg.bridge) {
+                result = {{"enabled", false}};
+            } else {
+                result = {{"enabled", true},
+                          {"address", node.cfg.bridge->address},
+                          {"threshold", node.cfg.bridge->threshold},
+                          {"members", node.cfg.bridge->pubkey_hex},
+                          {"redeem_script_hex", node.cfg.bridge->redeem_script_hex},
+                          {"miner_fee_sats", node.cfg.bridge->miner_fee_sats},
+                          {"paused", node.bridge_paused},
+                          {"pause_reason", node.pause_reason ? nlohmann::json(*node.pause_reason) : nlohmann::json(nullptr)},
+                          {"peg", "1 xSAT base unit = 1 satoshi, enforced by the federation, not by Bitcoin script"}};
+            }
+        } else if (method == "tachyoncoin_getWithdrawal") {
+            auto key = arg(params, "tx", 0);
+            if (key.is_null()) key = arg(params, "hash", 0);
+            Hash hash = parse_hash(key.get<std::string>());
+            auto it = node.withdrawals.find(hash);
+            if (it == node.withdrawals.end()) throw Error("withdrawal not found");
+            auto& w = it->second;
+            result = {{"tx_hash", hex_encode(w.tx_hash)},
+                      {"amount", std::to_string(w.amount)},
+                      {"amount_tch", format_amount(w.amount)},
+                      {"btc_address", w.btc_address},
+                      {"height", w.height},
+                      {"finality", finality_str(node.finality_of(w.height))},
+                      {"payout_txid", w.payout_txid ? nlohmann::json(*w.payout_txid) : nlohmann::json(nullptr)},
+                      {"error", w.error ? nlohmann::json(*w.error) : nlohmann::json(nullptr)}};
+        } else if (method == "tachyoncoin_getTxStatus") {
+            auto key = arg(params, "hash", 0);
+            if (key.is_null()) key = arg(params, "tx", 0);
+            if (!key.is_string()) throw Error("hash required");
+            result = tx_status_json(node, parse_hash(key.get<std::string>()));
+        } else if (method == "tachyoncoin_getTxStatuses") {
+            auto list = arg(params, "hashes", 0);
+            if (!list.is_array()) throw Error("hashes must be an array");
+            if (list.size() > 50) throw Error("at most 50 hashes per call");
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& v : list) {
+                if (!v.is_string()) throw Error("hashes must be strings");
+                arr.push_back(tx_status_json(node, parse_hash(v.get<std::string>())));
+            }
+            result = {{"statuses", arr}, {"tip_height", node.tip().height}};
+        } else if (method == "tachyoncoin_getPendingTransactions") {
+            auto address = parse_account(arg(params, "address", 0).get<std::string>());
+            uint64_t limit = std::min<uint64_t>(std::max<uint64_t>(uint_arg(arg(params, "limit", 1), 50), 1), 50);
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& m : node.mempool) {
+                if (arr.size() >= limit) break;
+                if (m.tx.sender == address || m.tx.receiver == address) arr.push_back(pending_tx_json(node, m.tx));
+            }
+            for (const auto& [h, tx] : node.conflict_txs) {
+                if (arr.size() >= limit) break;
+                if (tx.sender == address || tx.receiver == address) arr.push_back(pending_tx_json(node, tx));
+            }
+            result = {{"address", encode_address(address)}, {"count", arr.size()}, {"txs", arr}, {"tip_height", node.tip().height}};
+        } else if (method == "tachyoncoin_getNetworkStats") {
+            uint64_t window = std::min<uint64_t>(std::max<uint64_t>(uint_arg(arg(params, "window", 0), 30), 1), 144);
+            result = network_stats_json(node, shared, window);
+        } else if (method == "tachyoncoin_getMempoolInfo") {
+            size_t local = 0;
+            for (const auto& m : node.mempool)
+                if (auto it = node.seen_txs.find(m.tx.hash()); it != node.seen_txs.end() && it->second.local) ++local;
+            result = {{"size", node.mempool.size()},
+                      {"max_size", detail::kMaxMempool},
+                      {"local", local},
+                      {"conflict_slots", node.nonce_slots.size()},
+                      {"expiry_hours", detail::kMempoolExpiryMs / 3600000}};
+        } else if (method == "tachyoncoin_getPeerInfo") {
+            // Local RPC only (lists peer IPs); the public gateway does not forward it.
+            nlohmann::json arr = nlohmann::json::array();
+            if (shared.p2p) {
+                for (const auto& p : shared.p2p->peers())
+                    arr.push_back({{"id", p.id}, {"addr", p.addr}, {"inbound", p.inbound}, {"version", p.version},
+                                   {"relay", p.version >= 2 ? "txinv" : "tx-push"}, {"ready", p.ready},
+                                   {"listen_port", p.listen_port}, {"ban_score", p.ban_score},
+                                   {"connected_ms", p.connected_ms}, {"txs_received", p.txs_received},
+                                   {"blocks_received", p.blocks_received},
+                                   {"height", p.height}});
+            }
+            result = {{"count", arr.size()}, {"peers", arr}};
+        } else if (method == "tachyoncoin_getNetworkInfo") {
+            nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
+            if (shared.p2p) {
+                auto st = shared.p2p->stats();
+                net["listen"] = shared.p2p->bound();
+                net["inbound"] = st.inbound;
+                net["outbound"] = st.outbound;
+                net["known_addresses"] = st.known_addresses;
+                net["banned"] = st.banned;
+                net["tx_requests_in_flight"] = st.tx_requests_in_flight;
+                net["seeds"] = st.seeds;
+            }
+            net["height"] = node.tip().height;
+            net["mempool"] = node.mempool.size();
+            result = net;
+        } else if (method == "tachyoncoin_status") {
+            result = {{"height", node.tip().height}, {"mode", node.cfg.mode}};
+        } else {
+            throw Error("unknown method " + method);
+        }
+        if (result.contains("__wait")) {
+            Hash hash = parse_hash(result["__wait"].get<std::string>());
+            result = {{"__wait_hash", hex_encode(hash)}};
+        }
+        return {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}, {"__id_keep", true}};
+    } catch (const std::exception& e) {
+        return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32000}, {"message", e.what()}}}};
+    }
+}
+
+SubmitResult wait_for(Handle::Shared& shared, const Hash& hash, uint64_t timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock lock(shared.mu);
+    while (true) {
+        detail::Node& node = *shared.node;
+        if (auto it = node.receipts.find(hash); it != node.receipts.end()) {
+            SubmitResult r;
+            r.tx_hash = hash;
+            r.block_height = it->second.block_height;
+            r.block_hash = it->second.block_hash;
+            r.state_root = it->second.state_root;
+            r.latency_ms = it->second.latency_ms;
+            r.preconf_signature = it->second.preconf.value_or(Sig{});
+            r.sequencer = node.parsed.sequencer;
+            return r;
+        }
+        if (auto it = node.rejections.find(hash); it != node.rejections.end()) throw Error(it->second);
+        if (std::chrono::steady_clock::now() >= deadline) throw Error("timed out waiting for the transaction to enter a block");
+        shared.cv.wait_until(lock, deadline);
+    }
+}
+
+nlohmann::json submit_json(const SubmitResult& result) {
+    return {{"status", "soft"},
+            {"finality", "soft"},
+            {"tx_hash", hex_encode(result.tx_hash)},
+            {"block_height", result.block_height},
+            {"block_hash", hex_encode(result.block_hash)},
+            {"state_root", hex_encode(result.state_root)},
+            {"latency_ms", result.latency_ms},
+            {"preconfirmation",
+             {{"signature", hex_encode(result.preconf_signature.data(), 64)},
+              {"sequencer", encode_address(result.sequencer)}}}};
+}
+
+void send_all(int fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) return;
+        off += static_cast<size_t>(n);
+    }
+}
+
+void send_rpc_reply(int fd, int status, const char* reason, const std::string& dumped) {
+    std::string raw = "HTTP/1.1 " + std::to_string(status) + " " + reason +
+                      "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(dumped.size()) +
+                      "\r\nConnection: close\r\n\r\n" + dumped;
+    send_all(fd, raw);
+}
+
+std::string rpc_error_json(int code, const std::string& message) {
+    nlohmann::json err = {{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", code}, {"message", message}}}};
+    return err.dump();
+}
+
+void handle_rpc_connection(int fd, std::shared_ptr<Handle::Shared> shared) {
+    try {
+        auto req = read_http(fd);
+        auto response = dispatch(req.body, *shared);
+        if (response.contains("result") && response["result"].is_object() && response["result"].contains("__wait_hash")) {
+            Hash hash = parse_hash(response["result"]["__wait_hash"].get<std::string>());
+            uint64_t timeout = std::max<uint64_t>(1000, shared->node->cfg.slot_ms * 4);
+            auto result = wait_for(*shared, hash, timeout);
+            auto id = response["id"];
+            response = {{"jsonrpc", "2.0"}, {"id", id}, {"result", submit_json(result)}};
+        }
+        if (response.contains("__id_keep")) response.erase("__id_keep");
+        send_rpc_reply(fd, 200, "OK", response.dump());
+    } catch (const HttpReject& r) {
+        const char* reason = r.status == 403 ? "Forbidden" : r.status == 413 ? "Payload Too Large" : "Bad Request";
+        send_rpc_reply(fd, r.status, reason, rpc_error_json(-32600, r.message));
+    } catch (const std::exception& e) {
+        send_rpc_reply(fd, 200, "OK", rpc_error_json(-32000, e.what()));
+    }
+    ::close(fd);
+}
+
+void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
+    std::vector<std::thread> workers;
+    while (!shared->stop.load()) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(listen_fd, &fds);
+        timeval tv{0, 200000};
+        int ready = select(listen_fd + 1, &fds, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+        int fd = accept(listen_fd, nullptr, nullptr);
+        if (fd < 0) continue;
+        // M-3: time out slow or stalled clients.
+        timeval io{kRpcIoTimeoutSecs, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof(io));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof(io));
+        // M-3: bound concurrent RPC connections. Wait briefly for a free slot, then refuse.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRpcBusyWaitMs);
+        while (shared->inflight.load() >= kMaxRpcConnections && !shared->stop.load() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (shared->inflight.load() >= kMaxRpcConnections || shared->stop.load()) {
+            if (!shared->stop.load())
+                send_rpc_reply(fd, 503, "Service Unavailable", rpc_error_json(-32000, "too many RPC connections, try again"));
+            ::close(fd);
+            continue;
+        }
+        if (workers.size() > static_cast<size_t>(kMaxRpcConnections) * 2) {
+            for (auto& w : workers) if (w.joinable()) w.join();
+            workers.clear();
+        }
+        shared->inflight.fetch_add(1);
+        try {
+            workers.emplace_back([fd, shared] {
+                try {
+                    handle_rpc_connection(fd, shared);
+                } catch (...) {
+                    ::close(fd);
+                }
+                shared->inflight.fetch_sub(1);
+            });
+        } catch (const std::exception&) {
+            shared->inflight.fetch_sub(1);
+            ::close(fd);
+        }
+    }
+    for (auto& w : workers) if (w.joinable()) w.join();
+}
+
+void bitcoin_tick(Handle::Shared& shared, BitcoinRpc& rpc, const BitcoinConfig& cfg, bool& checked) {
+    if (!checked) {
+        try {
+            auto chain = rpc.assert_safe_chain(cfg.network);
+            log_line("info", "settlement chain is " + chain);
+            checked = true;
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            if (msg.find("refusing") != std::string::npos) {
+                std::lock_guard lock(shared.mu);
+                shared.node->btc_fatal = msg;
+            }
+            throw;
+        }
+    }
+    {
+        std::lock_guard lock(shared.mu);
+        if (shared.node->btc_fatal) return;
+    }
+    std::string bridge_addr;
+    uint64_t required = 6;
+    std::vector<std::string> known;
+    {
+        std::lock_guard lock(shared.mu);
+        if (shared.node->cfg.bridge) bridge_addr = shared.node->cfg.bridge->address;
+        required = shared.node->cfg.finality_confirmations;
+        for (const auto& b : shared.node->batches)
+            if (b.anchor_txid) known.push_back(*b.anchor_txid);
+    }
+    uint64_t tip = rpc.block_count();
+    std::vector<AnchorObservation> anchors;
+    std::vector<SeenDeposit> deposits;
+    std::vector<BridgeUtxo> utxos;
+    if (!bridge_addr.empty()) std::tie(anchors, deposits, utxos) = scan_range(rpc, 0, tip, bridge_addr);
+    std::vector<TxObs> observations;
+    for (const auto& txid : known) {
+        try {
+            observations.push_back(rpc.observe_txid(cfg.anchor_wallet, txid, required));
+        } catch (const std::exception& e) {
+            log_line("warn", std::string("observe ") + txid + ": " + e.what());
+        }
+    }
+    std::optional<AnchorJob> job;
+    std::optional<PayoutJob> payout;
+    {
+        std::lock_guard lock(shared.mu);
+        shared.node->utxos = utxos;
+        shared.node->refresh_anchors(anchors, observations);
+        if (!bridge_addr.empty()) shared.node->consider_deposits(deposits);
+        job = shared.node->take_anchor_job();
+    }
+    if (job) {
+        std::optional<std::string> txid;
+        std::optional<std::string> err;
+        try {
+            txid = rpc.send_opreturn(cfg.anchor_wallet, job->payload.data(), job->payload.size());
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::lock_guard lock(shared.mu);
+        shared.node->note_anchor(job->number, txid, err);
+    }
+    {
+        std::lock_guard lock(shared.mu);
+        payout = shared.node->take_payout();
+    }
+    if (payout) {
+        BridgeConfig bridge;
+        {
+            std::lock_guard lock(shared.mu);
+            bridge = *shared.node->cfg.bridge;
+        }
+        std::optional<std::string> txid;
+        std::string err;
+        try {
+            if (payout->amount <= bridge.miner_fee_sats) throw Error("amount does not cover the miner fee");
+            uint64_t total = 0;
+            for (const auto& u : payout->inputs) total += u.sats;
+            if (total < payout->amount) throw Error("bridge utxo set cannot cover the withdrawal");
+            std::vector<std::pair<std::string, uint64_t>> outputs{{payout->btc_address, payout->amount - bridge.miner_fee_sats}};
+            uint64_t change = total - payout->amount;
+            if (change > 546) outputs.emplace_back(bridge.address, change);
+            std::vector<SpendInput> inputs;
+            for (const auto& u : payout->inputs) inputs.push_back({u.txid, u.vout, u.sats, u.script_pubkey_hex});
+            txid = rpc.sign_and_send_multisig(inputs, outputs, bridge.sign_wifs, bridge.redeem_script_hex);
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::lock_guard lock(shared.mu);
+        shared.node->finish_payout(payout->tx_hash, txid, err);
+    }
+}
+
+void sync_follower(Handle::Shared& shared, const std::string& peer, const std::optional<BitcoinRpc>& rpc) {
+    uint64_t local_height = 0;
+    std::string local_genesis;
+    std::optional<BridgeConfig> bridge;
+    uint64_t required = 6;
+    {
+        std::lock_guard lock(shared.mu);
+        if (shared.node->cfg.is_leader()) return;
+        if (shared.node->sync_halted) throw Error(*shared.node->sync_halted);
+        local_height = shared.node->tip().height;
+        local_genesis = hex_encode(shared.node->genesis_hash);
+        bridge = shared.node->cfg.bridge;
+        required = shared.node->cfg.finality_confirmations;
+    }
+    auto head = l2_call(peer, "tachyoncoin_getChainHead", nlohmann::json::object());
+    if (head.value("genesis_hash", "") != local_genesis) {
+        std::lock_guard lock(shared.mu);
+        shared.node->sync_halted = "peer genesis does not match local genesis";
+        throw Error("peer genesis does not match local genesis");
+    }
+    uint64_t remote_height = head.value("height", 0);
+    uint64_t height = local_height;
+    while (height < remote_height) {
+        auto block_json = l2_call(peer, "tachyoncoin_getBlockByHeight", {{"height", height + 1}});
+        auto bytes = hex_decode(block_json.value("hex", ""));
+        auto block = Block::from_bytes(bytes);
+        if (rpc && bridge) {
+            for (const auto& tx : block.txs) {
+                if (tx.kind != TxKind::Deposit || !tx.btc_txid) continue;
+                try {
+                    auto [confs, raw] = rpc->raw_transaction(hex_encode(*tx.btc_txid));
+                    if (confs < static_cast<int64_t>(required)) throw Error("deposit confirmations");
+                    uint64_t paid = 0;
+                    bool recipient_ok = false;
+                    for (const auto& vout : raw.vouts) {
+                        if (vout.address && *vout.address == bridge->address) paid += vout.sats;
+                        if (vout.kind == "nulldata") {
+                            auto payload = opreturn_payload_hex(vout.script_hex);
+                            if (!payload) continue;
+                            try {
+                                auto marker = DepositMarker::decode(payload->data(), payload->size());
+                                if (marker.recipient == tx.receiver) recipient_ok = true;
+                            } catch (...) {
+                            }
+                        }
+                    }
+                    if (!recipient_ok || paid != tx.amount) throw Error("deposit does not match the credit");
+                } catch (const Error& e) {
+                    if (std::string(e.what()).find("does not match") != std::string::npos) {
+                        std::lock_guard lock(shared.mu);
+                        shared.node->sync_halted = e.what();
+                    }
+                    throw;
+                }
+            }
+        }
+        std::lock_guard lock(shared.mu);
+        if (shared.node->tip().height >= block.height) {
+            height = shared.node->tip().height;
+            continue;
+        }
+        shared.node->check_and_apply(std::move(block), {}, true);
+        height = shared.node->tip().height;
+        shared.cv.notify_all();
+    }
+    uint64_t have = 0;
+    {
+        std::lock_guard lock(shared.mu);
+        if (!shared.node->batches.empty()) have = shared.node->batches.back().header.number;
+    }
+    auto remote = l2_call(peer, "tachyoncoin_getBatchesAfter", {{"after", have}});
+    if (!remote.is_array()) return;
+    for (const auto& value : remote) {
+        auto live = batch_from_json(value);
+        std::lock_guard lock(shared.mu);
+        bool exists = false;
+        for (const auto& b : shared.node->batches)
+            if (b.header.number == live.header.number) exists = true;
+        if (exists) continue;
+        shared.node->check_batch(live);
+        shared.node->da.put(shared.node->blob_bytes(live.header.first_height, live.header.last_height, live.header.number));
+        auto dumped = batch_json(live).dump();
+        shared.node->store.put_batch(live.header.number, std::vector<uint8_t>(dumped.begin(), dumped.end()));
+        shared.node->batches.push_back(std::move(live));
+    }
+}
+
+void slot_loop(std::shared_ptr<Handle::Shared> shared) {
+    std::optional<BitcoinRpc> rpc;
+    BitcoinConfig btc_cfg;
+    bool have_btc = false;
+    {
+        std::lock_guard lock(shared->mu);
+        if (shared->node->cfg.bitcoin) {
+            btc_cfg = *shared->node->cfg.bitcoin;
+            have_btc = true;
+        }
+    }
+    if (have_btc) rpc = BitcoinRpc(btc_cfg.rpc_url, btc_cfg.rpc_user, btc_cfg.rpc_password);
+    auto last_btc = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    bool chain_checked = false;
+    while (!shared->stop.load()) {
+        {
+            std::lock_guard lock(shared->mu);
+            try {
+                shared->node->maybe_prune(now_ms());
+                shared->node->produce(now_ms());
+                shared->node->maybe_seal(now_ms());
+            } catch (const std::exception& e) {
+                log_line("error", e.what());
+            }
+            shared->cv.notify_all();
+        }
+        std::string peer;
+        {
+            std::lock_guard lock(shared->mu);
+            peer = shared->node->cfg.peer_url;
+        }
+        if (!peer.empty()) {
+            try {
+                sync_follower(*shared, peer, rpc);
+            } catch (const std::exception& e) {
+                log_line("warn", std::string("follower sync: ") + e.what());
+            }
+        }
+        if (rpc && std::chrono::steady_clock::now() - last_btc >= std::chrono::milliseconds(400)) {
+            last_btc = std::chrono::steady_clock::now();
+            try {
+                bitcoin_tick(*shared, *rpc, btc_cfg, chain_checked);
+            } catch (const std::exception& e) {
+                log_line("warn", std::string("settlement watcher: ") + e.what());
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+// Splits "host:port". Supports "[::1]:port" and a bare IPv6 literal without a port.
+void split_listen(const std::string& listen, std::string& host, int& port) {
+    if (!listen.empty() && listen.front() == '[') {
+        auto close = listen.find(']');
+        if (close == std::string::npos) throw Error("bad listen address " + listen);
+        host = listen.substr(1, close - 1);
+        port = (close + 1 < listen.size() && listen[close + 1] == ':') ? std::stoi(listen.substr(close + 2)) : 0;
+        return;
+    }
+    auto colon = listen.rfind(':');
+    if (colon != std::string::npos && listen.find(':') != colon) {
+        // Bare IPv6. "::1:<port>" is the loopback address plus a port; anything else has no port.
+        std::string tail = listen.substr(colon + 1);
+        if (lower_copy(listen.substr(0, colon)) == "::1" && !tail.empty() &&
+            tail.find_first_not_of("0123456789") == std::string::npos) {
+            host = "::1";
+            port = std::stoi(tail);
+            return;
+        }
+        host = listen;
+        port = 0;
+        return;
+    }
+    host = colon == std::string::npos ? "127.0.0.1" : listen.substr(0, colon);
+    port = colon == std::string::npos ? 0 : std::stoi(listen.substr(colon + 1));
+}
+
+bool is_loopback_listen_host(const std::string& host) {
+    std::string h = lower_copy(host);
+    if (h == "localhost" || h == "::1") return true;
+    in_addr a{};
+    return inet_pton(AF_INET, h.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127;
+}
+
+int bind_listen(const std::string& listen, std::string& bound) {
+    std::string host;
+    int port = 0;
+    split_listen(listen, host, port);
+    if (host.empty()) host = "127.0.0.1";
+    std::string h = lower_copy(host);
+    // H-2: "localhost" used to fail inet_pton and silently bind 0.0.0.0. Map it to loopback.
+    if (h == "localhost") h = "127.0.0.1";
+    if (h == "::1") {
+        int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+        if (fd < 0) throw Error("socket");
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_port = htons(static_cast<uint16_t>(port));
+        if (inet_pton(AF_INET6, "::1", &addr.sin6_addr) != 1) { ::close(fd); throw Error("bad listen address " + listen); }
+        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { ::close(fd); throw Error(std::string("bind ") + listen); }
+        if (::listen(fd, 64) < 0) { ::close(fd); throw Error("listen"); }
+        socklen_t len = sizeof(addr);
+        getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        if (!IN6_IS_ADDR_LOOPBACK(&addr.sin6_addr)) { ::close(fd); throw Error("RPC bind is not loopback: " + listen); }
+        bound = "[::1]:" + std::to_string(ntohs(addr.sin6_port));
+        return fd;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    // H-2: never fall back to the wildcard address when the host is not an IPv4 literal.
+    if (inet_pton(AF_INET, h.c_str(), &addr.sin_addr) != 1)
+        throw Error("listen host must be an IP address or localhost, not \"" + host + "\"");
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw Error("socket");
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { ::close(fd); throw Error(std::string("bind ") + listen); }
+    if (::listen(fd, 64) < 0) { ::close(fd); throw Error("listen"); }
+    socklen_t len = sizeof(addr);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    bound = host + ":" + std::to_string(ntohs(addr.sin_port));
+    return fd;
+}
+
+}  // namespace
+
+Handle::~Handle() { stop(); }
+Handle::Handle(Handle&& other) noexcept
+    : shared(std::move(other.shared)), threads(std::move(other.threads)), stopped(other.stopped.load()) {}
+Handle& Handle::operator=(Handle&& other) noexcept {
+    if (this != &other) {
+        stop();
+        shared = std::move(other.shared);
+        threads = std::move(other.threads);
+        stopped.store(other.stopped.load());
+    }
+    return *this;
+}
+void Handle::stop() {
+    if (!shared || stopped.exchange(true)) return;
+    shared->stop.store(true);
+    shared->cv.notify_all();
+    if (shared->p2p) shared->p2p->stop();
+    if (shared->listen_fd >= 0) {
+        ::shutdown(shared->listen_fd, SHUT_RDWR);
+        ::close(shared->listen_fd);
+        shared->listen_fd = -1;
+    }
+    for (auto& t : threads)
+        if (t.joinable()) t.join();
+    threads.clear();
+    if (shared) shared->node.reset();
+}
+std::string Handle::rpc_url() const { return shared->rpc_url; }
+HeadView Handle::head() const {
+    std::lock_guard lock(shared->mu);
+    HeadView h;
+    h.height = shared->node->tip().height;
+    h.state_root = shared->node->tip().state_root;
+    h.block_hash = shared->node->tip().hash();
+    h.genesis_hash = shared->node->genesis_hash;
+    h.chain_id = shared->node->cfg.chain_id;
+    return h;
+}
+Account Handle::account(const Pubkey& address) const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->state.account(address);
+}
+uint64_t Handle::min_fee() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->min_fee;
+}
+FeeSchedule Handle::fee_schedule() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->cfg.fees.schedule();
+}
+uint64_t Handle::display_btc_price_usd() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->cfg.display_btc_price_usd;
+}
+std::tuple<uint64_t, uint64_t, uint64_t> Handle::supply() const {
+    std::lock_guard lock(shared->mu);
+    auto em = shared->node->cfg.consensus.emission();
+    return {shared->node->state.tch_minted, em.max_supply, em.subsidy_at(shared->node->tip().height)};
+}
+std::optional<BlockSummary> Handle::block_summary(uint64_t height) const {
+    std::lock_guard lock(shared->mu);
+    auto it = shared->node->blocks.find(height);
+    if (it == shared->node->blocks.end()) return std::nullopt;
+    BlockSummary s;
+    s.height = it->second.height;
+    s.hash = it->second.hash();
+    s.waves = it->second.waves;
+    s.tx_count = it->second.txs.size();
+    s.state_root = it->second.state_root;
+    s.parent = it->second.parent;
+    return s;
+}
+Hash Handle::admit(Transaction tx) {
+    auto raw = tx.to_bytes();
+    (void)raw;
+    std::lock_guard lock(shared->mu);
+    auto res = shared->node->try_admit(std::move(tx), true, 0, true);
+    if (shared->p2p && (res.code == detail::AdmitCode::Accepted || res.code == detail::AdmitCode::ConflictNew))
+        shared->p2p->announce_tx(res.hash, 0);  // queued; the relay thread does the network I/O
+    if (res.code != detail::AdmitCode::Accepted) throw Error(res.error);
+    return res.hash;
+}
+SubmitResult Handle::wait_tx(Hash hash, uint64_t timeout_ms) { return wait_for(*shared, hash, timeout_ms); }
+SubmitResult Handle::submit(Transaction tx) {
+    auto hash = admit(std::move(tx));
+    return wait_tx(hash, std::max<uint64_t>(1000, shared->node->cfg.slot_ms * 4));
+}
+SubmitResult Handle::faucet(Pubkey to, uint64_t amount) {
+    Hash hash;
+    {
+        std::lock_guard lock(shared->mu);
+        hash = shared->node->enqueue_faucet(to, amount);
+    }
+    return wait_tx(hash, std::max<uint64_t>(1000, shared->node->cfg.slot_ms * 4));
+}
+State Handle::state() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->state;
+}
+Block Handle::tip() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->tip();
+}
+Block Handle::genesis() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->blocks.at(0);
+}
+void Handle::testing_force_mine(uint64_t now) {
+    std::lock_guard lock(shared->mu);
+    shared->node->force_mine(now);
+}
+std::string Handle::testing_accept(Block block) {
+    std::lock_guard lock(shared->mu);
+    try {
+        bool extended = shared->node->accept_block(std::move(block));
+        return extended ? "extended" : "stored";
+    } catch (const std::exception& e) {
+        return std::string("error: ") + e.what();
+    }
+}
+Hash Handle::tip_work() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->tip_work();
+}
+Hash Handle::work_of(const Hash& block_hash) const {
+    std::lock_guard lock(shared->mu);
+    auto it = shared->node->work.find(block_hash);
+    return it == shared->node->work.end() ? Hash{} : it->second;
+}
+Pubkey Handle::sequencer_pubkey() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->parsed.sequencer;
+}
+std::string Handle::p2p_bound() const { return shared && shared->p2p ? shared->p2p->bound() : std::string(); }
+
+Handle start(NodeConfig cfg) {
+    if (cfg.network == NetworkKind::Mainnet) {
+        std::string host;
+        int port = 0;
+        split_listen(cfg.listen, host, port);
+        if (!is_loopback_listen_host(host))
+            throw Error("mainnet RPC must listen on loopback (127.0.0.1), not " + host);
+    }
+    std::string bound;
+    int fd = bind_listen(cfg.listen, bound);
+    auto node = std::make_unique<detail::Node>(std::move(cfg));
+    auto shared = std::make_shared<Handle::Shared>();
+    shared->rpc_url = "http://" + bound;
+    shared->listen_fd = fd;
+    shared->node = std::move(node);
+    Handle handle;
+    handle.shared = shared;
+    if (shared->node->cfg.p2p_enabled && !shared->node->cfg.p2p_listen.empty()) {
+        P2pConfig pc;
+        auto np = network_params(shared->node->cfg.network);
+        auto spec = shared->node->cfg.p2p_listen;
+        auto colon = spec.rfind(':');
+        pc.magic = np.magic;
+        pc.default_port = np.p2p_port;
+        pc.bind_host = colon == std::string::npos ? spec : spec.substr(0, colon);
+        pc.bind_port = colon == std::string::npos ? np.p2p_port : static_cast<uint16_t>(std::stoi(spec.substr(colon + 1)));
+        pc.genesis = shared->node->genesis_hash;
+        pc.addnode = shared->node->cfg.addnode;
+        pc.connect = shared->node->cfg.connect_peers;
+        pc.dns_seeds = shared->node->cfg.dns_seeds;
+        pc.seed_nodes = shared->node->cfg.seed_nodes;
+        // Extra seeds, one HOST:PORT per line, in <datadir>/seeds.txt (lines starting with # are skipped).
+        if (!shared->node->cfg.data_dir.empty()) {
+            std::ifstream seeds(shared->node->cfg.data_dir + "/seeds.txt");
+            std::string line;
+            while (seeds && std::getline(seeds, line) && pc.seed_nodes.size() < 64) {
+                line = detail::trim(line);
+                if (!line.empty() && line[0] != '#') pc.seed_nodes.push_back(line);
+            }
+            pc.peers_file = shared->node->cfg.data_dir + "/peers.json";
+        }
+        pc.max_reorg_depth = kMaxReorgDepth;
+        pc.height = [shared] {
+            std::lock_guard lock(shared->mu);
+            return shared->node->tip().height;
+        };
+        pc.tip_hash = [shared] {
+            std::lock_guard lock(shared->mu);
+            return shared->node->tip().hash();
+        };
+        pc.block_height = [shared](const Hash& hash) {
+            std::lock_guard lock(shared->mu);
+            auto it = shared->node->by_hash.find(hash);
+            return it == shared->node->by_hash.end() ? std::optional<uint64_t>{} : std::optional<uint64_t>{it->second};
+        };
+        pc.hashes_after = [shared](uint64_t have) {
+            std::lock_guard lock(shared->mu);
+            std::vector<Hash> out;
+            for (uint64_t h = have + 1; h <= shared->node->tip().height && out.size() < 64; ++h) {
+                auto it = shared->node->blocks.find(h);
+                if (it != shared->node->blocks.end()) out.push_back(it->second.hash());
+            }
+            return out;
+        };
+        pc.block_bytes = [shared](const Hash& hash) {
+            std::lock_guard lock(shared->mu);
+            auto hit = shared->node->by_hash.find(hash);
+            if (hit == shared->node->by_hash.end()) return std::optional<std::vector<uint8_t>>{};
+            auto it = shared->node->blocks.find(hit->second);
+            if (it == shared->node->blocks.end()) return std::optional<std::vector<uint8_t>>{};
+            return std::optional<std::vector<uint8_t>>{it->second.to_bytes()};
+        };
+        pc.on_block = [shared](const std::vector<uint8_t>& raw) {
+            try {
+                Block block = Block::from_bytes(raw);
+                std::lock_guard lock(shared->mu);
+                shared->node->accept_block(std::move(block));
+                shared->cv.notify_all();
+                return BlockVerdict::Ok;
+            } catch (const BlockBodyError& e) {
+                // The txs do not match the header's tx_root (or are a CVE-2012-2459 mutation). The sender
+                // handed us bytes no honest node relays, so it costs ban points, but the block HASH is
+                // not remembered as bad: the real block with this hash is still welcome from anyone else.
+                log_line("warn", std::string("p2p block: ") + e.what());
+                return BlockVerdict::BadBody;
+            } catch (const std::exception& e) {
+                std::string m = e.what();
+                if (m == "block parent is not known" || m.find("unknown parent") != std::string::npos ||
+                    m.find("missing") != std::string::npos)
+                    return BlockVerdict::Orphan;
+                log_line("warn", std::string("p2p block: ") + m);
+                // Only provably bad blocks cost ban points; clock skew, deep reorgs and races do not.
+                static const char* bad[] = {"proof of work", "proof-of-work", "merkle", "state root", "wave count",
+                                            "checkpoint", "duplicate transaction", "chain id"};
+                for (const char* b : bad)
+                    if (m.find(b) != std::string::npos) return BlockVerdict::Invalid;
+                return BlockVerdict::Ok;
+            }
+        };
+        pc.on_tx = [shared](const std::vector<uint8_t>& raw, uint64_t peer, Hash& hash_out) {
+            Transaction tx;
+            try {
+                tx = Transaction::from_bytes(raw);
+            } catch (...) {
+                return TxVerdict::Invalid;
+            }
+            hash_out = tx.hash();
+            std::lock_guard lock(shared->mu);
+            auto res = shared->node->try_admit(std::move(tx), true, peer, false);
+            switch (res.code) {
+                case detail::AdmitCode::Accepted:
+                    shared->cv.notify_all();
+                    return TxVerdict::Accepted;
+                case detail::AdmitCode::ConflictNew: return TxVerdict::ConflictNew;
+                case detail::AdmitCode::Known:
+                case detail::AdmitCode::ConflictKnown: return TxVerdict::Known;
+                case detail::AdmitCode::Rejected: return TxVerdict::Rejected;
+                case detail::AdmitCode::Invalid: return TxVerdict::Invalid;
+            }
+            return TxVerdict::Invalid;
+        };
+        pc.have_tx = [shared](const Hash& h) {
+            std::lock_guard lock(shared->mu);
+            auto& n = *shared->node;
+            return n.included.count(h) || n.conflict_txs.count(h) || n.in_mempool(h);
+        };
+        pc.tx_bytes = [shared](const Hash& h) {
+            std::lock_guard lock(shared->mu);
+            auto& n = *shared->node;
+            if (auto* t = n.mempool_tx(h)) return std::optional<std::vector<uint8_t>>{t->to_bytes()};
+            if (auto it = n.conflict_txs.find(h); it != n.conflict_txs.end())
+                return std::optional<std::vector<uint8_t>>{it->second.to_bytes()};
+            return std::optional<std::vector<uint8_t>>{};
+        };
+        pc.tx_seen = [shared](const Hash& h, uint64_t peer) {
+            std::lock_guard lock(shared->mu);
+            auto& n = *shared->node;
+            // Only track hashes we can vouch for, so announcements of made-up hashes cost nothing.
+            if (n.in_mempool(h) || n.included.count(h) || n.conflict_txs.count(h)) n.note_seen(h, peer, false);
+        };
+        pc.relay_candidates = [shared] {
+            std::lock_guard lock(shared->mu);
+            auto& n = *shared->node;
+            std::vector<std::pair<Hash, bool>> out;
+            out.reserve(n.mempool.size());
+            for (const auto& m : n.mempool) {
+                Hash h = m.tx.hash();
+                auto it = n.seen_txs.find(h);
+                out.emplace_back(h, it != n.seen_txs.end() && it->second.local);
+            }
+            return out;
+        };
+        shared->p2p = std::make_unique<P2pNode>(std::move(pc));
+        shared->p2p->start();
+    }
+    handle.threads.emplace_back([fd, shared] { serve(fd, shared); });
+    handle.threads.emplace_back([shared] { slot_loop(shared); });
+    log_line("info", "tachyoncoin listening on " + shared->rpc_url);
+    return handle;
+}
+
+nlohmann::json l2_call(const std::string& url, const std::string& method, const nlohmann::json& params) {
+    nlohmann::json body = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+    auto value = http_json(url, body, std::nullopt);
+    return value;
+}
+
+std::string handle_rpc_request(std::string_view body) {
+    static std::mutex mu;
+    static auto shared = [] {
+        auto dir = std::filesystem::temp_directory_path() / ("tachyoncoin-fuzz-rpc-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        std::array<uint8_t, 32> seed{};
+        seed[0] = 0x11;
+        auto seq = Keypair::from_secret(seed);
+        seed[0] = 0x22;
+        auto prover = Keypair::from_secret(seed);
+        seed[0] = 0x33;
+        auto faucet = Keypair::from_secret(seed);
+        seed[0] = 0x44;
+        auto fed = Keypair::from_secret(seed);
+        std::string text =
+            "chain_id = \"tachyoncoin-fuzz\"\ndata_dir = \"" + dir.string() +
+            "\"\nlisten = \"127.0.0.1:9\"\nmode = \"leader\"\nslot_ms = 400\n"
+            "genesis_timestamp_ms = 1700000000000\nenable_faucet = true\n"
+            "[fees]\nexecution_fee = 1\nanchor_vbytes = 202\nsat_per_vb = 50\nspread_txs = 4096\n"
+            "[consensus]\npow_limit_bits = 545259519\n"
+            "[genesis]\nsequencer = \"" +
+            seq.address() + "\"\nprover = \"" + prover.address() + "\"\nfaucet = \"" + faucet.address() +
+            "\"\nfederation = \"" + fed.address() + "\"\nfee_collector = \"" + seq.address() +
+            "\"\n[[genesis.allocations]]\naddress = \"" + faucet.address() +
+            "\"\namount = 0\n[keys]\nsequencer_secret = \"" + hex_encode(seq.secret.data(), 32) +
+            "\"\nprover_secret = \"" + hex_encode(prover.secret.data(), 32) + "\"\nfaucet_secret = \"" +
+            hex_encode(faucet.secret.data(), 32) + "\"\nfederation_secret = \"" + hex_encode(fed.secret.data(), 32) +
+            "\"\n";
+        auto held = std::make_shared<Handle::Shared>();
+        held->node = std::make_unique<detail::Node>(NodeConfig::from_toml(text));
+        return held;
+    }();
+    std::lock_guard lock(mu);
+    if (body.size() > 1 << 20) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request too large\"}}";
+    }
+    return dispatch(std::string(body), *shared).dump();
+}
+
+}  // namespace tachyoncoin

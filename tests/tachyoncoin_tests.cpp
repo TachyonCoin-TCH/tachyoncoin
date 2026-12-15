@@ -1,0 +1,1704 @@
+#include <sys/time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstring>
+#include <fstream>
+#include "tachyoncoin/demo.hpp"
+#include "tachyoncoin/hashstats.hpp"
+#include "tachyoncoin/node.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+using namespace tachyoncoin;
+
+TEST(Network, MainnetParams) {
+    auto mainnet = network_params(NetworkKind::Mainnet);
+    EXPECT_EQ(mainnet.pow_limit_bits, 0x1e0ffff0u);
+    EXPECT_EQ(mainnet.p2p_port, 9733);
+    EXPECT_EQ(mainnet.rpc_port, 9732);
+    EXPECT_EQ(mainnet.magic, (std::array<uint8_t, 4>{0x54, 0x43, 0x48, 0x4d}));
+    EXPECT_STREQ(mainnet.chain_id, "tachyoncoin");
+    EXPECT_EQ(network_params(NetworkKind::Testnet).p2p_port, 19733);
+    EXPECT_EQ(network_params(NetworkKind::Regtest).p2p_port, 29733);
+    auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-parse\"\n"
+                                     "dnsseed = \"\"\nseednode = \"\"\n[bitcoin]\nenable = false\nnetwork = \"mainnet\"\n"
+                                     "[bridge]\nenable = false\n");
+    EXPECT_FALSE(cfg.bitcoin.has_value());
+    EXPECT_FALSE(cfg.bridge.has_value());
+    EXPECT_TRUE(cfg.dns_seeds.empty());
+    EXPECT_EQ(cfg.consensus.pow_limit_bits, 0x1e0ffff0u);
+    EXPECT_FALSE(cfg.enable_faucet);
+}
+
+TEST(Network, MainnetGenesisAndLocalPeers) {
+    auto raw = mainnet_genesis_bytes();
+    ASSERT_TRUE(raw);
+    Block genesis = Block::from_bytes(*raw);
+    EXPECT_EQ(hex_encode(genesis.hash()), std::string(kMainnetGenesisHashHex));
+    EXPECT_EQ(genesis.coinbase, 0u);
+    EXPECT_EQ(genesis.coinbase_message, std::string(kMainnetGenesisMessage));
+    EXPECT_EQ(genesis.bits, kMainnetPowLimitBits);
+    EXPECT_TRUE(genesis.meets_pow());
+    EXPECT_EQ(genesis.state_root, State{}.root());
+    genesis.verify_signature(genesis.miner);
+    EXPECT_EQ(checkpoint_hash(NetworkKind::Mainnet, 0), genesis.hash());
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-mainnet-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-mainnet-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    NodeConfig leader;
+    leader.network = NetworkKind::Mainnet;
+    leader.chain_id = "tachyoncoin";
+    leader.data_dir = dir_a.string();
+    leader.listen = "127.0.0.1:0";
+    leader.p2p_enabled = true;
+    leader.p2p_listen = "127.0.0.1:0";
+    leader.mode = "leader";
+    leader.enable_faucet = false;
+    leader.consensus.pow_limit_bits = kRegtestPowLimitBits;
+    leader.consensus.force_pow_limit = true;
+    leader.genesis.sequencer = seq.address();
+    leader.genesis.prover = prover.address();
+    leader.genesis.faucet = seq.address();
+    leader.genesis.federation = prover.address();
+    leader.genesis.fee_collector = seq.address();
+    leader.keys.sequencer_secret = hex_encode(seq.secret.data(), 32);
+    leader.keys.prover_secret = hex_encode(prover.secret.data(), 32);
+    auto ha = start(leader);
+    ha.testing_force_mine(kMainnetGenesisTimeMs + 600000);
+    ASSERT_EQ(ha.tip().height, 1u);
+    NodeConfig follower = leader;
+    follower.data_dir = dir_b.string();
+    follower.mode = "follower";
+    follower.keys = {};
+    follower.p2p_listen = "127.0.0.1:0";
+    follower.connect_peers = {ha.p2p_bound()};
+    auto hb = start(std::move(follower));
+    bool synced = false;
+    for (int i = 0; i < 40; ++i) {
+        if (hb.head().height >= 1 && hb.head().block_hash == ha.tip().hash()) {
+            synced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(synced) << hb.head().height;
+    ha.stop();
+    hb.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
+TEST(Crypto, Sha256KnownAnswers) {
+    EXPECT_EQ(hex_encode(sha256(std::string_view(""))),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(hex_encode(sha256(std::string_view("abc"))),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    Hash left{};
+    Hash right{};
+    right[0] = 1;
+    uint8_t buf[76];
+    std::memcpy(buf, "TACH.node.v1", 12);
+    std::memcpy(buf + 12, left.data(), 32);
+    std::memcpy(buf + 44, right.data(), 32);
+    EXPECT_EQ(sha256_node(left, right), sha256(buf, sizeof(buf)));
+}
+
+TEST(Emission, ProductionSchedule) {
+    auto params = EmissionParams::production();
+    EXPECT_EQ(params.initial_subsidy, 5'000'000'000ULL);
+    EXPECT_EQ(params.halving_interval, 300'000ULL);
+    EXPECT_EQ(params.subsidy_at(0), 5'000'000'000ULL);
+    EXPECT_EQ(params.scheduled_supply(), kScheduledSupplyBase);
+    EXPECT_LE(params.scheduled_supply(), static_cast<u128>(kMaxSupplyBase));
+    EXPECT_EQ(static_cast<u128>(kMaxSupplyBase) - params.scheduled_supply(), static_cast<u128>(3'300'000));
+    EXPECT_EQ(params.subsidy_at(kHalvingInterval), kInitialSubsidy >> 1);
+    EXPECT_EQ(params.subsidy_at(kHalvingInterval - 1), kInitialSubsidy);
+}
+
+TEST(Emission, HalvingBoundaries) {
+    auto params = EmissionParams::production();
+    auto h = params.halving_interval;
+    EXPECT_EQ(params.subsidy_at(h - 1), kInitialSubsidy);
+    EXPECT_EQ(params.subsidy_at(h), kInitialSubsidy >> 1);
+    EXPECT_EQ(params.subsidy_at(2 * h - 1), kInitialSubsidy >> 1);
+    EXPECT_EQ(params.subsidy_at(2 * h), kInitialSubsidy >> 2);
+    EXPECT_EQ(params.next_halving_height(0), h);
+    EXPECT_EQ(params.next_halving_height(h - 1), h);
+}
+
+TEST(Emission, ShortInterval) {
+    EmissionParams params{kMaxSupplyBase, 1000, 10};
+    u128 summed = 0;
+    for (uint64_t height = 0; height < 200; ++height) summed += params.subsidy_at(height);
+    EXPECT_EQ(summed, shift_sum(1000) * 10);
+}
+
+TEST(Pow, HarderTargetIsMoreWork) {
+    EXPECT_GT(compact_to_target(kRegtestPowLimitBits), compact_to_target(kMainnetPowLimitBits));
+    EXPECT_GT(block_work(kMainnetPowLimitBits), block_work(kRegtestPowLimitBits));
+}
+
+TEST(Pow, RegtestMinesQuickly) {
+    std::vector<uint8_t> header(kHeaderLen, 9);
+    auto nonce = mine_nonce(header.data(), header.size(), kRegtestPowLimitBits);
+    ASSERT_TRUE(nonce);
+    EXPECT_LT(*nonce, 100u);
+    EXPECT_TRUE(header_meets(header.data(), header.size(), kRegtestPowLimitBits));
+    EXPECT_FALSE(header_meets(header.data(), header.size(), kMainnetPowLimitBits));
+}
+
+TEST(Pow, HashCounterCountsRealHashes) {
+    Block block;
+    block.bits = 0x1f00ffff;  // about 256 hashes per block, so the count is easy to bound
+    auto header = block.pow_header();
+    uint64_t before = hashes_tried_total();
+    auto nonce = mine_nonce(header.data(), header.size(), block.bits);
+    ASSERT_TRUE(nonce.has_value());
+    EXPECT_EQ(hashes_tried_total() - before, static_cast<uint64_t>(*nonce) + 1);
+}
+
+TEST(Pow, Retarget) {
+    PowParams params;
+    params.pow_limit_bits = kMainnetPowLimitBits;
+    auto span = static_cast<int64_t>(params.target_timespan());
+    uint32_t start = 0x1c00ffff;
+    auto faster = retarget_bits(start, span / 2, params);
+    auto slower = retarget_bits(start, span * 2, params);
+    EXPECT_LT(compact_to_target(faster), compact_to_target(start));
+    EXPECT_GT(compact_to_target(slower), compact_to_target(start));
+    EXPECT_EQ(retarget_bits(start, span, params), start);
+    EXPECT_LE(compact_to_target(retarget_bits(start, span / 100, params)), compact_to_target(faster));
+    PowParams easy;
+    EXPECT_LT(compact_to_target(retarget_bits(kRegtestPowLimitBits, 1, easy)), compact_to_target(kRegtestPowLimitBits));
+}
+
+TEST(Fees, DefaultQuote) {
+    FeeSchedule s;
+    s.anchor_vbytes = estimate_anchor_vbytes(80);
+    auto q = quote_fee(s, 100000);
+    EXPECT_EQ(opreturn_output_vbytes(80), 92u);
+    EXPECT_EQ(s.anchor_vbytes, 202u);
+    EXPECT_EQ(q.anchor_share, 3u);
+    EXPECT_EQ(q.total_sats, 4u);
+    EXPECT_EQ(q.format_usd(), "$0.004000");
+    EXPECT_TRUE(q.is_subcent());
+    EXPECT_EQ(quote_fee(s, 200000).format_usd(), "$0.008000");
+    auto rows = example_matrix(s.spread_txs);
+    EXPECT_EQ(rows.size(), 20u);
+    for (const auto& row : rows) EXPECT_TRUE(row.is_subcent());
+    FeeSchedule tight = s;
+    tight.spread_txs = 8;
+    tight.sat_per_vb = 50;
+    EXPECT_FALSE(quote_fee(tight, 100000).is_subcent());
+    EXPECT_EQ(share_round_up(10, 3), 4u);
+}
+
+TEST(Anchor, RoundtripAndP2sh) {
+    AnchorCommitment c{7, Hash{}, Hash{}};
+    c.state_root.fill(0x11);
+    c.batch_hash.fill(0x22);
+    auto bytes = c.encode();
+    EXPECT_EQ(bytes.size(), 80u);
+    EXPECT_EQ(AnchorCommitment::decode(bytes.data(), bytes.size()).batch_number, 7u);
+    auto script = hex_decode(
+        "522103f70cdd05e3cfdb0586cb7275f07c1b9799c936ea26ab4cf80b49e64a13757d80210240cbf13805c7145a66044f7c793d7c008f750637d7b82a2e1842413188fc74e82102b999dd502dce0b249fdedd3ba7fcc0596dde2d7190b8d3e415b46ec7d11f257753ae");
+    EXPECT_EQ(p2sh_address(script, kRegtestP2shVersion), "2N2snq4W56fyQuAigthvFd4eSbixHPmeAZP");
+    EXPECT_EQ(hex_encode(p2sh_script_pubkey(script).data(), p2sh_script_pubkey(script).size()),
+              "a91469a3855d3662efeb45d4cf077f86167443cf9be587");
+    auto secret = wif_decode("cSPuNmb7CBicccTihTXdrhVvL6ahemyHjqtthPg7RgTh8Be4GiXp");
+    EXPECT_EQ(hex_encode(pubkey_from_secret(secret).data(), 33),
+              "03486d8066497af759b8ed6b8c2f33d90ec015a8587d932753e61eca7a23fb676c");
+    EXPECT_EQ(wif_encode(secret, kRegtestWifVersion), "cSPuNmb7CBicccTihTXdrhVvL6ahemyHjqtthPg7RgTh8Be4GiXp");
+    EXPECT_EQ(classify_confirmations(-1, 3).kind, FinalityStepKind::Conflicted);
+    EXPECT_EQ(classify_confirmations(3, 3).kind, FinalityStepKind::Finalized);
+}
+
+TEST(Types, SignAndMerkle) {
+    EXPECT_EQ(parse_decimal_amount("1"), kDecimals);
+    EXPECT_EQ(parse_decimal_amount("0.00000001"), 1u);
+    EXPECT_EQ(format_amount(10'000'000), "0.10000000");
+    auto kp = Keypair::generate();
+    EXPECT_EQ(decode_address(encode_address(kp.public_key)), kp.public_key);
+    auto to = Keypair::generate();
+    auto tx = Transaction::transfer(kp.public_key, to.public_key, 50, 1, 0, "tachyoncoin-dev");
+    tx.sign(kp);
+    tx.verify_signature();
+    EXPECT_EQ(Transaction::from_bytes(tx.to_bytes()).hash(), tx.hash());
+    auto evil = tx;
+    evil.amount += 1;
+    EXPECT_THROW(evil.verify_signature(), Error);
+    EXPECT_EQ(merkle_root({}), sha256(std::string_view("TACH.merkle.empty")));
+    Hash a = sha256(std::string_view("a"));
+    Hash b = sha256(std::string_view("b"));
+    EXPECT_NE(merkle_root({a, b}), merkle_root({b, a}));
+    auto seq = Keypair::generate();
+    auto p = Preconfirmation::sign(seq, a, b, a, 7);
+    p.verify(seq.public_key);
+    p.block_height = 8;
+    EXPECT_THROW(p.verify(seq.public_key), Error);
+}
+
+TEST(State, CoinbaseCapAndParallel) {
+    EmissionParams emission{150, 100, 10};
+    State state;
+    EXPECT_THROW(apply_coinbase(state, Keypair::generate().public_key, 101, 0, 0, emission), Error);
+    auto miner = Keypair::generate().public_key;
+    state = apply_coinbase(state, miner, 100, 0, 0, emission);
+    state = apply_coinbase(state, miner, 50, 0, 10, emission);
+    EXPECT_THROW(apply_coinbase(state, miner, 51, 0, 10, emission), Error);
+    EXPECT_EQ(state.tch_minted, 150u);
+
+    State funded;
+    std::vector<Keypair> keys;
+    for (int i = 0; i < 8; ++i) {
+        keys.push_back(Keypair::generate());
+        funded.accounts[keys.back().public_key] = Account{10'000, 0, 0};
+    }
+    std::vector<Transaction> txs;
+    for (int i = 0; i < 4; ++i) {
+        auto tx = Transaction::transfer(keys[i].public_key, keys[i + 4].public_key, 25, 1, 0, "dev");
+        tx.sign(keys[i]);
+        txs.push_back(tx);
+    }
+    auto sched = schedule(funded, txs, "dev", 1, keys[0].public_key);
+    std::vector<Transaction> flat;
+    for (const auto& wave : sched.waves) flat.insert(flat.end(), wave.begin(), wave.end());
+    auto exec = execute(funded, flat, "dev", 1, keys[0].public_key);
+    auto sequential = execute_sequential(funded, flat, "dev", 1, keys[0].public_key);
+    EXPECT_EQ(exec.state.root(), sequential.state.root());
+    EXPECT_EQ(exec.state.tch_minted, sequential.state.tch_minted);
+    EXPECT_EQ(exec.waves, 1u);
+    auto system = funded.prove(kSystemDepositsKey);
+    EXPECT_TRUE(system.verify());
+    EXPECT_EQ(system.root, funded.root());
+    auto absent = Keypair::generate().public_key;
+    auto empty_proof = funded.prove(absent);
+    EXPECT_TRUE(empty_proof.verify());
+    EXPECT_EQ(empty_proof.balance, 0u);
+    EmissionParams zero{kMaxSupplyBase, 0, 1};
+    exec.state = apply_coinbase(exec.state, keys[0].public_key, 4, 4, 1, zero);
+    EXPECT_EQ(exec.state.account(keys[0].public_key).balance, 10'000 - 25 - 1 + 4);
+}
+
+TEST(State, SparseMerkleRootUnchanged) {
+    State state;
+    Pubkey a{};
+    a[0] = 1;
+    Pubkey b{};
+    b[0] = 2;
+    state.accounts[a] = Account{10, 0, 1};
+    state.accounts[b] = Account{20, 3, 0};
+    state.deposits.insert(Hash{});
+    state.tch_minted = 50;
+    EXPECT_EQ(hex_encode(state.root()), "7fa5d0ad0dc1359a92373520cee61306a10ccad92184e92a587b7a2007f32ff8");
+    auto account = state.prove(a);
+    auto system = state.prove(kSystemDepositsKey);
+    EXPECT_TRUE(account.verify());
+    EXPECT_TRUE(system.verify());
+    EXPECT_EQ(account.root, state.root());
+    EXPECT_EQ(system.root, state.root());
+}
+
+TEST(State, SlowFuzzInputFinishesUnderOneSecond) {
+    std::array<uint8_t, 32> sender_seed{}, receiver_seed{}, miner_seed{};
+    sender_seed.fill(0x11);
+    receiver_seed.fill(0x22);
+    miner_seed.fill(0x33);
+    auto sender = Keypair::from_secret(sender_seed);
+    auto receiver = Keypair::from_secret(receiver_seed);
+    auto miner = Keypair::from_secret(miner_seed);
+    Transaction sample = Transaction::transfer(sender.public_key, receiver.public_key, 1, 1, 0, "tachyoncoin");
+    sample.sign(sender);
+    Block built;
+    built.chain_id = "tachyoncoin";
+    built.height = 1;
+    built.coinbase = 5'000'000'000ull;
+    built.miner = miner.public_key;
+    built.txs = {sample};
+    built.tx_root = merkle_root({sample.hash()});
+    auto bytes = built.to_bytes();
+    auto started = std::chrono::steady_clock::now();
+    Block block = Block::from_bytes(bytes);
+    ASSERT_EQ(block.txs.size(), 1u);
+    Transaction tx = block.txs[0];
+    tx.verify_signature();
+    static_check(tx, tx.chain_id, 0, tx.sender);
+    State seed;
+    seed.accounts[tx.sender] = Account{1'000'000'000'000ull, 1'000'000'000'000ull, tx.nonce};
+    if (tx.receiver != tx.sender) {
+        seed.accounts[tx.receiver] = Account{1'000'000'000'000ull, 1'000'000'000'000ull, 0};
+    }
+    auto sched = schedule(seed, {tx}, tx.chain_id, 0, tx.sender);
+    std::vector<Transaction> canonical;
+    for (const auto& wave : sched.waves)
+        for (const auto& item : wave) canonical.push_back(item);
+    ASSERT_EQ(canonical.size(), 1u);
+    auto parallel = execute(seed, canonical, tx.chain_id, 0, tx.sender);
+    auto sequential = execute_sequential(seed, canonical, tx.chain_id, 0, tx.sender);
+    EXPECT_EQ(parallel.state.root(), sequential.state.root());
+    EXPECT_EQ(parallel.state.account(tx.sender).nonce, sequential.state.account(tx.sender).nonce);
+    auto coined = apply_coinbase(parallel.state, block.miner, block.coinbase, tx.fee, block.height,
+                                 EmissionParams::production());
+    auto coined_seq = apply_coinbase(sequential.state, block.miner, block.coinbase, tx.fee, block.height,
+                                     EmissionParams::production());
+    EXPECT_EQ(coined.root(), coined_seq.root());
+    EXPECT_EQ(hex_encode(coined.root()), "cea762f96e84878388911f84fa3ad7357d56e193b06988afd9d429431d97b3b4");
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    EXPECT_LT(ms, 1000.0) << "slow-unit took " << ms << " ms";
+}
+
+namespace {
+
+std::string node_toml(const std::filesystem::path& dir, const std::string& listen, const std::string& mode,
+                      const std::string& peer, const Keypair& seq, const Keypair& prover, const Keypair& faucet,
+                      const Keypair& fed, const std::string& genesis_hex, const std::string& consensus) {
+    auto secret = [](const Keypair& k, bool on) { return on ? hex_encode(k.secret.data(), 32) : ""; };
+    bool leader = mode == "leader";
+    return "chain_id = \"tachyoncoin-pow\"\n"
+           "data_dir = \"" +
+           dir.string() + "\"\nlisten = \"" + listen + "\"\nmode = \"" + mode + "\"\npeer_url = \"" + peer +
+           "\"\nslot_ms = 400\ngenesis_timestamp_ms = 1700000000000\nenable_faucet = true\n"
+           "display_btc_price_usd = 100000\ngenesis_block_hex = \"" +
+           genesis_hex +
+           "\"\n[fees]\nexecution_fee = 1\nanchor_vbytes = 202\nsat_per_vb = 50\nspread_txs = 4096\n"
+           "[genesis]\nsequencer = \"" +
+           seq.address() + "\"\nprover = \"" + prover.address() + "\"\nfaucet = \"" + faucet.address() +
+           "\"\nfederation = \"" + fed.address() + "\"\nfee_collector = \"" + seq.address() +
+           "\"\n[[genesis.allocations]]\naddress = \"" + faucet.address() + "\"\namount = 0\n[keys]\nsequencer_secret = \"" +
+           secret(seq, leader) + "\"\nprover_secret = \"" + secret(prover, leader) + "\"\nfaucet_secret = \"" +
+           secret(faucet, leader) + "\"\nfederation_secret = \"" + secret(fed, leader) + "\"\n" + consensus;
+}
+
+}  // namespace
+
+TEST(Node, InvalidPowOverpayAndHeavierChain) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-pow";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\nretarget_interval = 2016\npow_limit_bits = 545259519\n");
+    auto cfg = NodeConfig::from_toml(text);
+    auto handle = start(cfg);
+    Hash genesis_hash = handle.genesis().hash();
+    handle.testing_force_mine(1'700'000'010'000);
+    EXPECT_EQ(handle.tip().height, 1u);
+    Hash canonical = handle.tip().hash();
+    auto emission = cfg.consensus.emission();
+    Block genesis = handle.genesis();
+    State after_genesis;
+    {
+        // Reconstruct post-genesis state from the public subsidy rule.
+        after_genesis = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, emission);
+        EXPECT_EQ(after_genesis.root(), genesis.state_root);
+    }
+    uint64_t honest = subsidy_coinbase(after_genesis, 0, 1, emission);
+    auto make_empty = [&](const Block& parent, uint64_t height, uint64_t ts, const State& st, uint64_t coinbase, uint32_t bits) {
+        State next = st;
+        try {
+            next = apply_coinbase(st, genesis.miner, coinbase, 0, height, emission);
+        } catch (...) {
+        }
+        Block block;
+        block.chain_id = cfg.chain_id;
+        block.height = height;
+        block.parent = parent.hash();
+        block.slot = height;
+        block.timestamp_ms = ts;
+        block.state_root = next.root();
+        block.tx_root = merkle_root({});
+        block.coinbase = coinbase;
+        block.bits = bits;
+        block.miner = genesis.miner;
+        auto header = block.pow_header();
+        auto nonce = mine_nonce(header.data(), header.size(), bits);
+        if (nonce) block.nonce = *nonce;
+        return block;
+    };
+    Block bad = make_empty(genesis, 1, 1'600'000'000'000, after_genesis, honest, genesis.bits);
+    bad.nonce = bad.nonce + 1;
+    while (bad.meets_pow()) bad.nonce++;
+    auto err = handle.testing_accept(bad);
+    EXPECT_NE(err.find("proof of work"), std::string::npos) << err;
+
+    Block over = make_empty(handle.tip(), 2, 1'700'000'030'000, handle.state(), subsidy_coinbase(handle.state(), 0, 2, emission) + 1,
+                            handle.tip().bits);
+    err = handle.testing_accept(over);
+    EXPECT_NE(err.find("coinbase"), std::string::npos) << err;
+    EXPECT_EQ(handle.tip().hash(), canonical);
+
+    Block side1 = make_empty(genesis, 1, 1'500'000'000'000, after_genesis, honest, genesis.bits);
+    EXPECT_EQ(handle.testing_accept(side1), "stored");
+    State state1 = apply_coinbase(after_genesis, genesis.miner, side1.coinbase, 0, 1, emission);
+    Block side2 = make_empty(side1, 2, 1'500'000'001'000, state1, subsidy_coinbase(state1, 0, 2, emission), side1.bits);
+    EXPECT_EQ(handle.testing_accept(side2), "extended");
+    EXPECT_EQ(handle.tip().height, 2u);
+    EXPECT_EQ(handle.tip().hash(), side2.hash());
+    EXPECT_GT(handle.tip_work(), handle.work_of(canonical));
+    EXPECT_EQ(handle.state().tch_minted, honest * 3);
+    handle.stop();
+}
+
+TEST(Node, RetargetAndHalving) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-retarget";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 2\ninitial_subsidy = 1000\nmax_supply = 100000\n"
+                          "retarget_interval = 2\ntarget_spacing_secs = 600\npow_limit_bits = 545259519\n");
+    auto cfg = NodeConfig::from_toml(text);
+    auto handle = start(cfg);
+    EXPECT_EQ(handle.tip().bits, kRegtestPowLimitBits);
+    EXPECT_EQ(handle.state().tch_minted, 1000u);
+    handle.testing_force_mine(1'700'000'001'000);
+    EXPECT_EQ(handle.tip().bits, kRegtestPowLimitBits);
+    EXPECT_EQ(handle.state().tch_minted, 2000u);
+    handle.testing_force_mine(1'700'000'002'000);
+    EXPECT_NE(handle.tip().bits, kRegtestPowLimitBits);
+    EXPECT_LT(compact_to_target(handle.tip().bits), compact_to_target(kRegtestPowLimitBits));
+    EXPECT_EQ(handle.state().tch_minted, 2500u);
+    handle.stop();
+}
+
+TEST(Node, SupplyRpcAndTwoNodes) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = node_toml(dir_a, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 10\ninitial_subsidy = 5000000000\npow_limit_bits = 545259519\n");
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = node_toml(dir_a, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()),
+                     "[consensus]\nhalving_interval = 10\ninitial_subsidy = 5000000000\npow_limit_bits = 545259519\n");
+    cfg = NodeConfig::from_toml(text);
+    auto leader = start(cfg);
+    auto supply = l2_call(leader.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_EQ(supply["max_tch"], "30000000.00000000");
+    EXPECT_EQ(supply["current_reward_tch"], "50.00000000");
+    EXPECT_EQ(supply["circulating_tch"], "50.00000000");
+    auto generated = l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    EXPECT_EQ(generated["blocks"].size(), 1u);
+    auto mining = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(mining["height"], 1);
+    EXPECT_EQ(mining["bits"], "207fffff");
+    EXPECT_EQ(mining["retarget_interval"], 2016);
+    auto follower_text = node_toml(dir_b, "127.0.0.1:0", "follower", leader.rpc_url(), seq, prover, faucet, fed,
+                                   hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()),
+                                   "[consensus]\nhalving_interval = 10\ninitial_subsidy = 5000000000\npow_limit_bits = 545259519\n");
+    auto follower = start(NodeConfig::from_toml(follower_text));
+    auto user = Keypair::generate();
+    auto faucet_res = l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", user.address()}, {"amount", "1"}});
+    EXPECT_EQ(faucet_res["finality"], "soft");
+    for (int i = 0; i < 50 && follower.head().height != leader.head().height; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_EQ(follower.head().height, leader.head().height);
+    EXPECT_EQ(follower.head().state_root, leader.head().state_root);
+    EXPECT_EQ(follower.account(user.public_key).balance, kDecimals);
+    auto saved = leader.head();
+    auto url_port = leader.rpc_url();
+    (void)url_port;
+    leader.stop();
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, saved.height);
+    EXPECT_EQ(restarted.head().state_root, saved.state_root);
+    follower.stop();
+    restarted.stop();
+}
+
+TEST(Demo, RegtestWhenBitcoindIsAvailable) {
+    std::string bin;
+    if (const char* env = std::getenv("BITCOIND")) bin = env;
+    else if (std::filesystem::exists("/tmp/bitcoin-core/bin/bitcoind")) bin = "/tmp/bitcoin-core/bin/bitcoind";
+    else {
+        GTEST_SKIP() << "bitcoind not found";
+    }
+    auto dir = std::filesystem::temp_directory_path() / "tachyoncoin-ctest-demo";
+    std::filesystem::remove_all(dir);
+    auto report = execute_demo(bin, dir, 0);
+    EXPECT_NE(report.find("finalized"), std::string::npos);
+    EXPECT_NE(report.find("merkle check"), std::string::npos);
+    EXPECT_NE(report.find("both nodes agree"), std::string::npos);
+    EXPECT_NE(report.find("under $0.01"), std::string::npos);
+    EXPECT_NE(report.find("demo finished"), std::string::npos);
+}
+
+// ===================== Security-update fork tests (Dec 2026) =====================
+namespace {
+std::vector<tachyoncoin::Hash> tx_hashes_of(const tachyoncoin::Block& b) {
+    std::vector<tachyoncoin::Hash> h;
+    for (const auto& tx : b.txs) h.push_back(tx.hash());
+    return h;
+}
+void remine(tachyoncoin::Block& b) {  // regtest target is easy
+    for (uint32_t n = 0;; ++n) { b.nonce = n; if (b.meets_pow()) return; }
+}
+tachyoncoin::NodeConfig fork_leader(const tachyoncoin::Keypair& seq, const tachyoncoin::Keypair& prover,
+                                    const std::string& dir, uint64_t fork_height) {
+    using namespace tachyoncoin;
+    NodeConfig c;
+    c.network = NetworkKind::Mainnet;
+    c.chain_id = "tachyoncoin";
+    c.data_dir = dir;
+    c.listen = "127.0.0.1:0";
+    c.p2p_enabled = false;
+    c.mode = "leader";
+    c.enable_faucet = false;
+    c.consensus.pow_limit_bits = kRegtestPowLimitBits;
+    c.consensus.force_pow_limit = true;
+    c.consensus.fork1_height = fork_height;
+    c.genesis.sequencer = seq.address();
+    c.genesis.prover = prover.address();
+    c.genesis.faucet = seq.address();
+    c.genesis.federation = prover.address();
+    c.genesis.fee_collector = seq.address();
+    c.keys.sequencer_secret = hex_encode(seq.secret.data(), 32);
+    c.keys.prover_secret = hex_encode(prover.secret.data(), 32);
+    return c;
+}
+}  // namespace
+
+TEST(Fork, TxRootBindsHeaderFields) {
+    using namespace tachyoncoin;
+    Block b;
+    b.chain_id = "tachyoncoin";
+    b.height = 10; b.slot = 10; b.waves = 3; b.timestamp_ms = 1700000000000ULL;
+    b.coinbase_message = "hi";
+    auto hs = tx_hashes_of(b);
+    Hash base = fork1_tx_root(b, hs);
+    EXPECT_NE(base, merkle_root(hs));  // differs from the plain pre-fork root
+    Block m;
+    m = b; m.height = 11;            EXPECT_NE(fork1_tx_root(m, hs), base);
+    m = b; m.slot = 11;             EXPECT_NE(fork1_tx_root(m, hs), base);
+    m = b; m.waves = 4;             EXPECT_NE(fork1_tx_root(m, hs), base);
+    m = b; m.timestamp_ms += 1;     EXPECT_NE(fork1_tx_root(m, hs), base);  // even sub-second
+    m = b; m.coinbase_message = "x"; EXPECT_NE(fork1_tx_root(m, hs), base);
+    m = b;                          EXPECT_EQ(fork1_tx_root(m, hs), base);  // deterministic
+}
+
+TEST(Fork, SyncsOldStyleChainUpToFork) {
+    using namespace tachyoncoin;
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto da = std::filesystem::temp_directory_path() / "tch-fork-sync-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-fork-sync-b";
+    std::filesystem::remove_all(da); std::filesystem::remove_all(db);
+    // Non-updated leader: fork far away, so it mines old-style blocks.
+    auto lc = fork_leader(seq, prover, da.string(), 100000);
+    lc.p2p_enabled = true; lc.p2p_listen = "127.0.0.1:0";
+    auto la = start(lc);
+    for (int h = 1; h <= 2; ++h) la.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    ASSERT_EQ(la.tip().height, 2u);
+    // Updated follower: low fork height, must still accept the pre-fork old-style chain up to the fork.
+    auto fc = fork_leader(seq, prover, db.string(), 3);
+    fc.p2p_enabled = true; fc.p2p_listen = "127.0.0.1:0"; fc.mode = "follower"; fc.keys = {};
+    fc.connect_peers = {la.p2p_bound()};
+    auto lb = start(std::move(fc));
+    bool ok = false;
+    for (int i = 0; i < 40; ++i) {
+        if (lb.head().height >= 2 && lb.head().block_hash == la.tip().hash()) { ok = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(ok) << "updated follower height " << lb.head().height;
+    la.stop(); lb.stop();
+    std::filesystem::remove_all(da); std::filesystem::remove_all(db);
+}
+
+TEST(Fork, ReopensTallOldStyleDatadir) {
+    // Regression for the field abort (free(): invalid pointer) after the security
+    // update: a fresh node must reopen a datadir full of pre-fork "old style" blocks
+    // written by an earlier build and bootstrap to the same tip, then keep extending.
+    using namespace tachyoncoin;
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-reopen-oldstyle";
+    std::filesystem::remove_all(dir);
+    uint64_t saved_height = 0; Hash saved_hash{}; Hash saved_root{};
+    {
+        auto c = fork_leader(seq, prover, dir.string(), 100000);  // fork far away -> old-style blocks
+        auto h = start(c);
+        for (int b = 1; b <= 120; ++b) h.testing_force_mine(kMainnetGenesisTimeMs + (uint64_t)b * 600000);
+        ASSERT_EQ(h.tip().height, 120u);
+        saved_height = h.head().height; saved_hash = h.head().block_hash; saved_root = h.head().state_root;
+        h.stop();
+    }
+    // Reopen the existing datadir with a brand-new node (this is what crashed).
+    auto c2 = fork_leader(seq, prover, dir.string(), 100000);
+    auto reopened = start(c2);
+    EXPECT_EQ(reopened.head().height, saved_height);
+    EXPECT_EQ(reopened.head().block_hash, saved_hash);
+    EXPECT_EQ(reopened.head().state_root, saved_root);
+    reopened.testing_force_mine(kMainnetGenesisTimeMs + 121ULL * 600000);
+    EXPECT_EQ(reopened.tip().height, saved_height + 1);
+    reopened.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Explorer, ReadOnlyMethods) {
+    using namespace tachyoncoin;
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-explorer-read";
+    std::filesystem::remove_all(dir);
+    auto c = fork_leader(seq, prover, dir.string(), 100000);  // pre-fork old-style blocks
+    auto h = start(c);
+    for (int b = 1; b <= 6; ++b) h.testing_force_mine(kMainnetGenesisTimeMs + (uint64_t)b * 600000);
+    ASSERT_EQ(h.tip().height, 6u);
+    auto url = h.rpc_url();
+    // recent blocks: newest first, paged, capped
+    auto rb = l2_call(url, "tachyoncoin_getRecentBlocks", {{"limit", 3}});
+    EXPECT_EQ(rb["blocks"].size(), 3u);
+    EXPECT_EQ(rb["tip"].get<uint64_t>(), 6u);
+    EXPECT_EQ(rb["blocks"][0]["height"].get<uint64_t>(), 6u);
+    EXPECT_EQ(rb["next_before"].get<uint64_t>(), 3u);
+    EXPECT_TRUE(rb["blocks"][0].contains("miner"));
+    // page-size cap enforced even when a caller asks for too many
+    auto rbcap = l2_call(url, "tachyoncoin_getRecentBlocks", {{"limit", 9999}});
+    EXPECT_LE(rbcap["blocks"].size(), 50u);
+    // full block carries miner and coinbase
+    auto top = l2_call(url, "tachyoncoin_getBlockByHeight", {{"height", 6}});
+    EXPECT_TRUE(top.contains("miner"));
+    EXPECT_TRUE(top.contains("coinbase"));
+    // block-by-hash round trip
+    auto byhash = l2_call(url, "tachyoncoin_getBlockByHash", {{"hash", top["hash"].get<std::string>()}});
+    EXPECT_EQ(byhash["height"].get<uint64_t>(), 6u);
+    EXPECT_EQ(byhash["hash"].get<std::string>(), top["hash"].get<std::string>());
+    // recent transactions: array shape, bounded scan reported
+    auto rt = l2_call(url, "tachyoncoin_getRecentTransactions", {{"limit", 5}});
+    EXPECT_TRUE(rt["txs"].is_array());
+    EXPECT_EQ(rt["tip"].get<uint64_t>(), 6u);
+    EXPECT_TRUE(rt.contains("scanned"));
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Fork, PostForkAcceptsGoodAndRejectsBad) {
+    using namespace tachyoncoin;
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto da = std::filesystem::temp_directory_path() / "tch-fork-pf-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-fork-pf-b";
+    auto dc = std::filesystem::temp_directory_path() / "tch-fork-pf-c";
+    for (auto* d : {&da, &db, &dc}) std::filesystem::remove_all(*d);
+    const uint64_t fork = 3;
+    auto A = start(fork_leader(seq, prover, da.string(), fork));
+    auto B = start(fork_leader(seq, prover, db.string(), fork));
+    // Identical empty blocks 1..4 on both nodes (deterministic): pre-fork 1,2 and post-fork 3,4.
+    for (int h = 1; h <= 4; ++h) {
+        uint64_t t = kMainnetGenesisTimeMs + h * 600000;
+        A.testing_force_mine(t); B.testing_force_mine(t);
+    }
+    ASSERT_EQ(A.tip().hash(), B.tip().hash());
+    ASSERT_EQ(A.tip().height, 4u);
+    // One tx on A, then mine post-fork block 5 (good5 carries it and a correct state root).
+    auto tx = Transaction::transfer(seq.public_key, bob.public_key, 1000, 1000000, 0, "tachyoncoin");
+    tx.sign(seq);
+    A.admit(tx);
+    A.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000);
+    ASSERT_EQ(A.tip().height, 5u);
+    Block good5 = A.tip();
+    ASSERT_GE(good5.txs.size(), 1u);
+    ASSERT_GE(good5.height, fork);
+
+    auto hs = tx_hashes_of(good5);
+    // C-2: flip a non-PoW field (coinbase_message) -> same PoW hash, but the bound tx_root breaks.
+    { Block m = good5; m.coinbase_message += "x";
+      EXPECT_EQ(m.hash(), good5.hash());  // proves the field is NOT in the PoW header
+      auto Cnode = start(fork_leader(seq, prover, dc.string(), fork));
+      for (int h = 1; h <= 4; ++h) Cnode.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+      std::string r = Cnode.testing_accept(m);
+      EXPECT_NE(r.find("merkle root"), std::string::npos) << r;
+      Cnode.stop(); }
+    // H-2: timestamp too far in the future (recompute bound root + remine so only the rule fails).
+    { Block m = good5; m.timestamp_ms = (now_ms() / 1000 + 3 * 3600) * 1000;
+      m.tx_root = fork1_tx_root(m, hs); remine(m);
+      std::string r = B.testing_accept(m);
+      EXPECT_NE(r.find("future"), std::string::npos) << r; }
+    // H-2: timestamp at/below the median-time-past.
+    { Block m = good5; m.timestamp_ms = 1000; m.tx_root = fork1_tx_root(m, hs); remine(m);
+      std::string r = B.testing_accept(m);
+      EXPECT_NE(r.find("median"), std::string::npos) << r; }
+    // L-3: duplicate transaction (same hash as good5's tx, different PoW hash so it reaches validation).
+    { Block m = good5; m.txs.push_back(good5.txs[0]);
+      auto hs2 = tx_hashes_of(m); m.tx_root = fork1_tx_root(m, hs2); remine(m);
+      std::string r = B.testing_accept(m);
+      EXPECT_NE(r.find("duplicate"), std::string::npos) << r; }
+    // Good post-fork block is accepted with full validation (state root, bound tx_root, PoW).
+    EXPECT_EQ(B.testing_accept(good5), "extended");
+    EXPECT_EQ(B.tip().hash(), good5.hash());
+    A.stop(); B.stop();
+    for (auto* d : {&da, &db, &dc}) std::filesystem::remove_all(*d);
+}
+
+TEST(Relay, TxRelaysBetweenTwoNodesAndGetsMined) {
+    using namespace tachyoncoin;
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto da = std::filesystem::temp_directory_path() / "tch-relay-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-relay-b";
+    std::filesystem::remove_all(da); std::filesystem::remove_all(db);
+    // B mines; A is a follower that relays. (fork low so the mined blocks exercise post-fork rules too.)
+    auto bc = fork_leader(seq, prover, db.string(), 3);
+    bc.p2p_enabled = true; bc.p2p_listen = "127.0.0.1:0";
+    auto B = start(bc);
+    for (int h = 1; h <= 4; ++h) B.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);  // fund seq
+    ASSERT_EQ(B.tip().height, 4u);
+    auto ac = fork_leader(seq, prover, da.string(), 3);
+    ac.p2p_enabled = true; ac.p2p_listen = "127.0.0.1:0"; ac.mode = "follower"; ac.keys = {};
+    ac.connect_peers = {B.p2p_bound()};
+    auto A = start(std::move(ac));
+    bool synced = false;
+    for (int i = 0; i < 40 && !synced; ++i) {
+        if (A.head().height >= 4) synced = true; else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_TRUE(synced) << A.head().height;
+    // Submit tx to A -> relayed to B's mempool -> mined by B.
+    auto tx = Transaction::transfer(seq.public_key, bob.public_key, 1000, 1000000, 0, "tachyoncoin");
+    tx.sign(seq);
+    A.admit(tx);
+    EXPECT_ANY_THROW(A.admit(tx));  // dedupe: already pending on A
+    bool mined = false; uint64_t h = 5;
+    for (int i = 0; i < 40 && !mined; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        try { B.testing_force_mine(kMainnetGenesisTimeMs + (h++) * 600000); } catch (...) {}
+        // B is a leader, so its own slot loop may mine the tx before this loop does: check any block.
+        auto st = l2_call(B.rpc_url(), "tachyoncoin_getTransaction", {{"hash", hex_encode(tx.hash())}});
+        if (st["status"] == "included") mined = true;
+    }
+    EXPECT_TRUE(mined) << "tx did not relay to B and get mined";
+    A.stop(); B.stop();
+    std::filesystem::remove_all(da); std::filesystem::remove_all(db);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network update: tx relay (txinv/gettx), peer discovery, mempool sync, reorg resurrection,
+// soft-receipt status, ban scoring. None of these touch consensus.
+namespace {
+using namespace tachyoncoin;
+
+NodeConfig net_node(const Keypair& seq, const Keypair& prover, const std::filesystem::path& dir, bool leader) {
+    std::filesystem::remove_all(dir);
+    auto c = fork_leader(seq, prover, dir.string(), 3);
+    c.p2p_enabled = true;
+    c.p2p_listen = "127.0.0.1:0";
+    if (!leader) {
+        c.mode = "follower";
+        c.keys = {};
+    }
+    return c;
+}
+
+template <class F>
+bool wait_for_cond(F f, int ms) {
+    for (int i = 0; i < ms / 50; ++i) {
+        if (f()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return f();
+}
+
+nlohmann::json tx_status(const Handle& h, const Hash& tx) {
+    return l2_call(h.rpc_url(), "tachyoncoin_getTxStatus", {{"hash", hex_encode(tx)}});
+}
+
+Block block_at(const Handle& h, uint64_t height) {
+    auto b = l2_call(h.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", height}});
+    return Block::from_bytes(hex_decode(b["hex"].get<std::string>()));
+}
+
+bool has_peer(const Handle& h, const std::string& addr) {
+    auto info = l2_call(h.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+    for (const auto& p : info["peers"])
+        if (p["addr"] == addr && p["ready"] == true) return true;
+    return false;
+}
+
+Transaction pay(const Keypair& from, const Keypair& to, uint64_t amount, uint64_t nonce) {
+    auto tx = Transaction::transfer(from.public_key, to.public_key, amount, 1000000, nonce, "tachyoncoin");
+    tx.sign(from);
+    return tx;
+}
+
+}  // namespace
+
+TEST(Net, ThreeNodesRelayDiscoveryAndSoftReceipt) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto dc = std::filesystem::temp_directory_path() / "tch-net3-c";
+    auto db = std::filesystem::temp_directory_path() / "tch-net3-b";
+    auto da = std::filesystem::temp_directory_path() / "tch-net3-a";
+    // C is the only miner. B follows C. A only knows B and must discover C through B's addr reply.
+    auto C = start(net_node(seq, prover, dc, true));
+    for (int h = 1; h <= 4; ++h) C.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    auto bcfg = net_node(seq, prover, db, false);
+    bcfg.seed_nodes = {C.p2p_bound()};
+    auto B = start(bcfg);
+    ASSERT_TRUE(wait_for_cond([&] { return B.head().height == 4; }, 5000)) << B.head().height;
+    auto acfg = net_node(seq, prover, da, false);
+    acfg.seed_nodes = {B.p2p_bound()};
+    auto A = start(acfg);
+    ASSERT_TRUE(wait_for_cond([&] { return A.head().height == 4; }, 5000)) << A.head().height;
+    EXPECT_TRUE(wait_for_cond([&] { return has_peer(A, C.p2p_bound()); }, 8000)) << "A did not discover C via B";
+
+    // Unknown tx: full response shape.
+    auto unknown = tx_status(A, Hash{});
+    EXPECT_EQ(unknown["state"], "unknown");
+    for (const char* k : {"hash", "state", "peers_seen", "first_seen", "confirmations", "block_height", "block_hash", "conflicts_with", "local", "label"})
+        EXPECT_TRUE(unknown.contains(k)) << k;
+
+    auto tx = pay(seq, bob, 1000, 0);
+    A.admit(tx);
+    auto at_a = tx_status(A, tx.hash());
+    EXPECT_TRUE(at_a["state"] == "mempool" || at_a["state"] == "confirmed") << at_a.dump();
+    EXPECT_EQ(at_a["local"], true);
+    EXPECT_FALSE(at_a["first_seen"].is_null());
+    // B (follower) holds it in its mempool until the block arrives; C mines it.
+    EXPECT_TRUE(wait_for_cond([&] { auto s = tx_status(B, tx.hash()); return !s["first_seen"].is_null(); }, 5000));
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(C, tx.hash())["state"] == "confirmed"; }, 8000)) << tx_status(C, tx.hash()).dump();
+    auto at_c = tx_status(C, tx.hash());
+    EXPECT_FALSE(at_c["first_seen"].is_null()) << "C never had it in its mempool";
+    EXPECT_GE(at_c["peers_seen"].get<int>(), 1);
+    uint64_t mined_at = at_c["block_height"].get<uint64_t>();
+    EXPECT_EQ(block_at(C, mined_at).miner, C.tip().miner);
+    // The new block is announced, so A and B confirm without waiting for a reconnect.
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(A, tx.hash())["state"] == "confirmed"; }, 8000)) << tx_status(A, tx.hash()).dump();
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(B, tx.hash())["state"] == "confirmed"; }, 8000));
+    EXPECT_EQ(tx_status(A, tx.hash())["block_height"], mined_at);
+    auto mp = l2_call(A.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
+    EXPECT_EQ(mp["size"], 0);
+    auto net = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_GE(net["outbound"].get<int>(), 2) << net.dump();
+    EXPECT_EQ(net["protocol_version"], 2);
+    A.stop(); B.stop(); C.stop();
+    // The address book is persisted and includes C (learned by gossip).
+    std::ifstream peers(da / "peers.json");
+    std::string text((std::istreambuf_iterator<char>(peers)), {});
+    EXPECT_NE(text.find(C.p2p_bound()), std::string::npos) << text;
+    for (auto* d : {&da, &db, &dc}) std::filesystem::remove_all(*d);
+}
+
+TEST(Net, ConflictingNonceIsFlaggedOnBothNodes) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto bob = Keypair::generate(); auto eve = Keypair::generate();
+    auto dl = std::filesystem::temp_directory_path() / "tch-conf-l";
+    auto da = std::filesystem::temp_directory_path() / "tch-conf-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-conf-b";
+    auto lc = net_node(seq, prover, dl, true);
+    lc.p2p_enabled = false;
+    auto L = start(lc);
+    for (int h = 1; h <= 4; ++h) L.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    auto A = start(net_node(seq, prover, da, false));
+    auto bcfg = net_node(seq, prover, db, false);
+    bcfg.seed_nodes = {A.p2p_bound()};
+    auto B = start(bcfg);
+    for (uint64_t h = 1; h <= 4; ++h) {
+        auto blk = block_at(L, h);
+        ASSERT_EQ(A.testing_accept(blk), "extended");
+        ASSERT_EQ(B.testing_accept(blk), "extended");
+    }
+    ASSERT_TRUE(wait_for_cond([&] { return has_peer(B, A.p2p_bound()); }, 5000));
+    auto tx1 = pay(seq, bob, 1000, 0);
+    auto tx2 = pay(seq, eve, 2000, 0);  // same sender, same nonce: a double spend
+    A.admit(tx1);
+    ASSERT_TRUE(wait_for_cond([&] { return tx_status(B, tx1.hash())["state"] == "mempool"; }, 5000));
+    EXPECT_ANY_THROW(B.admit(tx2));  // "that nonce is already pending", but recorded and relayed once
+    auto b1 = tx_status(B, tx1.hash());
+    EXPECT_EQ(b1["state"], "conflicted") << b1.dump();
+    ASSERT_EQ(b1["conflicts_with"].size(), 1u);
+    EXPECT_EQ(b1["conflicts_with"][0], hex_encode(tx2.hash()));
+    EXPECT_EQ(tx_status(B, tx2.hash())["state"], "conflicted");
+    // A learns about the double spend through relay.
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(A, tx1.hash())["state"] == "conflicted"; }, 5000)) << tx_status(A, tx1.hash()).dump();
+    auto pending = l2_call(A.rpc_url(), "tachyoncoin_getPendingTransactions", {{"address", seq.address()}});
+    EXPECT_EQ(pending["count"], 2) << pending.dump();
+    auto batch = l2_call(A.rpc_url(), "tachyoncoin_getTxStatuses", {{"hashes", {hex_encode(tx1.hash()), hex_encode(tx2.hash())}}});
+    ASSERT_EQ(batch["statuses"].size(), 2u);
+    EXPECT_EQ(batch["statuses"][1]["state"], "conflicted");
+    A.stop(); B.stop(); L.stop();
+    for (auto* d : {&da, &db, &dl}) std::filesystem::remove_all(*d);
+}
+
+TEST(Net, MempoolSyncsToNewlyConnectedPeer) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto dl = std::filesystem::temp_directory_path() / "tch-sync-l";
+    auto da = std::filesystem::temp_directory_path() / "tch-sync-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-sync-b";
+    auto lc = net_node(seq, prover, dl, true);
+    lc.p2p_enabled = false;
+    auto L = start(lc);
+    for (int h = 1; h <= 4; ++h) L.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    auto A = start(net_node(seq, prover, da, false));
+    for (uint64_t h = 1; h <= 4; ++h) ASSERT_EQ(A.testing_accept(block_at(L, h)), "extended");
+    auto tx = pay(seq, bob, 1000, 0);
+    A.admit(tx);  // A has no peers yet
+    auto bcfg = net_node(seq, prover, db, false);
+    bcfg.seed_nodes = {A.p2p_bound()};
+    auto B = start(bcfg);
+    for (uint64_t h = 1; h <= 4; ++h) B.testing_accept(block_at(L, h));  // may already have them via P2P
+    ASSERT_TRUE(wait_for_cond([&] { return B.head().height == 4; }, 5000));
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(B, tx.hash())["state"] == "mempool"; }, 5000)) << tx_status(B, tx.hash()).dump();
+    EXPECT_GE(tx_status(B, tx.hash())["peers_seen"].get<int>(), 1);
+    A.stop(); B.stop(); L.stop();
+    for (auto* d : {&da, &db, &dl}) std::filesystem::remove_all(*d);
+}
+
+TEST(Net, ReorgReturnsTxsToMempoolOrFlagsConflict) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto bob = Keypair::generate(); auto eve = Keypair::generate();
+    auto d1 = std::filesystem::temp_directory_path() / "tch-reorg-miner1";
+    auto d2 = std::filesystem::temp_directory_path() / "tch-reorg-miner2";
+    auto df = std::filesystem::temp_directory_path() / "tch-reorg-follower";
+    // Regtest kind: no mainnet minimum-chain-work floor, so short test branches can reorg.
+    auto regtest = [&](NodeConfig c) {
+        c.network = NetworkKind::Regtest;
+        c.p2p_enabled = false;
+        return c;
+    };
+    auto c1 = regtest(net_node(seq, prover, d1, true));
+    auto M1 = start(c1);
+    auto genesis_raw = M1.genesis().to_bytes();
+    auto genesis_hex = hex_encode(genesis_raw.data(), genesis_raw.size());
+    auto c2 = regtest(net_node(seq, prover, d2, true)); c2.genesis_block_hex = genesis_hex;
+    auto cf = regtest(net_node(seq, prover, df, false)); cf.genesis_block_hex = genesis_hex;
+    auto M2 = start(c2);
+    auto F = start(cf);
+    for (int h = 1; h <= 4; ++h) M1.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    for (uint64_t h = 1; h <= 4; ++h) {
+        auto blk = block_at(M1, h);
+        ASSERT_EQ(M2.testing_accept(blk), "extended");
+        ASSERT_EQ(F.testing_accept(blk), "extended");
+    }
+    // Branch 1: M1 mines tx1 at height 5. The follower sees it confirmed.
+    auto tx1 = pay(seq, bob, 1000, 0);
+    M1.admit(tx1);
+    ASSERT_TRUE(wait_for_cond([&] { return tx_status(M1, tx1.hash())["state"] == "confirmed"; }, 5000));
+    ASSERT_EQ(F.testing_accept(block_at(M1, 5)), "extended");
+    ASSERT_EQ(tx_status(F, tx1.hash())["state"], "confirmed");
+    // Branch 2: M2 mines two empty blocks (5', 6'), heavier. The follower reorgs; tx1 goes back to its mempool.
+    M2.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000 + 1000);
+    M2.testing_force_mine(kMainnetGenesisTimeMs + 6 * 600000 + 1000);
+    EXPECT_EQ(F.testing_accept(block_at(M2, 5)), "stored");
+    EXPECT_EQ(F.testing_accept(block_at(M2, 6)), "extended");
+    EXPECT_EQ(F.tip().hash(), M2.tip().hash());
+    auto back = tx_status(F, tx1.hash());
+    EXPECT_EQ(back["state"], "mempool") << back.dump();
+    EXPECT_TRUE(back["block_height"].is_null());
+
+    // Branch 3: a heavier branch confirms a double spend (tx2, same nonce) instead.
+    // When the follower reorgs onto it, tx1 leaves the mempool and is reported as conflicted.
+    auto tx2 = pay(seq, eve, 2000, 0);
+    // M3 builds a heavier branch from height 4 with tx2 confirmed at height 5.
+    auto c3 = regtest(net_node(seq, prover, std::filesystem::temp_directory_path() / "tch-reorg-miner3", true));
+    c3.genesis_block_hex = genesis_hex;
+    auto M3 = start(c3);
+    for (uint64_t h = 1; h <= 4; ++h) ASSERT_EQ(M3.testing_accept(block_at(M1, h)), "extended");
+    M3.admit(tx2);
+    ASSERT_TRUE(wait_for_cond([&] { return tx_status(M3, tx2.hash())["state"] == "confirmed"; }, 5000));
+    for (int i = 0; i < 3; ++i) M3.testing_force_mine(kMainnetGenesisTimeMs + (6 + i) * 600000 + 2000);
+    ASSERT_GE(M3.tip().height, 8u);
+    for (uint64_t h = 5; h <= M3.tip().height; ++h) F.testing_accept(block_at(M3, h));
+    ASSERT_EQ(F.tip().hash(), M3.tip().hash());
+    auto lost = tx_status(F, tx1.hash());
+    EXPECT_EQ(lost["state"], "conflicted") << lost.dump();
+    ASSERT_GE(lost["conflicts_with"].size(), 1u);
+    EXPECT_EQ(lost["conflicts_with"][0], hex_encode(tx2.hash()));
+    EXPECT_EQ(tx_status(F, tx2.hash())["state"], "confirmed");
+    auto mp = l2_call(F.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
+    EXPECT_EQ(mp["size"], 0) << "tx1 must not stay in the mempool once its nonce is used";
+    M1.stop(); M2.stop(); M3.stop(); F.stop();
+    for (auto* d : {&d1, &d2, &df}) std::filesystem::remove_all(*d);
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() / "tch-reorg-miner3");
+}
+
+TEST(Net, PeerSendingInvalidTxsGetsBanned) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto da = std::filesystem::temp_directory_path() / "tch-ban-a";
+    auto A = start(net_node(seq, prover, da, false));
+    auto bound = A.p2p_bound();
+    int port = std::stoi(bound.substr(bound.rfind(':') + 1));
+    auto np = network_params(NetworkKind::Mainnet);
+    auto frame = [&](const char* cmd, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> out(np.magic.begin(), np.magic.end());
+        for (int i = 0; i < 12; ++i) out.push_back(i < (int)std::strlen(cmd) ? static_cast<uint8_t>(cmd[i]) : 0);
+        append_u32(out, static_cast<uint32_t>(payload.size()));
+        Hash sum = sha256d(payload.data(), payload.size());
+        out.insert(out.end(), sum.begin(), sum.begin() + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto dial = [&] {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        timeval tv{}; tv.tv_sec = 2;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        return fd;
+    };
+    int fd = dial();
+    std::vector<uint8_t> version;
+    append_u32(version, 1); append_u64(version, 1); append_u64(version, 0); append_u64(version, 0);
+    auto g = A.genesis().hash();
+    version.insert(version.end(), g.begin(), g.end());
+    auto v = frame("version", version);
+    ::send(fd, v.data(), v.size(), MSG_NOSIGNAL);
+    for (int i = 0; i < 12; ++i) {
+        auto junk = frame("tx", std::vector<uint8_t>(40, static_cast<uint8_t>(i)));
+        ::send(fd, junk.data(), junk.size(), MSG_NOSIGNAL);
+    }
+    EXPECT_TRUE(wait_for_cond([&] {
+        auto n = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return n["banned"].get<int>() == 1;
+    }, 3000));
+    // The banned IP's socket is closed and new connections are dropped at once.
+    char buf[4096];
+    ssize_t r = 1;
+    for (int i = 0; i < 50 && r > 0; ++i) r = ::recv(fd, buf, sizeof(buf), 0);
+    EXPECT_LE(r, 0);
+    ::close(fd);
+    int fd2 = dial();
+    EXPECT_LE(::recv(fd2, buf, sizeof(buf), 0), 0);
+    ::close(fd2);
+    A.stop();
+    std::filesystem::remove_all(da);
+}
+
+TEST(Net, GetTxTimesOutAndRetriesFromAnotherPeer) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto dx = std::filesystem::temp_directory_path() / "tch-retry-x";
+    auto dy = std::filesystem::temp_directory_path() / "tch-retry-y";
+    auto X = start(net_node(seq, prover, dx, false));
+    auto tx = pay(seq, bob, 1000, 0);
+    // A fake v2 peer announces the tx but never answers gettx.
+    auto bound = X.p2p_bound();
+    int port = std::stoi(bound.substr(bound.rfind(':') + 1));
+    auto np = network_params(NetworkKind::Mainnet);
+    auto frame = [&](const char* cmd, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> out(np.magic.begin(), np.magic.end());
+        for (int i = 0; i < 12; ++i) out.push_back(i < (int)std::strlen(cmd) ? static_cast<uint8_t>(cmd[i]) : 0);
+        append_u32(out, static_cast<uint32_t>(payload.size()));
+        Hash sum = sha256d(payload.data(), payload.size());
+        out.insert(out.end(), sum.begin(), sum.begin() + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    std::vector<uint8_t> version;
+    append_u32(version, 2); append_u64(version, 1); append_u64(version, 0); append_u64(version, 0);
+    auto g = X.genesis().hash();
+    version.insert(version.end(), g.begin(), g.end());
+    std::vector<uint8_t> hello;
+    append_u32(hello, 2); append_u64(hello, 0x1234567890ULL); append_u16(hello, 0); append_u64(hello, 0);
+    std::vector<uint8_t> inv;
+    append_u32(inv, 1);
+    auto h = tx.hash();
+    inv.insert(inv.end(), h.begin(), h.end());
+    for (auto& m : {frame("version", version), frame("verack", {}), frame("hello2", hello)}) ::send(fd, m.data(), m.size(), MSG_NOSIGNAL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto m = frame("txinv", inv);
+    ::send(fd, m.data(), m.size(), MSG_NOSIGNAL);
+    ASSERT_TRUE(wait_for_cond([&] {
+        return l2_call(X.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object())["tx_requests_in_flight"] == 1;
+    }, 3000));
+    // A real peer that has the tx connects. Its announcement arrives while the first request is pending;
+    // after the timeout X asks the real peer and gets the tx.
+    auto ycfg = net_node(seq, prover, dy, false);
+    ycfg.seed_nodes = {X.p2p_bound()};
+    auto Y = start(ycfg);
+    Y.admit(tx);
+    EXPECT_EQ(tx_status(X, h)["state"], "unknown");
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(X, h)["state"] == "mempool"; }, 20000)) << tx_status(X, h).dump();
+    EXPECT_EQ(l2_call(X.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object())["tx_requests_in_flight"], 0);
+    ::close(fd);
+    X.stop(); Y.stop();
+    std::filesystem::remove_all(dx); std::filesystem::remove_all(dy);
+}
+
+TEST(Net, NetworkStatsEstimatesHashrate) {
+    auto seq = Keypair::generate(); auto prover = Keypair::generate();
+    auto dl = std::filesystem::temp_directory_path() / "tch-stats-l";
+    auto L = start(net_node(seq, prover, dl, true));
+    for (int h = 1; h <= 10; ++h) L.testing_force_mine(kMainnetGenesisTimeMs + h * 40000);  // 40 s apart
+    auto st = l2_call(L.rpc_url(), "tachyoncoin_getNetworkStats", {{"window", 5}});
+    EXPECT_EQ(st["height"], 10);
+    EXPECT_EQ(st["window_blocks"], 5);
+    EXPECT_NEAR(st["avg_block_time_secs"].get<double>(), 40.0, 0.001);
+    double per_block = st["expected_hashes_per_block"].get<double>();
+    EXPECT_NEAR(st["est_hashrate_hps"].get<double>(), per_block / 40.0, per_block * 1e-9);
+    EXPECT_EQ(st["bits"], "207fffff");
+    for (const char* k : {"difficulty", "peers", "inbound", "outbound", "mempool", "tip_time_ms", "target_spacing_secs"})
+        EXPECT_TRUE(st.contains(k)) << k;
+    L.stop();
+    std::filesystem::remove_all(dl);
+}
+
+
+// ---- Regression: network update rejected the live mainnet chain at height 6048 ----
+// The live mainnet node was built when kFork1Height was 6048, so mainnet activated the fork1
+// rules (C-2 header-bound tx_root, H-2, L-3) at 6048. Commit 848affa later moved the default to
+// 8064, but that change never reached the running node. A node built with 8064 then failed to
+// reload the real chain with "tx merkle root mismatch" at block 6048. These are real mainnet blocks.
+namespace {
+const char* kMainnet6047 = "544143482e626c6f636b2e76320b0074616368796f6e636f696e9f17000000000000f5046f6d386ba8abee74fdc27a2be7cf60dc888b2bb59e995bae52c03a0000006097ce0b010000005e86cc72a2010000d22fa1a4b6fdb57dc1949352e65fb68e6c3b2e703ef3e33f5e5944a0b15bf2e7434b205d7a6bc0d5789b6a3dc8af6f1cb92bf9e301475b3c1788c14c132f9d910000000000f2052a0100000000fc3f1d16df230011a38fa00f347940157357fb27b21a99973db2f1ea1867fedba889a915181ef800000000941058eb38d62b8a555204c1e898ad796d104c3318b5ab5bbe8a077bfba69108f9f9bfe21f741db532f42b1f6df8da0ce19234516335c3b692ee469ead94d20c";
+const char* kMainnet6048 = "544143482e626c6f636b2e76320b0074616368796f6e636f696ea017000000000000eac79d78c5110c4b5cea64cdadd6d380d177eb66e011dd4bd4198169310000002c98ce0b010000003bc6cd72a2010000de364ed1e1742fab590c80061b5153baef54d2e5bec3ebdf6cdbd9662cb14c540eecfddf7b05e8c6f30a936755d0871c70639c462df8d81157c8a844cc876bc00000000000f2052a0100000000ff0f1d94d11d0011a38fa00f347940157357fb27b21a99973db2f1ea1867fedba889a915181ef800000000e4132741b4faa1ff5370f973b0c3d38b79f3abbf96f79de16b75bb79f295e486664c70a3e5d3e2416edaa4a54e123e088fce6efe5fe9f8363fa38e0c4c269304";
+const char* kMainnet6049 = "544143482e626c6f636b2e76320b0074616368796f6e636f696ea117000000000000834944bf57ca4ad6cf3bd280b8a13bc4e5e4a3cd42eaa9182ac3fb7e060000006998ce0b010000001525ce72a20100004048fffd8e7b7680973349b7e268b1739fe1e59fadb0eefab92105caa0574eca64abc4e918dba440a7f049a19447c904569a14925ac5d6fe6c28191462ae0e650000000000f2052a0100000000ff0f1d1fc0270011a38fa00f347940157357fb27b21a99973db2f1ea1867fedba889a915181ef8000000005b14c4dd6b889c7df5b5c3913bc826b504250ef70c80aba7ab50abc61965e3b863b1a3bd35c926012e66030dc299187367de81b5ec6fb105d6ea0f9ec18f7100";
+}  // namespace
+
+TEST(Fork, MainnetFork1ActivatedAt6048) {
+    EXPECT_EQ(kFork1Height, 6048u);
+    auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-fork6048\"\n");
+    EXPECT_EQ(cfg.consensus.fork1_height, 6048u);
+    auto b47 = Block::from_bytes(hex_decode(kMainnet6047));
+    auto b48 = Block::from_bytes(hex_decode(kMainnet6048));
+    auto b49 = Block::from_bytes(hex_decode(kMainnet6049));
+    ASSERT_EQ(b47.height, 6047u);
+    ASSERT_EQ(b48.height, 6048u);
+    ASSERT_EQ(b49.height, 6049u);
+    EXPECT_EQ(b48.parent, b47.hash());
+    EXPECT_EQ(b49.parent, b48.hash());
+    for (const auto* b : {&b47, &b48, &b49}) EXPECT_TRUE(b->meets_pow()) << b->height;
+    // 6047 uses the pre-fork root; 6048 onward use the fork1 root. A node with any other
+    // fork1 height cannot load the live chain.
+    EXPECT_EQ(b47.tx_root, merkle_root(tx_hashes_of(b47)));
+    EXPECT_NE(b47.tx_root, fork1_tx_root(b47, tx_hashes_of(b47)));
+    EXPECT_EQ(b48.tx_root, fork1_tx_root(b48, tx_hashes_of(b48)));
+    EXPECT_NE(b48.tx_root, merkle_root(tx_hashes_of(b48)));
+    EXPECT_EQ(b49.tx_root, fork1_tx_root(b49, tx_hashes_of(b49)));
+}
+
+TEST(Fork, StoredChainWithTxsAcrossForkReloadsAfterRestart) {
+    // A datadir with transactions before and after the fork height, written by one node,
+    // must reload in a fresh node with the same consensus settings (what an update does).
+    auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-reload-txs-fork";
+    std::filesystem::remove_all(dir);
+    const uint64_t fork = 6;
+    uint64_t saved_height = 0; Hash saved_hash{}; Hash saved_root{};
+    size_t txs_seen = 0;
+    {
+        auto h = start(fork_leader(seq, prover, dir.string(), fork));
+        uint64_t nonce = 0;
+        for (uint64_t b = 1; b <= 10; ++b) {
+            if (b >= 3) h.admit(pay(seq, bob, 1000 + b, nonce++));
+            h.testing_force_mine(kMainnetGenesisTimeMs + b * 600000);
+        }
+        ASSERT_EQ(h.tip().height, 10u);
+        for (uint64_t b = 1; b <= 10; ++b) txs_seen += block_at(h, b).txs.size();
+        saved_height = h.head().height; saved_hash = h.head().block_hash; saved_root = h.head().state_root;
+        h.stop();
+    }
+    EXPECT_GE(txs_seen, 6u);  // txs on both sides of the fork
+    {
+        auto reopened = start(fork_leader(seq, prover, dir.string(), fork));
+        EXPECT_EQ(reopened.head().height, saved_height);
+        EXPECT_EQ(reopened.head().block_hash, saved_hash);
+        EXPECT_EQ(reopened.head().state_root, saved_root);
+        reopened.testing_force_mine(kMainnetGenesisTimeMs + 11ULL * 600000);
+        EXPECT_EQ(reopened.tip().height, saved_height + 1);
+        reopened.stop();
+    }
+    // The field failure mode: a node with a different fork1 height refuses the stored chain.
+    try {
+        auto wrong = start(fork_leader(seq, prover, dir.string(), 100000));
+        wrong.stop();
+        ADD_FAILURE() << "a node with a later fork height must not load a post-fork chain";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("tx merkle root mismatch"), std::string::npos) << e.what();
+    }
+    std::filesystem::remove_all(dir);
+}
+
+
+
+// ===================== Merkle hardening (CVE-2012-2459 style mutation), Dec 2026 =====================
+namespace {
+Hash mh(int i) { return sha256(std::string_view(std::string("leaf") + std::to_string(i))); }
+std::vector<Hash> mhs(int n) { std::vector<Hash> v; for (int i = 0; i < n; ++i) v.push_back(mh(i)); return v; }
+
+// Two leader nodes on the same chain up to height 4 (fork height 'fork'), then A mines block 5 with
+// three txs (an odd-sized level, the shape the mutation needs) and block 6. 'out_mut' is block 5 with
+// its last tx repeated: same header, same hash, same root.
+struct MutFixture {
+    Keypair seq = Keypair::generate(), prover = Keypair::generate(), bob = Keypair::generate();
+    Block good5, good6, mutated5;
+};
+void build_mut_fixture(MutFixture& f, Handle& A, const std::string& dirA, uint64_t fork, Handle& B, const std::string& dirB,
+                       bool regtest = false) {
+    // Regtest kind has no mainnet minimum-chain-work floor, so short test branches can reorg.
+    auto cfgA = fork_leader(f.seq, f.prover, dirA, fork);
+    auto cfgB = fork_leader(f.seq, f.prover, dirB, fork);
+    if (regtest) { cfgA.network = NetworkKind::Regtest; cfgB.network = NetworkKind::Regtest; }
+    A = start(cfgA);
+    if (regtest) { auto g = A.genesis().to_bytes(); cfgB.genesis_block_hex = hex_encode(g.data(), g.size()); }
+    B = start(cfgB);
+    for (int h = 1; h <= 4; ++h) {
+        uint64_t t = kMainnetGenesisTimeMs + h * 600000;
+        A.testing_force_mine(t); B.testing_force_mine(t);
+    }
+    ASSERT_EQ(A.tip().hash(), B.tip().hash());
+    for (uint64_t n = 0; n < 3; ++n) A.admit(pay(f.seq, f.bob, 1000 + n, n));
+    A.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000);
+    f.good5 = A.tip();
+    ASSERT_EQ(f.good5.txs.size(), 3u);
+    A.testing_force_mine(kMainnetGenesisTimeMs + 6 * 600000);
+    f.good6 = A.tip();
+    f.mutated5 = f.good5;
+    f.mutated5.txs.push_back(f.good5.txs.back());
+}
+}  // namespace
+
+TEST(MerkleHardening, MutatedFlagMatchesCve2012_2459Shape) {
+    // The flag never changes the root.
+    for (int n = 0; n <= 40; ++n) {
+        bool m = true;
+        Hash with = merkle_root(mhs(n), &m);
+        EXPECT_EQ(with, merkle_root(mhs(n))) << n;
+        EXPECT_FALSE(m) << "honest block with " << n << " distinct txs must not be flagged";
+    }
+    auto abc = mhs(3);
+    auto abcc = abc; abcc.push_back(abc.back());
+    bool m1 = false, m2 = false;
+    EXPECT_EQ(merkle_root(abc, &m1), merkle_root(abcc, &m2));  // the whole point of the attack
+    EXPECT_FALSE(m1);
+    EXPECT_TRUE(m2);
+    // A deeper copy: [a..f] and [a..f,e,f] share a root; the equal pair only shows up at level 2.
+    auto six = mhs(6);
+    auto eight = six; eight.push_back(six[4]); eight.push_back(six[5]);
+    bool m6 = true, m8 = false;
+    EXPECT_EQ(merkle_root(six, &m6), merkle_root(eight, &m8));
+    EXPECT_FALSE(m6);
+    EXPECT_TRUE(m8);
+    bool m = false;
+    merkle_root({mh(0), mh(0)}, &m);
+    EXPECT_TRUE(m);
+    merkle_root({mh(0)}, &m);
+    EXPECT_FALSE(m);
+    merkle_root({}, &m);
+    EXPECT_FALSE(m);
+    // The flag is also set through the fork1 (header-bound) root.
+    Block b; b.height = 9; b.chain_id = "tachyoncoin";
+    bool fm = false;
+    bool fm0 = true;
+    Hash r0 = fork1_tx_root(b, abc, &fm0);
+    Hash r1 = fork1_tx_root(b, abcc, &fm);
+    EXPECT_EQ(r0, r1);
+    EXPECT_FALSE(fm0);
+    EXPECT_TRUE(fm);
+}
+
+TEST(MerkleHardening, RootAndLeavesAreDomainSeparated) {
+    // Inner nodes hash "TACH.merkle.v1" || l || r (78 bytes); leaves are sha256("TACH.tx.v2"...) of a tx
+    // preimage that is always far longer than 64 bytes, so no tx can ever be confused with an inner node.
+    auto kp = Keypair::generate(); auto to = Keypair::generate();
+    auto tx = Transaction::transfer(kp.public_key, to.public_key, 1, 1, 0, "tachyoncoin");
+    auto pre = tx.signing_preimage();
+    EXPECT_GT(pre.size(), 64u);
+    EXPECT_GT(tx.to_bytes().size(), 64u);
+    ASSERT_GE(pre.size(), 10u);
+    EXPECT_EQ(std::string(pre.begin(), pre.begin() + 10), "TACH.tx.v2");
+    Hash x = mh(1), y = mh(2);
+    std::vector<uint8_t> raw(x.begin(), x.end()); raw.insert(raw.end(), y.begin(), y.end());
+    // A 64-byte "tx" of the two child hashes is not the parent of those children.
+    EXPECT_NE(merkle_root({x, y}), sha256(raw));
+}
+
+TEST(MerkleHardening, MutatedTwinRejectedThenRealBlockAccepted_TipPath) {
+    for (uint64_t fork : {uint64_t(3), uint64_t(100000)}) {  // post-fork rules and pre-fork rules
+        auto da = std::filesystem::temp_directory_path() / ("tch-mh-tip-a" + std::to_string(fork));
+        auto db = std::filesystem::temp_directory_path() / ("tch-mh-tip-b" + std::to_string(fork));
+        for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+        MutFixture f; Handle A, B;
+        build_mut_fixture(f, A, da.string(), fork, B, db.string());
+        ASSERT_EQ(f.mutated5.hash(), f.good5.hash());      // the twin has the same hash...
+        ASSERT_EQ(f.mutated5.tx_root, f.good5.tx_root);    // ...and the same committed root
+        ASSERT_NE(f.mutated5.to_bytes(), f.good5.to_bytes());
+        bool flag = false;
+        merkle_root(tx_hashes_of(f.mutated5), &flag);
+        ASSERT_TRUE(flag);
+        std::string r = B.testing_accept(f.mutated5);
+        EXPECT_NE(r.find("mutated"), std::string::npos) << "fork=" << fork << ": " << r;
+        EXPECT_EQ(B.tip().height, 4u);
+        // The real block with the very same hash is still welcome, and a repeat of the twin is again just rejected.
+        EXPECT_EQ(B.testing_accept(f.good5), "extended") << "fork=" << fork;
+        EXPECT_EQ(B.tip().hash(), f.good5.hash());
+        EXPECT_EQ(B.testing_accept(f.mutated5), "stored") << "known hash: dropped quietly";  // already have it, no harm
+        EXPECT_EQ(B.testing_accept(f.good6), "extended");
+        EXPECT_EQ(B.tip().height, 6u);
+        EXPECT_EQ(B.tip().hash(), A.tip().hash());
+        EXPECT_EQ(B.state().root(), A.state().root());
+        A.stop(); B.stop();
+        for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+    }
+}
+
+TEST(MerkleHardening, MutatedSideBlockCannotPoisonABranch) {
+    // Before the fix a side-branch block was stored after the PoW check only. A mutated twin arriving first
+    // took the hash slot, the real block was then ignored as "known", and when that branch became the
+    // heaviest the reorg failed with "tx merkle root mismatch" (and so did every later child).
+    for (uint64_t fork : {uint64_t(3), uint64_t(100000)}) {
+        auto da = std::filesystem::temp_directory_path() / ("tch-mh-side-a" + std::to_string(fork));
+        auto db = std::filesystem::temp_directory_path() / ("tch-mh-side-b" + std::to_string(fork));
+        for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+        MutFixture f; Handle A, B;
+        build_mut_fixture(f, A, da.string(), fork, B, db.string(), true);
+        // B takes its own block 5 (so good5 is a side block for B).
+        B.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000 + 1000);
+        ASSERT_EQ(B.tip().height, 5u);
+        ASSERT_NE(B.tip().hash(), f.good5.hash());
+        std::string r = B.testing_accept(f.mutated5);
+        EXPECT_NE(r.find("mutated"), std::string::npos) << "fork=" << fork << ": " << r;
+        EXPECT_EQ(B.testing_accept(f.good5), "stored") << "fork=" << fork;       // real block, not shadowed
+        EXPECT_EQ(B.testing_accept(f.good6), "extended") << "fork=" << fork;     // heavier branch: reorg works
+        EXPECT_EQ(B.tip().hash(), f.good6.hash());
+        EXPECT_EQ(B.state().root(), A.state().root());
+        A.stop(); B.stop();
+        for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+    }
+}
+
+TEST(MerkleHardening, WrongTxsUnderARealHeaderAreRejectedEverywhere) {
+    auto da = std::filesystem::temp_directory_path() / "tch-mh-wrong-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-mh-wrong-b";
+    for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+    MutFixture f; Handle A, B;
+    build_mut_fixture(f, A, da.string(), 3, B, db.string());
+    Block dropped = f.good5; dropped.txs.pop_back();   // fewer txs than the root commits to
+    Block swapped = f.good5; std::reverse(swapped.txs.begin(), swapped.txs.end());
+    Block empty = f.good5; empty.txs.clear();
+    for (const Block* bad : {&dropped, &swapped, &empty}) {
+        ASSERT_EQ(bad->hash(), f.good5.hash());
+        std::string r = B.testing_accept(*bad);
+        EXPECT_NE(r.find("merkle root"), std::string::npos) << r;
+    }
+    EXPECT_EQ(B.tip().height, 4u);
+    EXPECT_EQ(B.testing_accept(f.good5), "extended");  // none of that was remembered
+    A.stop(); B.stop();
+    for (auto* d : {&da, &db}) std::filesystem::remove_all(*d);
+}
+
+TEST(MerkleHardening, DuplicateTxBlocksCanNeverBeValidEvenBeforeTheFork) {
+    // Why rejecting a mutated body before the fork height changes no valid outcome: the repeated tx
+    // fails its nonce, so a block with a mutated body could never have been accepted on the live chain.
+    auto d = std::filesystem::temp_directory_path() / "tch-mh-nonce";
+    std::filesystem::remove_all(d);
+    auto seq = Keypair::generate(), prover = Keypair::generate(), bob = Keypair::generate();
+    auto h = start(fork_leader(seq, prover, d.string(), 100000));
+    h.testing_force_mine(kMainnetGenesisTimeMs + 600000);
+    std::vector<Transaction> three;
+    for (uint64_t n = 0; n < 3; ++n) three.push_back(pay(seq, bob, 1000 + n, n));
+    auto four = three; four.push_back(three.back());
+    State st = h.state();
+    EXPECT_NO_THROW(execute(st, three, "tachyoncoin", 1, prover.public_key));
+    EXPECT_THROW(execute(st, four, "tachyoncoin", 1, prover.public_key), Error);
+    h.stop();
+    std::filesystem::remove_all(d);
+}
+
+TEST(MerkleHardening, RealMainnetBlocksPassTheBodyCheck) {
+    for (const char* hex : {kMainnet6047, kMainnet6048, kMainnet6049}) {
+        Block b = Block::from_bytes(hex_decode(hex));
+        std::vector<Hash> hs;
+        EXPECT_NO_THROW(check_block_body(b, kFork1Height, &hs)) << b.height;
+        EXPECT_EQ(hs.size(), b.txs.size());
+        // The same block under the wrong fork height is exactly the old "tx merkle root mismatch" failure.
+        if (b.height >= kFork1Height) EXPECT_THROW(check_block_body(b, 8064, nullptr), BlockBodyError);
+    }
+}
+
+TEST(MerkleHardening, BodyCheckErrorsAreTypedAndNothingIsRemembered) {
+    Block b;
+    b.chain_id = "tachyoncoin"; b.height = 7; b.slot = 7; b.timestamp_ms = 1700000000000ULL;
+    auto kp = Keypair::generate(), to = Keypair::generate();
+    for (uint64_t n = 0; n < 3; ++n) { auto t = Transaction::transfer(kp.public_key, to.public_key, 1 + n, 1, n, "tachyoncoin"); t.sign(kp); b.txs.push_back(t); }
+    auto hs = tx_hashes_of(b);
+    b.tx_root = fork1_tx_root(b, hs);
+    EXPECT_NO_THROW(check_block_body(b, 3));
+    Block twin = b; twin.txs.push_back(b.txs.back());
+    try { check_block_body(twin, 3); ADD_FAILURE(); }
+    catch (const BlockBodyError& e) { EXPECT_TRUE(e.mutated); EXPECT_NE(std::string(e.what()).find("duplicate"), std::string::npos); }
+    Block other = b; other.txs.pop_back();
+    try { check_block_body(other, 3); ADD_FAILURE(); }
+    catch (const BlockBodyError& e) { EXPECT_FALSE(e.mutated); EXPECT_NE(std::string(e.what()).find("tx merkle root mismatch"), std::string::npos); }
+    // Pre-fork rule for the same block: a different (plain) root is expected.
+    EXPECT_THROW(check_block_body(b, 100000), BlockBodyError);
+}
+
+// ---- RPC hardening regression tests (H-1, H-2, M-1, M-2, M-3). Local only; no consensus change. ----
+namespace {
+struct RawReply {
+    int status = 0;
+    std::string text;
+};
+
+int rpc_port_of(const std::string& url) {
+    auto s = url.substr(url.rfind(':') + 1);
+    return std::stoi(s);
+}
+
+// Sends raw bytes to 127.0.0.1:port and reads until the server closes.
+RawReply raw_http(int port, const std::string& request, int timeout_s = 20) {
+    RawReply out;
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    timeval tv{timeout_s, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { ::close(fd); return out; }
+    size_t off = 0;
+    while (off < request.size()) {
+        ssize_t n = ::send(fd, request.data() + off, request.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    char buf[8192];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        out.text.append(buf, buf + n);
+    }
+    ::close(fd);
+    if (out.text.rfind("HTTP/1.1 ", 0) == 0) out.status = std::stoi(out.text.substr(9, 3));
+    return out;
+}
+
+std::string rpc_post(const std::string& body, const std::string& extra_headers = "", const std::string& host = "127.0.0.1") {
+    return "POST / HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/json\r\n" + extra_headers +
+           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+std::string head_json(const std::string& id = "1") {
+    return "{\"jsonrpc\":\"2.0\",\"id\": " + id + ",\"method\":\"tachyoncoin_getChainHead\",\"params\":{}}";
+}
+
+// True if /proc/net/tcp{,6} shows a LISTEN socket on `port` bound to a wildcard address.
+bool listening_on_wildcard(int port) {
+    bool found = false;
+    for (const char* f : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+        std::ifstream in(f);
+        std::string line;
+        std::getline(in, line);
+        while (std::getline(in, line)) {
+            std::istringstream ls(line);
+            std::string sl, local, remote, st;
+            ls >> sl >> local >> remote >> st;
+            if (st != "0A") continue;
+            auto colon = local.rfind(':');
+            int p = std::stoi(local.substr(colon + 1), nullptr, 16);
+            if (p != port) continue;
+            std::string ip = local.substr(0, colon);
+            if (ip == "00000000" || ip == "00000000000000000000000000000000") found = true;
+        }
+    }
+    return found;
+}
+}  // namespace
+
+TEST(RpcHardening, DeeplyNestedJsonReturnsErrorAndNodeStaysUp) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-depth";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto h = start(fork_leader(seq, prover, dir.string(), 6048));
+    int port = rpc_port_of(h.rpc_url());
+    for (int depth : {65, 200, 5000, 100000}) {
+        std::string nested(depth, '[');
+        nested += std::string(depth, ']');
+        auto r = raw_http(port, rpc_post("{\"jsonrpc\":\"2.0\",\"id\":" + nested + ",\"method\":\"tachyoncoin_getChainHead\"}"));
+        EXPECT_EQ(r.status, 200) << depth;
+        EXPECT_NE(r.text.find("nested too deeply"), std::string::npos) << depth << " " << r.text;
+        std::string obj;
+        for (int i = 0; i < depth; ++i) obj += "{\"a\":";
+        obj += "1";
+        for (int i = 0; i < depth; ++i) obj += "}";
+        auto r2 = raw_http(port, rpc_post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tachyoncoin_getChainHead\",\"params\":" + obj + "}"));
+        EXPECT_NE(r2.text.find("nested too deeply"), std::string::npos) << depth;
+    }
+    // Brackets inside strings do not count, and normal nesting still works.
+    auto ok = raw_http(port, rpc_post("{\"jsonrpc\":\"2.0\",\"id\":\"" + std::string(500, '[') + "\",\"method\":\"tachyoncoin_getChainHead\",\"params\":{}}"));
+    EXPECT_NE(ok.text.find("\"result\""), std::string::npos) << ok.text;
+    auto ok2 = raw_http(port, rpc_post(head_json()));
+    EXPECT_NE(ok2.text.find("\"result\""), std::string::npos) << ok2.text;
+    EXPECT_NO_THROW(l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object()));
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, OversizedBodyIsRejectedAndNodeStaysUp) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-size";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto h = start(fork_leader(seq, prover, dir.string(), 6048));
+    int port = rpc_port_of(h.rpc_url());
+    // Announced length above 1 MB: refused before the body is read.
+    auto big = raw_http(port, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000000\r\n\r\n{}");
+    EXPECT_EQ(big.status, 413) << big.text;
+    // Body actually larger than 1 MB.
+    std::string body = head_json();
+    body.insert(body.size() - 1, ",\"pad\":\"" + std::string(1100 * 1024, 'a') + "\"");
+    auto big2 = raw_http(port, rpc_post(body));
+    EXPECT_EQ(big2.status, 413) << big2.text.substr(0, 200);
+    // Huge headers are refused too.
+    auto big3 = raw_http(port, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + std::string(40 * 1024, 'b') + "\r\nContent-Length: 2\r\n\r\n{}");
+    EXPECT_EQ(big3.status, 431) << big3.text.substr(0, 200);
+    auto ok = raw_http(port, rpc_post(head_json()));
+    EXPECT_EQ(ok.status, 200);
+    EXPECT_NE(ok.text.find("\"result\""), std::string::npos);
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, HostAndOriginChecks) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-host";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto h = start(fork_leader(seq, prover, dir.string(), 6048));
+    int port = rpc_port_of(h.rpc_url());
+    for (const char* host : {"127.0.0.1", "localhost", "localhost:9732", "127.0.0.1:9732"}) {
+        auto r = raw_http(port, rpc_post(head_json(), "", host));
+        EXPECT_EQ(r.status, 200) << host << " " << r.text;
+        EXPECT_NE(r.text.find("\"result\""), std::string::npos) << host;
+    }
+    for (const char* host : {"evil.example", "evil.example:9732", "192.168.1.5"}) {
+        auto r = raw_http(port, rpc_post(head_json(), "", host));
+        EXPECT_EQ(r.status, 403) << host << " " << r.text;
+    }
+    auto o = raw_http(port, rpc_post(head_json(), "Origin: https://evil.example\r\n"));
+    EXPECT_EQ(o.status, 403) << o.text;
+    auto o2 = raw_http(port, rpc_post(head_json(), "Origin: http://127.0.0.1:8081\r\n"));
+    EXPECT_EQ(o2.status, 403) << o2.text;
+    // The gateway and UI send no Origin: still fine.
+    auto ok = raw_http(port, rpc_post(head_json()));
+    EXPECT_EQ(ok.status, 200);
+    EXPECT_NO_THROW(l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object()));
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, StalledConnectionTimesOutAndConnectionLimitHolds) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-conn";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto h = start(fork_leader(seq, prover, dir.string(), 6048));
+    int port = rpc_port_of(h.rpc_url());
+    auto dial = [&] {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        return fd;
+    };
+    // A client that connects and sends nothing is closed by the 10 s read timeout.
+    {
+        int fd = dial();
+        timeval tv{20, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        auto t0 = std::chrono::steady_clock::now();
+        char buf[1024];
+        std::string got;
+        while (true) { ssize_t n = ::recv(fd, buf, sizeof(buf), 0); if (n <= 0) break; got.append(buf, buf + n); }
+        auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+        ::close(fd);
+        EXPECT_GE(secs, 8);
+        EXPECT_LE(secs, 16);
+    }
+    // Hold 32 idle connections: the next request is refused with 503, and served again after they close.
+    std::vector<int> held;
+    for (int i = 0; i < 32; ++i) held.push_back(dial());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto busy = raw_http(port, rpc_post(head_json()));
+    EXPECT_EQ(busy.status, 503) << busy.text;
+    for (int fd : held) ::close(fd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto ok = raw_http(port, rpc_post(head_json()));
+    EXPECT_EQ(ok.status, 200) << ok.text;
+    EXPECT_NE(ok.text.find("\"result\""), std::string::npos);
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, LocalhostListenBindsLoopbackOnly) {
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    int i = 0;
+    for (const char* listen : {"localhost:0", "::1:0", "[::1]:0", "127.0.0.1:0"}) {
+        auto dir = std::filesystem::temp_directory_path() / ("tch-rpc-bind-" + std::to_string(i++));
+        std::filesystem::remove_all(dir);
+        auto c = fork_leader(seq, prover, dir.string(), 6048);
+        c.network = NetworkKind::Mainnet;
+        c.listen = listen;
+        auto h = start(c);
+        int port = rpc_port_of(h.rpc_url());
+        EXPECT_FALSE(listening_on_wildcard(port)) << listen << " bound " << h.rpc_url();
+        h.stop();
+        std::filesystem::remove_all(dir);
+    }
+    // A host name that is not an IP or localhost fails loudly instead of binding 0.0.0.0.
+    for (const char* listen : {"myhost:0", "example.invalid:0"}) {
+        auto dir = std::filesystem::temp_directory_path() / "tch-rpc-bind-bad";
+        std::filesystem::remove_all(dir);
+        auto c = fork_leader(seq, prover, dir.string(), 6048);
+        c.network = NetworkKind::Regtest;
+        c.listen = listen;
+        EXPECT_THROW(start(c), Error) << listen;
+        std::filesystem::remove_all(dir);
+    }
+    // Mainnet still refuses a non-loopback listen address.
+    {
+        auto dir = std::filesystem::temp_directory_path() / "tch-rpc-bind-main";
+        std::filesystem::remove_all(dir);
+        auto c = fork_leader(seq, prover, dir.string(), 6048);
+        c.network = NetworkKind::Mainnet;
+        c.listen = "0.0.0.0:0";
+        EXPECT_THROW(start(c), Error);
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST(RpcHardening, AdminTokenStillOptionalAndChecked) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-token";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.rpc_token = "0123456789abcdef";
+    auto h = start(c);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}, {"token", "0123456789abcdee"}}), std::exception);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}, {"token", "0123456789abcdef00"}}), std::exception);
+    EXPECT_NO_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}, {"token", "0123456789abcdef"}}));
+    h.stop();
+    std::filesystem::remove_all(dir);
+    // Empty token keeps working (the gateway and miner UI rely on this).
+    auto dir2 = std::filesystem::temp_directory_path() / "tch-rpc-token2";
+    std::filesystem::remove_all(dir2);
+    auto h2 = start(fork_leader(seq, prover, dir2.string(), 6048));
+    EXPECT_NO_THROW(l2_call(h2.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
+    h2.stop();
+    std::filesystem::remove_all(dir2);
+}

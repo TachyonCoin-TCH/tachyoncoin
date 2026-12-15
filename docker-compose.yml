@@ -1,0 +1,19 @@
+# Starts Bitcoin Core in regtest so a TachyonCoin node can anchor locally.
+# The tested path is ./scripts/demo.sh, which launches bitcoind itself.
+# Do not remove -regtest or point this service at a mainnet datadir.
+
+services:
+  bitcoind:
+    image: bitcoin/bitcoin:28.1
+    ports:
+      - "127.0.0.1:18443:18443"
+    volumes:
+      - ./config/bitcoin.docker.conf:/home/bitcoin/.bitcoin/bitcoin.conf:ro
+      - bitcoind-regtest:/home/bitcoin/.bitcoin
+    command:
+      - -regtest
+      - -connect=0
+      - -datadir=/home/bitcoin/.bitcoin
+
+volumes:
+  bitcoind-regtest:

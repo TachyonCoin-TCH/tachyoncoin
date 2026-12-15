@@ -1,0 +1,2 @@
+tachyoncoin-miner mainnet package
+source commit b7182c2 + miner screen fix 778c4e8 + one-command local wallet + sync-before-mining (Dec 14, 2026)

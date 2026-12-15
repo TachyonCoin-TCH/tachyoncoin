@@ -1,0 +1,294 @@
+# TachyonCoin
+
+## Start mining in 1 minute
+
+```bash
+./ui/start-mining.sh
+```
+
+That builds `tachyoncoin-node` when it is missing, creates a wallet in `ui/data/` (that directory stays on this machine and is not committed), starts a testnet leader that pays the block subsidy to the wallet, and serves the miner at http://127.0.0.1:8080.
+
+The screen walks through a new key, a backup download, the network, and START MINING. Testnet is the default. `./ui/start-mining.sh mainnet` runs the real chain (see below). `./ui/start-mining.sh regtest` uses an easy local chain so a block shows up quickly. If no node is running, the screen says NODE OFFLINE, shows that command, and leaves START MINING off until the node answers.
+
+TachyonCoin is a proof-of-work chain with a fast sequencer in front of it. A user gets a signed preconfirmation in the next slot (about 400 ms). The leader then mines a double-SHA256 block that includes those transactions and pays the subsidy to the miner. Batches of those blocks are anchored with an 80-byte `OP_RETURN` whose magic is `TACH`.
+
+The native coin is **TCH**. 1 TCH = 100,000,000 base units. TCH is created only by the block subsidy. A confirmed bridge deposit credits a separate balance named **xSAT**, and a withdrawal burns xSAT. Fees are paid in TCH.
+
+Bitcoin is the settlement chain for anchors and for the xSAT bridge. It is not a TachyonCoin product name, and this repository never spends mainnet coins. The demo and the integration test talk only to Bitcoin Core regtest.
+
+## Launch mainnet from your own computer
+
+```bash
+./ui/start-mining.sh mainnet
+```
+
+This builds the node, wallet and miner if they are missing (2 compile jobs; set `TACHYON_JOBS` to change that), creates your mainnet keys on this computer in `~/.tachyoncoin/mainnet-keys`, writes `~/.tachyoncoin/mainnet.conf`, starts the leader (P2P on 0.0.0.0:9733, RPC on 127.0.0.1:9732 only, faucet, anchoring and the bridge off), and opens the miner at http://127.0.0.1:8080. Back up `~/.tachyoncoin` and never share it. On Windows, use WSL Ubuntu. To let others join, forward TCP 9733 on your router and give them `~/.tachyoncoin/mainnet-join.conf` with `--addnode HOST:9733`. `./ui/stop-mining.sh` stops the node. The full steps are in [docs/MAINNET_DEPLOY.md](docs/MAINNET_DEPLOY.md#launch-from-your-own-computer).
+
+## Transaction lifecycle
+
+1. A client builds `{sender, receiver, amount, fee, nonce}`, hashes the canonical bytes with SHA-256, signs that hash with Ed25519, and submits the transaction to the leader over JSON-RPC (`tachyoncoin_sendTransaction`).
+2. The leader checks the signature and the nonce, then executes the slot. Transactions declare the accounts they write. Non-overlapping lock sets run in one parallel wave; conflicting transactions run in later waves of the same slot. State is an account-based sparse Merkle tree. The leader returns a signed preconfirmation. That preconfirmation is soft.
+3. The same slot is sealed into a proof-of-work block. The header is double-SHA256. The miner who finds a nonce under the compact target receives the block subsidy plus the fees in that block. The post-state root is stored in LevelDB.
+4. When enough blocks, transactions, or time have accumulated, the leader writes the batch blob to the local data-availability directory and signs a statement with the mock prover. The statement covers `prev_root`, `new_root`, `batch_hash`, and `da_commitment`.
+5. The leader publishes an 80-byte payload in a Bitcoin `OP_RETURN`. Finality moves from soft, to proven, to broadcast, to anchored (in a Bitcoin block), to finalized after N Bitcoin confirmations. N defaults to 6 and is 3 in the demo. If that Bitcoin transaction leaves the best chain, the node anchors the same batch again.
+6. A wallet fetches the Merkle branch for its account and checks it against the state root in the Bitcoin `OP_RETURN`. It does not trust the node's claim about the root.
+
+## Issuance
+
+TCH follows a Bitcoin-style subsidy. The initial reward is exactly 50 TCH, because `30,000,000 / (2 × 300,000) = 50`. Every 300,000 blocks the reward is an integer right shift. At a 10-minute target, one era is about 5.70 years.
+
+| Constant | Value |
+| --- | --- |
+| Cap | 30,000,000 TCH (`3,000,000,000,000,000` base units) |
+| Initial subsidy | 50 TCH (`5,000,000,000` base units) |
+| Halving interval | 300,000 blocks |
+| Scheduled supply | 29,999,999.967 TCH (`2,999,999,996,700,000` base units) |
+| Unissued gap | 0.033 TCH (`3,300,000` base units) |
+| Eras with a non-zero reward | 33 (the subsidy shifts from `5,000,000,000` down to `1`) |
+
+There is no premine. Genesis allocations default to zero, and the demo uses zero. A non-zero allocation is counted in `tch_minted` and toward the cap. The dev faucet spends TCH the miner has already earned. It does not mint.
+
+The coinbase may include fees. Newly minted TCH is `coinbase − fees`. Fees are recycled, not new supply. If the coinbase is smaller than the fees, nothing is minted and the difference is burned. A coinbase above the subsidy plus fees is rejected. A mint that would pass the cap is rejected.
+
+`tachyoncoin_getsupply` reports the circulating mint, the cap, and the current reward.
+
+Cumulative supply in the table is the total after that era has produced 300,000 blocks. The year is the start of the era at one block every 10 minutes (`height × 10 / (60 × 24 × 365.25)`).
+
+| Era | First block | Reward (TCH) | Cumulative (TCH) | Approx. year |
+| --- | --- | --- | --- | --- |
+| 0 | 0 | 50.00000000 | 15000000.00000000 | 0.00 |
+| 1 | 300000 | 25.00000000 | 22500000.00000000 | 5.70 |
+| 2 | 600000 | 12.50000000 | 26250000.00000000 | 11.41 |
+| 3 | 900000 | 6.25000000 | 28125000.00000000 | 17.11 |
+| 4 | 1200000 | 3.12500000 | 29062500.00000000 | 22.82 |
+| 5 | 1500000 | 1.56250000 | 29531250.00000000 | 28.52 |
+| 6 | 1800000 | 0.78125000 | 29765625.00000000 | 34.22 |
+| 7 | 2100000 | 0.39062500 | 29882812.50000000 | 39.93 |
+| 8 | 2400000 | 0.19531250 | 29941406.25000000 | 45.63 |
+| 9 | 2700000 | 0.09765625 | 29970703.12500000 | 51.33 |
+| 10 | 3000000 | 0.04882812 | 29985351.56100000 | 57.04 |
+| 11 | 3300000 | 0.02441406 | 29992675.77900000 | 62.74 |
+| 12 | 3600000 | 0.01220703 | 29996337.88800000 | 68.45 |
+| 13 | 3900000 | 0.00610351 | 29998168.94100000 | 74.15 |
+| 14 | 4200000 | 0.00305175 | 29999084.46600000 | 79.85 |
+| 15 | 4500000 | 0.00152587 | 29999542.22700000 | 85.56 |
+| 16 | 4800000 | 0.00076293 | 29999771.10600000 | 91.26 |
+| 17 | 5100000 | 0.00038146 | 29999885.54400000 | 96.97 |
+| 18 | 5400000 | 0.00019073 | 29999942.76300000 | 102.67 |
+| 19 | 5700000 | 0.00009536 | 29999971.37100000 | 108.37 |
+| 20 | 6000000 | 0.00004768 | 29999985.67500000 | 114.08 |
+| 21 | 6300000 | 0.00002384 | 29999992.82700000 | 119.78 |
+| 22 | 6600000 | 0.00001192 | 29999996.40300000 | 125.48 |
+| 23 | 6900000 | 0.00000596 | 29999998.19100000 | 131.19 |
+| 24 | 7200000 | 0.00000298 | 29999999.08500000 | 136.89 |
+| 25 | 7500000 | 0.00000149 | 29999999.53200000 | 142.60 |
+| 26 | 7800000 | 0.00000074 | 29999999.75400000 | 148.30 |
+| 27 | 8100000 | 0.00000037 | 29999999.86500000 | 154.00 |
+| 28 | 8400000 | 0.00000018 | 29999999.91900000 | 159.71 |
+| 29 | 8700000 | 0.00000009 | 29999999.94600000 | 165.41 |
+| 30 | 9000000 | 0.00000004 | 29999999.95800000 | 171.12 |
+| 31 | 9300000 | 0.00000002 | 29999999.96400000 | 176.82 |
+| 32 | 9600000 | 0.00000001 | 29999999.96700000 | 182.52 |
+
+## Mining
+
+The proof-of-work header is 184 bytes: version, chain id hash, parent, transaction root, state root, miner, coinbase, time, compact bits, and nonce. The block id is `SHA256(SHA256(header))`. The digest is compared to the target as a little-endian integer. The canonical chain is the one with the most cumulative work. A heavier side chain replaces the tip, and the node replays state from genesis along that chain.
+
+Every 2016 blocks the target is retargeted toward a 10-minute spacing. The timespan is clamped to between one quarter and four times the target timespan, then the target is clamped to the proof-of-work limit.
+
+`pow_limit_bits` defaults to `0x207fffff` (545259519), the easy regtest limit, so tests and the demo mine immediately. Mainnet uses `0x1e0ffff0`, easier than `0x1d00ffff`, so a few CPUs can mine the first 2016 blocks before retarget. The demo sets `halving_interval` to 10. Production stays 300,000 blocks, a 2016-block retarget, a 600-second spacing, a 50 TCH subsidy, and the 30,000,000 TCH cap. How to run a mainnet node is in `docs/MAINNET_DEPLOY.md`.
+
+The leader mines the blocks it produces. `consensus.mine = true`, or `tachyoncoin-node --mine`, also mines an empty coinbase block every slot. `tachyon-miner` asks the leader to mine through `tachyoncoin_generate`. `tachyoncoin_getmininginfo` reports the tip bits, the next target, and the chain work. Genesis must carry the sequencer signature. Later blocks are valid on proof of work, the retarget, and the coinbase rules alone.
+
+## Fee model
+
+Every transfer and withdrawal pays:
+
+```text
+fee = execution_fee + ceil(anchor_vbytes * sat_per_vb / spread_txs)
+```
+
+| Input | Default |
+| --- | --- |
+| Execution fee | 1 base unit |
+| Anchor virtual size | 202 vB |
+| Assumed Bitcoin fee rate | 50 sat/vB |
+| Spread (target batch) | 4096 transactions |
+
+202 vB is a model, not a measurement of a particular mempool: 68 vB for a P2WPKH input, 31 vB for a change output, 92 vB for an 80-byte `OP_RETURN` output, and 11 vB of transaction overhead.
+
+The default quote is **4 sats**. At an assumed Bitcoin price of $100,000 that is **$0.004**. At $200,000 it is **$0.008**. Both are under $0.01. The fee test checks 5, 10, 20, and 50 sat/vB at $40,000, $60,000, $100,000, $150,000, and $200,000 per BTC. Every default quote in that grid is under one cent. A spread of 8 transactions at 50 sat/vB is intentionally over one cent, and the test checks that too.
+
+The quote uses the target batch size, so the user knows the price before the batch seals. `batch.max_txs`, `batch.max_blocks`, and `batch.max_interval_ms` decide when a batch actually seals. If a batch seals early, the anchor wallet pays the part of the Bitcoin fee that the collected shares do not cover. The user price does not go up.
+
+USD figures use `display_btc_price_usd` in the node config. There is no price oracle. The quoted fee is a TCH amount whose base-unit count equals that satoshi share, so the dollar figure can use a Bitcoin price. xSAT is a different asset: one xSAT base unit is one satoshi of a bridge deposit, by federation policy, not because a market cleared there.
+
+## OP_RETURN layout
+
+Anchor payload, exactly 80 bytes:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | ASCII `TACH` |
+| 4 | 1 | version `0x01` (state anchor) |
+| 5 | 1 | product tag `0x01` (TachyonCoin) |
+| 6 | 2 | reserved, must be zero |
+| 8 | 8 | batch number, little-endian |
+| 16 | 32 | state root |
+| 48 | 32 | batch hash |
+
+Deposit marker, 40 bytes, in the depositor's Bitcoin transaction:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | ASCII `TACH` |
+| 4 | 1 | version `0x02` (deposit) |
+| 5 | 1 | product tag `0x01` |
+| 6 | 2 | reserved, must be zero |
+| 8 | 32 | recipient Ed25519 public key |
+
+The credited amount is the value of the output that pays the bridge, in satoshis. It is not a field in the marker.
+
+## Bridge
+
+Bitcoin script cannot verify a TachyonCoin proof, so deposits and withdrawals are a federation multisig. A deposit locks satoshis and, after N confirmations, credits the same number of xSAT base units. It does not mint TCH. A withdrawal burns xSAT and, after the batch is finalized, pays the Bitcoin address. The demo uses a 2-of-3 P2SH. The node holds two keys and can complete a signature. The third key is written to `federation-offline.wif` and is not loaded by the node. That is still a trusted operator: two online keys are enough to move the bridge funds. A BitVM-style unilateral exit is not implemented.
+
+If a deposit that was already credited disappears from the Bitcoin best chain, the bridge pauses and stops paying withdrawals. TachyonCoin does not silently claw the credit back, because the user may already have spent it.
+
+Running a follower without a Bitcoin RPC endpoint means that follower trusts the federation's Ed25519 signature on deposit credits. The demo configures Bitcoin RPC on both nodes, and the follower re-checks each deposit's confirmations, amount, and recipient before it accepts the block.
+
+## Layout
+
+C++20, one static library, four binaries. Persistence is LevelDB. Crypto is OpenSSL (SHA-256), libsodium (Ed25519), and libsecp256k1 (the federation bridge). JSON is nlohmann/json. Tests are GoogleTest.
+
+| Piece | Role |
+| --- | --- |
+| `src/pow.cpp`, `src/types.cpp` | Issuance, proof of work, transactions, blocks |
+| `src/state.cpp` | Sparse Merkle tree and parallel execution |
+| `src/anchor.cpp`, `src/btc.cpp` | Fees, `OP_RETURN`, Bitcoin Core RPC, bridge scripts |
+| `src/node.cpp` | Leader, follower, JSON-RPC, LevelDB |
+| `tachyoncoin-wallet` | Keygen, transfer, prove, withdraw |
+| `tachyoncoin-demo` | Regtest walkthrough |
+| `tachyon-miner` | Asks a leader to mine via `tachyoncoin_generate` |
+
+The mock prover is an Ed25519 signature over the batch statement. It is the stand-in for a later SP1 or RISC Zero prover. Both would consume the same statement.
+
+## Build
+
+Debian/Ubuntu packages:
+
+```bash
+sudo apt-get install build-essential cmake pkg-config libssl-dev libsodium-dev \
+  libsecp256k1-dev nlohmann-json3-dev libcurl4-openssl-dev libleveldb-dev libgtest-dev
+```
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
+```
+
+Binaries land in `build/`: `tachyoncoin-node`, `tachyoncoin-wallet`, `tachyon-miner`, and `tachyoncoin-demo`.
+
+## Run the demo
+
+Bitcoin Core 28.x is required. The demo was run against Core 28.1 in regtest. Point `BITCOIND` at the binary, or put `bitcoind` on `PATH`.
+
+```bash
+export BITCOIND=/path/to/bitcoind   # optional
+./scripts/demo.sh
+```
+
+The script configures CMake, builds, and runs `tachyoncoin-demo`. A successful run prints soft preconfirmations, a proved batch, the `OP_RETURN` transaction, anchored and finalized confirmations, a Merkle check against the bytes in that transaction, a reorg and a replacement anchor, an xSAT deposit, a withdrawal paid by the 2-of-3 federation, matching state roots on both nodes, and a restart from disk.
+
+`docker-compose.yml` starts Bitcoin Core in regtest if you want the node separate from the script. The script is the path that was actually run here. Do not point either of them at mainnet. The node refuses a `bitcoin.network` value other than `regtest`, `signet`, or `testnet`, and it also refuses a Core RPC endpoint whose `getblockchaininfo` chain is anything else.
+
+Long-running nodes, after the demo has written configs under its data directory:
+
+```bash
+./build/tachyoncoin-node --config data/demo/leader.toml
+./build/tachyoncoin-node --mine --config data/demo/leader.toml
+./build/tachyoncoin-wallet keygen --out wallet.json
+./build/tachyoncoin-wallet balance --wallet wallet.json --rpc http://127.0.0.1:PORT
+./build/tachyoncoin-wallet fees --rpc http://127.0.0.1:PORT
+./build/tachyon-miner --rpc http://127.0.0.1:PORT --blocks 1
+```
+
+`config/leader.example.toml` is the same shape without secrets.
+
+## Miner and wallet UI
+
+The miner is a single page under `ui/`. A loopback bridge serves it, holds the wallet key, and speaks JSON-RPC to a local node. Every figure on the screen comes from that node. If nothing answers, the screen says NODE OFFLINE and START MINING stays off. The bridge binds to 127.0.0.1.
+
+`./ui/run.sh` serves the page without starting a node. `TACHYON_UI_PORT` changes the port (default 8080). `TACHYON_RPC` sets the node URL. The key is `ui/data/wallet.json`.
+
+START MINING asks the leader to extend the chain. The large figure is the wallet balance in TCH. The first visit creates or imports a key, picks testnet or regtest, and sets the payout address to that wallet. M toggles mining and C copies the address when a text field is not focused. The reward line follows the node. On the production schedule that is 50 TCH, halved every 300,000 blocks.
+
+`cmake --build build --target tachyoncoin-ui` starts the same page.
+
+## Tests
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+That covers the 50 TCH / 300,000-block schedule (the sum is 29,999,999.967 TCH), halving boundaries, proof-of-work mining and retarget, an overpaid coinbase, an invalid proof of work, a reorg onto a heavier chain, `tachyoncoin_getsupply` and `tachyoncoin_getmininginfo`, parallel execution, the fee grid, the 2-of-3 P2SH address vector, two nodes agreeing after a restart, and the regtest demo when `bitcoind` can be found. Without `bitcoind`, the regtest test skips and the rest still run.
+
+## Benchmark
+
+`tachyoncoin-bench` times one inclusion of a signed one-transfer block: parse the block, execute its transaction, pay the coinbase, and compute the post-state root. Build it as Release. AddressSanitizer and libFuzzer are not part of this binary.
+
+```bash
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --target tachyoncoin-bench -j
+./build-release/tachyoncoin-bench
+```
+
+Run it from the repository root, or pass the input path as the first argument. It prints median and p99 over 3000 iterations, in microseconds.
+
+- **cold** clears the signature cache before every iteration, so Ed25519 runs.
+- **warm** verifies that transaction once, the way a preconfirmation does, and the timed inclusion finds the same `(tx hash, signature, pubkey)` and does not verify it again. A signature that has not been checked is never skipped.
+
+The post-state root of the one-transfer sample is `cea762f96e84878388911f84fa3ad7357d56e193b06988afd9d429431d97b3b4`. The two-account root is `7fa5d0ad0dc1359a92373520cee61306a10ccad92184e92a587b7a2007f32ff8`. Parallel and sequential execution still match.
+
+## Fuzzing
+
+The `fuzz/` harnesses feed mutated bytes into deserialization and consensus. `-DTACHYON_FUZZ=ON` requires Clang and builds every fuzz target with `-fsanitize=fuzzer,address,undefined`.
+
+```bash
+sudo apt install -y llvm clang libclang-rt-dev
+# Clang links against the libstdc++ of its default GCC. If linking fails
+# with "cannot find -lstdc++", install that GCC too, for example g++-14.
+./scripts/fuzz.sh fuzz_tx_deserialize 60
+```
+
+The script configures `build-fuzz/`, refreshes the seed corpus under `fuzz/corpus/<target>/`, and runs the target with `-max_total_time`, `-timeout=5` (hangs are crashes), and `-rss_limit_mb=2048`. Crashes are written to `fuzz/crashes/`. The dictionary is `fuzz/tachyoncoin.dict`.
+
+Targets:
+
+| Target | What it feeds |
+| --- | --- |
+| `fuzz_tx_deserialize` | L2 transaction bytes, then the signature and nonce checks |
+| `fuzz_block_deserialize` | Proof-of-work block bytes, header checks, and the subsidy lookup |
+| `fuzz_rpc_json` | JSON-RPC request bodies against an in-memory leader |
+| `fuzz_merkle_proof` | Merkle branches, plus `prove` against a small state |
+| `fuzz_tach_opreturn` | `TACH` anchor and deposit payloads, including inside a script |
+| `fuzz_state_transition` | A sequence of transactions or one block, applied by the parallel executor and a sequential executor. It aborts if the state roots diverge, if minted TCH passes 30,000,000, or if a balance wraps |
+
+Reproduce a saved crash with the same binary:
+
+```bash
+./build-fuzz/fuzz_tx_deserialize fuzz/crashes/fuzz_tx_deserialize-<sha>
+```
+
+## Limits
+
+- Proofs are Ed25519 signatures over the batch statement. They are not zero-knowledge proofs.
+- The bridge is a federation. Bitcoin does not enforce withdrawals. BitVM is future work.
+- One leader orders transactions into blocks and, in this build, searches for the nonce. A follower re-executes, checks the proof of work, and follows the heavier chain. It does not produce blocks.
+- Empty-slot mining is off unless `consensus.mine` or `--mine` is set, so a quiet node does not mint a block every 400 ms.
+- Data availability is a directory of blobs on disk.
+- The sparse Merkle root walks every occupied path. Empty subtrees are cached, and a second `root()` on an unchanged state is cached. A block that changes every leaf still hashes each of those paths. With SHA extensions one node hash is about 85 nanoseconds, and that is the floor for a small block. A successful Ed25519 check is remembered by transaction hash, signature, and public key. An unseen transaction is always checked.
+- The local benchmark printed by the demo is an in-process timing on that machine. It is not a network throughput claim. The demo also prints the measured preconfirmation latency of the slots it actually produced.
+- A crash after an anchor is broadcast and before the txid is stored can publish a second `OP_RETURN` for the same batch. The watcher keeps the one that is on the best chain.
+- Signet and testnet are accepted configuration values. They were not part of the demo run.

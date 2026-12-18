@@ -9,6 +9,84 @@ namespace tachyoncoin {
 
 inline const Pubkey kSystemDepositsKey = {0x54, 0x41, 0x43, 0x48, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                            0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+inline const Pubkey kSystemDefiKey = {0x54, 0x41, 0x43, 0x48, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                      0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+enum class CovenantKind : uint8_t { Inherit = 1, Clawback = 2, Multisig = 3, Htlc = 4 };
+const char* covenant_kind_str(CovenantKind k);
+
+struct MultisigProposal {
+    uint64_t id = 0;
+    Pubkey recipient{};
+    uint64_t amount = 0;
+    std::set<Pubkey> approvals;
+    bool executed = false;
+};
+
+struct Covenant {
+    Id20 id{};
+    CovenantKind kind = CovenantKind::Inherit;
+    Pubkey owner{};
+    uint64_t balance = 0;
+    uint64_t created_height = 0;
+    bool closed = false;
+
+    // Inherit (Dead-Man's Switch)
+    Pubkey beneficiary{};
+    uint64_t inactivity_blocks = 0;
+    uint64_t last_active_height = 0;
+
+    // Clawback Security Vault
+    Pubkey recovery_address{};
+    uint64_t delay_blocks = 0;
+    bool pending_spend = false;
+    Pubkey pending_destination{};
+    uint64_t pending_amount = 0;
+    uint64_t pending_unlock_height = 0;
+
+    // Native M-of-N Multisig
+    uint8_t threshold = 0;
+    std::vector<Pubkey> signers;
+    uint64_t next_proposal_id = 1;
+    std::map<uint64_t, MultisigProposal> proposals;
+
+    // Native HTLC
+    Pubkey htlc_recipient{};
+    Hash hashlock{};
+    uint64_t timelock_height = 0;
+};
+
+struct Token {
+    Id20 ca{};
+    std::string name;
+    std::string symbol;
+    uint8_t decimals = 8;
+    Pubkey creator{};
+    uint64_t total_supply = 0;
+    uint64_t max_supply = 0;
+    bool mintable = false;
+    uint64_t created_height = 0;
+};
+
+struct DexPool {
+    Id20 pool_id{};
+    Id20 token_ca{};
+    uint64_t tch_reserve = 0;
+    uint64_t token_reserve = 0;
+    uint64_t total_lp_shares = 0;
+    uint64_t created_height = 0;
+};
+
+struct DexSwapQuote {
+    uint64_t amount_in = 0;
+    uint64_t amount_out = 0;
+    uint64_t reserve_in = 0;
+    uint64_t reserve_out = 0;
+    uint64_t new_reserve_in = 0;
+    uint64_t new_reserve_out = 0;
+    uint64_t fee_bps = kDexFeeBps;
+    uint64_t price_impact_bps = 0;
+};
 
 struct Account {
     uint64_t balance = 0;
@@ -31,13 +109,26 @@ struct MerkleProof {
 
 Hash account_leaf(const Pubkey& addr, uint64_t balance, uint64_t xsat, uint64_t nonce);
 Hash deposits_leaf(const std::set<Hash>& deposits, uint64_t tch_minted);
+struct State;
+Hash defi_leaf(const State& state);
 
 struct State {
     std::map<Pubkey, Account> accounts;
     std::set<Hash> deposits;
     uint64_t tch_minted = 0;
+    uint64_t tch_burned = 0;
+    std::map<Id20, Covenant> covenants;
+    std::map<Id20, Token> tokens;
+    std::map<std::pair<Id20, Pubkey>, uint64_t> token_balances;
+    std::map<Id20, DexPool> dex_pools;
+    std::map<std::pair<Id20, Pubkey>, uint64_t> lp_balances;
+
     static State apply_genesis(const std::vector<std::pair<Pubkey, uint64_t>>& allocations);
     Account account(const Pubkey& addr) const;
+    bool has_defi_state() const;
+    uint64_t token_balance(const Id20& token_ca, const Pubkey& owner) const;
+    uint64_t lp_balance(const Id20& pool_id, const Pubkey& owner) const;
+    DexSwapQuote quote_dex_swap(const Id20& token_ca, uint8_t direction, uint64_t amount_in) const;
     Hash root() const;
     std::map<Pubkey, Hash> leaves() const;
     MerkleProof prove(const Pubkey& addr) const;
@@ -57,7 +148,7 @@ struct BatchPolicy {
 };
 bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const BatchPolicy& policy);
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;
@@ -65,18 +156,20 @@ struct Schedule {
     std::vector<Transaction> deferred;
 };
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active = true);
+                  const Pubkey& federation, bool pq_active = true, bool defi_active = true);
 
 struct ExecResult {
     State state;
     uint32_t waves = 0;
 };
 ExecResult execute(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
-                   uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
+                   uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true,
+                   uint64_t block_height = 0);
 // Apply `txs` one at a time, in the order given. Used to check that the
 // parallel wave executor reaches the same state.
 ExecResult execute_sequential(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
-                              uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
+                              uint64_t min_fee, const Pubkey& federation, bool pq_active = true,
+                              bool defi_active = true, uint64_t block_height = 0);
 
 State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
                      const EmissionParams& emission);
@@ -90,6 +183,7 @@ struct PreparedBlock {
     std::vector<Transaction> deferred;
 };
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
-                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true);
+                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true,
+                            bool defi_active = true, uint64_t block_height = 0);
 
 }  // namespace tachyoncoin

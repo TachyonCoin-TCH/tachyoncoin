@@ -12,6 +12,7 @@ namespace tachyoncoin {
 using Hash = std::array<uint8_t, 32>;
 using Pubkey = Hash;
 using Sig = std::array<uint8_t, 64>;
+using Id20 = std::array<uint8_t, 20>;
 using u128 = unsigned __int128;
 
 inline constexpr uint64_t kDecimals = 100'000'000;
@@ -19,6 +20,9 @@ inline constexpr uint8_t kAssetTch = 0;
 inline constexpr uint8_t kAssetXsat = 1;
 inline constexpr char kAddressPrefix[] = "tch1";
 inline constexpr char kPqAddressPrefix[] = "tchq1";
+inline constexpr char kVaultIdPrefix[] = "tchv1";
+inline constexpr char kTokenCaPrefix[] = "tcht1";
+inline constexpr char kPoolIdPrefix[] = "tchp1";
 inline constexpr size_t kPqSeedBytes = 32;
 inline constexpr size_t kPqPubkeyBytes = 1312;
 inline constexpr size_t kPqSecretKeyBytes = 2560;
@@ -59,6 +63,7 @@ public:
     uint16_t u16();
     uint32_t u32();
     uint64_t u64();
+    Id20 arr20();
     Hash arr32();
     Sig arr64();
     std::string str();
@@ -105,6 +110,17 @@ bool is_pq_account(const Pubkey& id);
 Pubkey pq_account_id(const std::vector<uint8_t>& pq_pubkey);
 std::string encode_address(const Pubkey& pub);
 Pubkey decode_address(std::string_view s);
+
+std::string encode_id20(std::string_view prefix, const Id20& id);
+Id20 decode_id20(std::string_view prefix, std::string_view s);
+Id20 derive_id20(std::string_view domain, const uint8_t* data, size_t n);
+std::string encode_vault_id(const Id20& id);
+Id20 decode_vault_id(std::string_view s);
+std::string encode_token_ca(const Id20& id);
+Id20 decode_token_ca(std::string_view s);
+std::string encode_pool_id(const Id20& id);
+Id20 decode_pool_id(std::string_view s);
+uint64_t isqrt_u128(u128 x);
 
 uint64_t now_ms();
 void log_line(const char* level, const std::string& msg);

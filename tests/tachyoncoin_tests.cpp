@@ -2024,7 +2024,8 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
 TEST(Defi, ConstantsSerializationAndPreActivationRejection) {
     EXPECT_EQ(kFork1Height, 6048u);
     EXPECT_EQ(kPqActivationHeight, 12300u);
-    EXPECT_EQ(kDefiActivationHeight, 13000u);
+    EXPECT_EQ(kDefiActivationHeight, 12300u);
+    EXPECT_EQ(kDefiActivationHeight, kPqActivationHeight);
 
     auto alice = Keypair::generate();
     auto bob = Keypair::generate();
@@ -2067,8 +2068,8 @@ TEST(Defi, ConstantsSerializationAndPreActivationRejection) {
 
     // Pre-activation rejection (defi_active = false)
     EXPECT_THROW(static_check(tx_ed, "tachyoncoin", 1, alice.public_key, true, false), Error);
-    EXPECT_THROW(execute(s, {tx_ed}, "tachyoncoin", 1, alice.public_key, true, false, 12999), Error);
-    EXPECT_THROW(execute(s, {tx_pq}, "tachyoncoin", 1, alice.public_key, true, false, 12999), Error);
+    EXPECT_THROW(execute(s, {tx_ed}, "tachyoncoin", 1, alice.public_key, true, false, 12299), Error);
+    EXPECT_THROW(execute(s, {tx_pq}, "tachyoncoin", 1, alice.public_key, true, false, 12299), Error);
 }
 
 TEST(Defi, CovenantInheritanceVaultLifecycle) {

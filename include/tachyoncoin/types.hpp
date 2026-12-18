@@ -22,7 +22,7 @@ inline constexpr uint64_t kFork1Height = 6048;
 inline constexpr uint64_t kPqActivationHeight = 12300;
 // Native covenants, native tokens (tcht1...), and built-in constant-product DEX (tchp1...) activation height.
 // Before this height, TACH.tx.v4 transactions are rejected by consensus.
-inline constexpr uint64_t kDefiActivationHeight = 13000;
+inline constexpr uint64_t kDefiActivationHeight = 12300;
 inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
 inline constexpr uint64_t kDexMinLiquidity = 1000;
 inline constexpr uint64_t kDexFeeBps = 30;

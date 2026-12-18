@@ -20,6 +20,7 @@ struct NetworkParams {
     uint16_t p2p_port;
     uint16_t rpc_port;
     const char* address_prefix;
+    const char* pq_address_prefix;
     uint8_t key_version;
     const char* chain_id;
     uint32_t pow_limit_bits;

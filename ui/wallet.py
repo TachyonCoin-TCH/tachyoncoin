@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 DECIMALS = 100_000_000
 INITIAL_SUBSIDY = 5_000_000_000
 HALVING_INTERVAL = 300_000
-ADDRESS_PREFIXES = ("ttch1", "rtch1", "tch1")
+ADDRESS_PREFIXES = ("ttchq1", "rtchq1", "tchq1", "ttch1", "rtch1", "tch1")
 _AMOUNT = re.compile(r"\d+(\.\d{0,8})?")
 
 
@@ -114,9 +114,33 @@ def parse_amount(text: str) -> int:
     return value
 
 
-def encode_address(public: bytes, prefix: str = "tch1") -> str:
+def ed25519_on_curve(raw: bytes) -> bool:
+    if len(raw) != 32:
+        return False
+    p = (1 << 255) - 19
+    d = 0x52036CEE2B6FFE738CC740797779E89800700A4D4141D8AB75EB4DCA135978A3
+    sign_bit = (raw[31] >> 7) & 1
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= p:
+        return False
+    y2 = (y * y) % p
+    u = (y2 - 1) % p
+    if u == 0:
+        return sign_bit == 0
+    v = (d * y2 + 1) % p
+    w = (u * pow(v, p - 2, p)) % p
+    return pow(w, (p - 1) // 2, p) == 1
+
+
+def is_pq_account(raw: bytes) -> bool:
+    return len(raw) == 32 and not ed25519_on_curve(raw)
+
+
+def encode_address(public: bytes, prefix: str | None = None) -> str:
     if len(public) != 32:
         raise ValueError("public key length")
+    if prefix is None:
+        prefix = "tchq1" if is_pq_account(public) else "tch1"
     return prefix + public.hex() + sha256d(public)[:4].hex()
 
 
@@ -135,10 +159,16 @@ def decode_address(text: str) -> bytes:
         raise ValueError("bad address") from exc
     if sha256d(public)[:4] != given:
         raise ValueError("bad address")
-    try:
-        Ed25519PublicKey.from_public_bytes(public)
-    except Exception as exc:
-        raise ValueError("invalid public key") from exc
+    if prefix.endswith("q1"):
+        if not is_pq_account(public):
+            raise ValueError("invalid post-quantum address")
+    else:
+        if not ed25519_on_curve(public):
+            raise ValueError("invalid public key")
+        try:
+            Ed25519PublicKey.from_public_bytes(public)
+        except Exception as exc:
+            raise ValueError("invalid public key") from exc
     return public
 
 

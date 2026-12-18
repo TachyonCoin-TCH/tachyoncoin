@@ -28,6 +28,7 @@ struct ConsensusConfig {
     uint64_t retarget_interval = kRetargetInterval;
     uint64_t target_spacing_secs = kTargetSpacingSecs;
     uint64_t fork1_height = kFork1Height;  // per-network: height where H-2/L-3/C-2 rules activate
+    uint64_t pq_activation_height = kPqActivationHeight;  // height where ML-DSA-44 (tchq1...) activates
     uint32_t pow_limit_bits = kRegtestPowLimitBits;
     bool mine = false;
     bool force_pow_limit = false;

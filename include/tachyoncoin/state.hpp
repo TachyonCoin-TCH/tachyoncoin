@@ -57,7 +57,7 @@ struct BatchPolicy {
 };
 bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const BatchPolicy& policy);
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation);
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;
@@ -65,18 +65,18 @@ struct Schedule {
     std::vector<Transaction> deferred;
 };
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation);
+                  const Pubkey& federation, bool pq_active = true);
 
 struct ExecResult {
     State state;
     uint32_t waves = 0;
 };
 ExecResult execute(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
-                   uint64_t min_fee, const Pubkey& federation);
+                   uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
 // Apply `txs` one at a time, in the order given. Used to check that the
 // parallel wave executor reaches the same state.
 ExecResult execute_sequential(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
-                              uint64_t min_fee, const Pubkey& federation);
+                              uint64_t min_fee, const Pubkey& federation, bool pq_active = true);
 
 State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
                      const EmissionParams& emission);
@@ -90,6 +90,6 @@ struct PreparedBlock {
     std::vector<Transaction> deferred;
 };
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
-                            uint64_t min_fee, const Pubkey& federation, size_t max_txs);
+                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true);
 
 }  // namespace tachyoncoin

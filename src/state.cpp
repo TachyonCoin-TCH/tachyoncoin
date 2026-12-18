@@ -333,8 +333,10 @@ bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const Batch
     return blocks >= policy.max_blocks || txs >= policy.max_txs || elapsed_ms >= policy.max_interval_ms;
 }
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation) {
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
+                  bool pq_active) {
     if (tx.chain_id != chain_id) throw Error("wrong chain");
+    if (!pq_active && tx.is_pq()) throw Error("post-quantum transactions are not active yet");
     if (tx.sender == kSystemDepositsKey || tx.receiver == kSystemDepositsKey) throw Error("system key is not an account");
     try {
         tx.verify_signature();
@@ -368,12 +370,12 @@ void static_check(const Transaction& tx, const std::string& chain_id, uint64_t m
 }
 
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation) {
+                  const Pubkey& federation, bool pq_active) {
     Schedule out;
     std::vector<Transaction> pending;
     for (auto& tx : txs) {
         try {
-            static_check(tx, chain_id, min_fee, federation);
+            static_check(tx, chain_id, min_fee, federation, pq_active);
             pending.push_back(std::move(tx));
         } catch (const Error& e) {
             out.rejected.emplace_back(std::move(tx), e.what());
@@ -434,8 +436,8 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
 }
 
 ExecResult execute(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
-                   uint64_t min_fee, const Pubkey& federation) {
-    auto sched = schedule(input, txs, chain_id, min_fee, federation);
+                   uint64_t min_fee, const Pubkey& federation, bool pq_active) {
+    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active);
     if (!sched.rejected.empty() || !sched.deferred.empty()) throw Error("block is not in canonical schedule order");
     std::vector<Transaction> flat;
     for (const auto& wave : sched.waves) flat.insert(flat.end(), wave.begin(), wave.end());
@@ -481,11 +483,11 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
 }
 
 ExecResult execute_sequential(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
-                              uint64_t min_fee, const Pubkey& federation) {
+                              uint64_t min_fee, const Pubkey& federation, bool pq_active) {
     State state = input;
     uint32_t applied = 0;
     for (const auto& tx : txs) {
-        static_check(tx, chain_id, min_fee, federation);
+        static_check(tx, chain_id, min_fee, federation, pq_active);
         auto up = apply_one(state, tx);
         for (auto& [addr, acct] : up.accounts) {
             if (acct.empty()) state.accounts.erase(addr);
@@ -525,10 +527,10 @@ uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, co
 }
 
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
-                            uint64_t min_fee, const Pubkey& federation, size_t max_txs) {
+                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active) {
     PreparedBlock prepared;
     while (true) {
-        auto sched = schedule(state, pool, chain_id, min_fee, federation);
+        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active);
         for (auto& [tx, reason] : sched.rejected) prepared.rejected.emplace_back(tx.hash(), reason);
         std::vector<Transaction> flat;
         for (const auto& wave : sched.waves) {
@@ -539,7 +541,7 @@ PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, c
             if (flat.size() == max_txs) break;
         }
         try {
-            auto exec = execute(state, flat, chain_id, min_fee, federation);
+            auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active);
             std::set<Hash> included;
             for (const auto& tx : flat) included.insert(tx.hash());
             for (auto& tx : sched.deferred)

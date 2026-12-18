@@ -35,8 +35,8 @@ from wallet import decode_address, encode_address  # noqa: E402
 
 VERSION = "2"
 MAX_STATUS_HASHES = 50
-MAX_BODY = 16 * 1024
-MAX_TX_HEX = 8192
+MAX_BODY = 32 * 1024
+MAX_TX_HEX = 16384
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 HEXANY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 
@@ -348,8 +348,9 @@ def check_params(method: str, params) -> dict:
         value = params.get("tx")
         if not isinstance(value, str) or len(value) > MAX_TX_HEX or not HEXANY.match(value):
             raise RpcError("tx must be signed transaction hex", -32602)
-        if not bytes.fromhex(value[:20]).startswith(b"TACH.tx.v2"):
-            raise RpcError("only signed TACH.tx.v2 transactions", -32602)
+        magic = bytes.fromhex(value[:20])
+        if not (magic.startswith(b"TACH.tx.v2") or magic.startswith(b"TACH.tx.v3")):
+            raise RpcError("only signed TACH.tx.v2 or TACH.tx.v3 transactions", -32602)
         return {"tx": value}
     return {}
 

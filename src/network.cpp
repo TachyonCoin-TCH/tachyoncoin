@@ -59,6 +59,7 @@ NetworkParams network_params(NetworkKind kind) {
         p.p2p_port = 9733;
         p.rpc_port = 9732;
         p.address_prefix = "tch1";
+        p.pq_address_prefix = "tchq1";
         p.key_version = 0x54;
         p.chain_id = "tachyoncoin";
     } else if (kind == NetworkKind::Testnet) {
@@ -67,6 +68,7 @@ NetworkParams network_params(NetworkKind kind) {
         p.p2p_port = 19733;
         p.rpc_port = 19732;
         p.address_prefix = "ttch1";
+        p.pq_address_prefix = "ttchq1";
         p.key_version = 0x43;
         p.chain_id = "tachyoncoin-testnet";
     } else {
@@ -75,6 +77,7 @@ NetworkParams network_params(NetworkKind kind) {
         p.p2p_port = 29733;
         p.rpc_port = 29732;
         p.address_prefix = "rtch1";
+        p.pq_address_prefix = "rtchq1";
         p.key_version = 0x48;
         p.chain_id = "tachyoncoin-regtest";
         p.pow_limit_bits = kRegtestPowLimitBits;
@@ -99,7 +102,9 @@ std::string default_data_dir(NetworkKind kind) {
 
 std::string encode_address_for(NetworkKind kind, const Pubkey& pub) {
     auto checksum = sha256d(pub.data(), pub.size());
-    return std::string(network_params(kind).address_prefix) + hex_encode(pub) + hex_encode(checksum.data(), 4);
+    auto p = network_params(kind);
+    const char* prefix = is_pq_account(pub) ? p.pq_address_prefix : p.address_prefix;
+    return std::string(prefix) + hex_encode(pub) + hex_encode(checksum.data(), 4);
 }
 
 std::vector<std::string> default_seed_nodes(NetworkKind kind) {

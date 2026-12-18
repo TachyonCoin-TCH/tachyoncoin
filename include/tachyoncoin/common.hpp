@@ -18,6 +18,11 @@ inline constexpr uint64_t kDecimals = 100'000'000;
 inline constexpr uint8_t kAssetTch = 0;
 inline constexpr uint8_t kAssetXsat = 1;
 inline constexpr char kAddressPrefix[] = "tch1";
+inline constexpr char kPqAddressPrefix[] = "tchq1";
+inline constexpr size_t kPqSeedBytes = 32;
+inline constexpr size_t kPqPubkeyBytes = 1312;
+inline constexpr size_t kPqSecretKeyBytes = 2560;
+inline constexpr size_t kPqSigBytes = 2420;
 
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -80,7 +85,24 @@ void verify_hash(const Pubkey& pub, const Hash& hash, const Sig& sig);
 // Drops remembered successful verifications. The next check of a transaction
 // runs Ed25519 again. Inclusion after a preconfirmation does not need this.
 void clear_signature_cache();
+struct PqKeypair {
+    std::array<uint8_t, kPqSeedBytes> seed{};
+    std::vector<uint8_t> public_key;
+    std::vector<uint8_t> secret_key;
+    Pubkey account_id{};
+    static PqKeypair generate();
+    static PqKeypair from_seed(const std::array<uint8_t, kPqSeedBytes>& seed);
+    static PqKeypair from_seed_hex(std::string_view hex);
+    std::vector<uint8_t> sign_hash(const Hash& hash) const;
+    std::string address() const;
+};
+
+void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash,
+                    const std::vector<uint8_t>& pq_sig);
 bool ed25519_point_ok(const Pubkey& pub);
+bool ed25519_on_curve(const Pubkey& pub);
+bool is_pq_account(const Pubkey& id);
+Pubkey pq_account_id(const std::vector<uint8_t>& pq_pubkey);
 std::string encode_address(const Pubkey& pub);
 Pubkey decode_address(std::string_view s);
 

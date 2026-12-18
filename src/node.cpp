@@ -159,7 +159,10 @@ struct ParsedGenesis {
 };
 
 Pubkey parse_account(const std::string& s) {
-    if (s.rfind("tch1", 0) == 0) return decode_address(s);
+    if (s.rfind("tch1", 0) == 0 || s.rfind("ttch1", 0) == 0 || s.rfind("rtch1", 0) == 0 ||
+        s.rfind("tchq1", 0) == 0 || s.rfind("ttchq1", 0) == 0 || s.rfind("rtchq1", 0) == 0) {
+        return decode_address(s);
+    }
     return parse_hash(s);
 }
 
@@ -419,7 +422,11 @@ public:
     }
 
     std::tuple<State, uint32_t, uint64_t> execute_coinbase(const Block& block) const {
-        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation);
+        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
+        if (!pq_active && is_pq_account(block.miner)) {
+            throw Error("post-quantum miner payout address is not active yet");
+        }
+        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation, pq_active);
         uint64_t fees = 0;
         for (const auto& tx : block.txs) fees += tx.fee;
         State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
@@ -741,7 +748,8 @@ public:
         }
         if (mempool.size() >= kMaxMempool) return {AdmitCode::Rejected, hash, "mempool is full"};
         try {
-            static_check(tx, cfg.chain_id, min_fee, parsed.federation);
+            const bool pq_active = (tip().height + 1) >= cfg.consensus.pq_activation_height;
+            static_check(tx, cfg.chain_id, min_fee, parsed.federation, pq_active);
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
@@ -792,7 +800,8 @@ public:
             received[m.tx.hash()] = m.received_ms;
             pool.push_back(m.tx);
         }
-        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot);
+        const bool pq_active = (tip().height + 1) >= cfg.consensus.pq_activation_height;
+        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot, pq_active);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -1402,6 +1411,7 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.max_supply = getu("consensus", "max_supply", kMaxSupplyBase);
     cfg.consensus.retarget_interval = getu("consensus", "retarget_interval", kRetargetInterval);
     cfg.consensus.fork1_height = getu("consensus", "fork1_height", kFork1Height);
+    cfg.consensus.pq_activation_height = getu("consensus", "pq_activation_height", kPqActivationHeight);
     cfg.consensus.target_spacing_secs = getu("consensus", "target_spacing_secs", kTargetSpacingSecs);
     cfg.consensus.pow_limit_bits = static_cast<uint32_t>(getu("consensus", "pow_limit_bits", params.pow_limit_bits));
     if (!pow_set) cfg.consensus.pow_limit_bits = params.pow_limit_bits;
@@ -1534,7 +1544,9 @@ nlohmann::json full_block_json(detail::Node& node, const Block& block) {
                        {"receiver", encode_address(tx.receiver)},
                        {"amount", std::to_string(tx.amount)},
                        {"fee", std::to_string(tx.fee)},
-                       {"nonce", tx.nonce}});
+                       {"nonce", tx.nonce},
+                       {"sig_scheme", sig_scheme_str(tx.sig_scheme)},
+                       {"post_quantum", tx.is_pq()}});
     }
     auto block_bytes = block.to_bytes();
     return {{"height", block.height},
@@ -1691,6 +1703,8 @@ nlohmann::json pending_tx_json(const detail::Node& node, const Transaction& tx) 
     st["amount"] = std::to_string(tx.amount);
     st["fee"] = std::to_string(tx.fee);
     st["nonce"] = tx.nonce;
+    st["sig_scheme"] = sig_scheme_str(tx.sig_scheme);
+    st["post_quantum"] = tx.is_pq();
     return st;
 }
 
@@ -1734,7 +1748,9 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"sequencer", encode_address(node.parsed.sequencer)},
                       {"slot_ms", node.cfg.slot_ms},
                       {"finality_confirmations", node.cfg.finality_confirmations},
-                      {"min_fee", std::to_string(node.min_fee)}};
+                      {"min_fee", std::to_string(node.min_fee)},
+                      {"pq_activation_height", node.cfg.consensus.pq_activation_height},
+                      {"pq_active", tip.height >= node.cfg.consensus.pq_activation_height}};
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
@@ -1854,6 +1870,8 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                                        {"receiver", encode_address(tx.receiver)},
                                        {"amount", std::to_string(tx.amount)},
                                        {"fee", std::to_string(tx.fee)},
+                                       {"sig_scheme", sig_scheme_str(tx.sig_scheme)},
+                                       {"post_quantum", tx.is_pq()},
                                        {"height", b.height},
                                        {"block_hash", hex_encode(b.hash())},
                                        {"timestamp_ms", b.timestamp_ms}});
@@ -1912,7 +1930,8 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"balance_tch", format_amount(account.balance)},
                       {"xsat", std::to_string(account.xsat)},
                       {"xsat_amount", format_amount(account.xsat)},
-                      {"nonce", account.nonce}};
+                      {"nonce", account.nonce},
+                      {"account_type", is_pq_account(address) ? "pq-mldsa44" : "ed25519"}};
         } else if (method == "tachyoncoin_sendTransaction") {
             auto raw = hex_decode(arg(params, "tx", 0).get<std::string>());
             auto tx = Transaction::from_bytes(raw);

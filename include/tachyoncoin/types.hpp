@@ -17,6 +17,9 @@ inline constexpr uint64_t kRetargetInterval = 2016;
 // Mainnet activated fork1 at 6048: the live node was built with 6048 and its chain uses fork1 tx_roots
 // from block 6048 on. Do not change this; any other value rejects the live chain ("tx merkle root mismatch").
 inline constexpr uint64_t kFork1Height = 6048;
+// Post-quantum (NIST FIPS 204 ML-DSA-44, tchq1...) consensus activation height on mainnet.
+// Before this height, PQ transactions and tchq1... addresses are rejected by consensus.
+inline constexpr uint64_t kPqActivationHeight = 12300;
 inline constexpr uint64_t kMaxReorgDepth = 100;     // refuse reorgs deeper than this once synced (H-3/H-4)
 
 inline constexpr uint64_t kTargetSpacingSecs = 600;
@@ -55,6 +58,8 @@ Hash add_work(const Hash& a, const Hash& b);
 std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits);
 
 enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3 };
+enum class SigScheme : uint8_t { Ed25519 = 0, MlDsa44 = 1 };
+const char* sig_scheme_str(SigScheme s);
 const char* kind_str(TxKind k);
 
 struct Transaction {
@@ -70,6 +75,9 @@ struct Transaction {
     std::optional<Hash> btc_txid;
     std::string btc_address;
     Sig signature{};
+    SigScheme sig_scheme = SigScheme::Ed25519;
+    std::vector<uint8_t> pq_pubkey;
+    std::vector<uint8_t> pq_signature;
 
     static Transaction transfer(Pubkey sender, Pubkey receiver, uint64_t amount, uint64_t fee, uint64_t nonce,
                                 std::string chain_id);
@@ -80,7 +88,9 @@ struct Transaction {
     std::vector<Pubkey> required_locks() const;
     std::vector<uint8_t> signing_preimage() const;
     Hash hash() const;
+    bool is_pq() const;
     void sign(const Keypair& key);
+    void sign_pq(const PqKeypair& key);
     void verify_signature() const;
     std::vector<uint8_t> to_bytes() const;
     static Transaction from_bytes(const std::vector<uint8_t>& bytes);

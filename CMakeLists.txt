@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tachyoncoin LANGUAGES CXX)
+project(tachyoncoin LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +24,22 @@ find_library(LEVELDB_LIB leveldb REQUIRED)
 find_path(LEVELDB_INCLUDE leveldb/db.h REQUIRED)
 find_package(GTest REQUIRED)
 
+add_library(tachyoncoin_mldsa44 STATIC
+    third_party/mldsa44/fips202.c
+    third_party/mldsa44/ntt.c
+    third_party/mldsa44/packing.c
+    third_party/mldsa44/poly.c
+    third_party/mldsa44/polyvec.c
+    third_party/mldsa44/randombytes.c
+    third_party/mldsa44/reduce.c
+    third_party/mldsa44/rounding.c
+    third_party/mldsa44/sign.c
+    third_party/mldsa44/symmetric-shake.c
+)
+target_compile_definitions(tachyoncoin_mldsa44 PRIVATE DILITHIUM_MODE=2)
+target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44 ${SODIUM_INCLUDE_DIRS})
+target_link_libraries(tachyoncoin_mldsa44 PUBLIC ${SODIUM_LIBRARIES})
+
 add_library(tachyoncoin
     src/crypto.cpp
     src/sha256_ni.cpp
@@ -39,7 +55,7 @@ add_library(tachyoncoin
     src/demo.cpp
 )
 target_include_directories(tachyoncoin PUBLIC include ${SODIUM_INCLUDE_DIRS} ${SECP256K1_INCLUDE_DIRS} ${LEVELDB_INCLUDE})
-target_link_libraries(tachyoncoin PUBLIC OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
+target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
     nlohmann_json::nlohmann_json CURL::libcurl ${LEVELDB_LIB} pthread)
 
 add_executable(tachyoncoin-node src/main_node.cpp)

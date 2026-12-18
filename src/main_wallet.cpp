@@ -6,7 +6,7 @@
 namespace {
 
 void usage() {
-    std::cerr << "usage: tachyoncoin-wallet <keygen|balance|faucet|transfer|withdraw|fees|prove|bridge> [options]\n";
+    std::cerr << "usage: tachyoncoin-wallet <keygen|keygen-pq|balance|faucet|transfer|withdraw|fees|prove|bridge> [options]\n";
 }
 
 std::string flag(int argc, char** argv, const std::string& name) {
@@ -30,6 +30,20 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     try {
+        if (cmd == "keygen-pq") {
+            auto out = flag(argc, argv, "--out");
+            if (out.empty()) throw std::runtime_error("--out is required");
+            auto key = tachyoncoin::PqKeypair::generate();
+            nlohmann::json id = {{"scheme", "ml-dsa-44"},
+                                 {"seed_hex", tachyoncoin::hex_encode(key.seed.data(), key.seed.size())},
+                                 {"public_hex", tachyoncoin::hex_encode(key.public_key.data(), key.public_key.size())},
+                                 {"account_id_hex", tachyoncoin::hex_encode(key.account_id)},
+                                 {"address", key.address()}};
+            std::ofstream file(out);
+            file << id.dump(2) << "\n";
+            std::cout << id.dump(2) << "\n";
+            return 0;
+        }
         if (cmd == "keygen") {
             auto out = flag(argc, argv, "--out");
             if (out.empty()) throw std::runtime_error("--out is required");
@@ -65,21 +79,34 @@ int main(int argc, char** argv) {
         }
         if (cmd == "transfer" || cmd == "withdraw") {
             auto id = load_id(flag(argc, argv, "--wallet"));
-            auto key = tachyoncoin::Keypair::from_secret_hex(id["secret_hex"].get<std::string>());
+            bool is_pq = id.value("scheme", "") == "ml-dsa-44";
             auto acct = tachyoncoin::l2_call(rpc, "tachyoncoin_getAccount", {{"address", id["address"]}});
             auto fees = tachyoncoin::l2_call(rpc, "tachyoncoin_getFeeSchedule", nlohmann::json::object());
             auto head = tachyoncoin::l2_call(rpc, "tachyoncoin_getChainHead", nlohmann::json::object());
             uint64_t fee = std::stoull(fees["min_fee"].get<std::string>());
             uint64_t amount = tachyoncoin::parse_decimal_amount(flag(argc, argv, "--amount"));
             tachyoncoin::Transaction tx;
-            if (cmd == "transfer") {
-                tx = tachyoncoin::Transaction::transfer(key.public_key, tachyoncoin::decode_address(flag(argc, argv, "--to")), amount, fee,
-                                                      acct["nonce"].get<uint64_t>(), head.value("chain_id", "tachyoncoin-dev"));
+            if (is_pq) {
+                auto pq_key = tachyoncoin::PqKeypair::from_seed_hex(id["seed_hex"].get<std::string>());
+                if (cmd == "transfer") {
+                    tx = tachyoncoin::Transaction::transfer(pq_key.account_id, tachyoncoin::decode_address(flag(argc, argv, "--to")), amount, fee,
+                                                          acct["nonce"].get<uint64_t>(), head.value("chain_id", "tachyoncoin-dev"));
+                } else {
+                    tx = tachyoncoin::Transaction::withdraw(pq_key.account_id, amount, fee, acct["nonce"].get<uint64_t>(),
+                                                          head.value("chain_id", "tachyoncoin-dev"), flag(argc, argv, "--btc-address"));
+                }
+                tx.sign_pq(pq_key);
             } else {
-                tx = tachyoncoin::Transaction::withdraw(key.public_key, amount, fee, acct["nonce"].get<uint64_t>(),
-                                                      head.value("chain_id", "tachyoncoin-dev"), flag(argc, argv, "--btc-address"));
+                auto key = tachyoncoin::Keypair::from_secret_hex(id["secret_hex"].get<std::string>());
+                if (cmd == "transfer") {
+                    tx = tachyoncoin::Transaction::transfer(key.public_key, tachyoncoin::decode_address(flag(argc, argv, "--to")), amount, fee,
+                                                          acct["nonce"].get<uint64_t>(), head.value("chain_id", "tachyoncoin-dev"));
+                } else {
+                    tx = tachyoncoin::Transaction::withdraw(key.public_key, amount, fee, acct["nonce"].get<uint64_t>(),
+                                                          head.value("chain_id", "tachyoncoin-dev"), flag(argc, argv, "--btc-address"));
+                }
+                tx.sign(key);
             }
-            tx.sign(key);
             auto raw = tx.to_bytes();
             std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_sendTransaction", {{"tx", tachyoncoin::hex_encode(raw.data(), raw.size())}}).dump(2)
                       << "\n";

@@ -1,6 +1,10 @@
 #include "tachyoncoin/common.hpp"
 
+#include <openssl/bn.h>
 #include <openssl/sha.h>
+extern "C" {
+#include "api.h"
+}
 #include <sodium.h>
 
 #include <algorithm>
@@ -323,11 +327,35 @@ void sig_store(const Pubkey& pub, const Hash& hash, const Sig& sig) {
 
 }  // namespace
 
+namespace {
+
+struct PqSigHit {
+    uint32_t epoch = 0;
+    Hash hash{};
+    Hash pub_hash{};
+    Hash sig_hash{};
+};
+PqSigHit g_pq_sig_slots[kSigSlots];
+
+bool pq_sig_cached(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash) {
+    std::lock_guard lock(g_sig_mu);
+    const PqSigHit& hit = g_pq_sig_slots[sig_slot(hash)];
+    return hit.epoch == g_sig_epoch && hit.hash == hash && hit.pub_hash == pub_hash && hit.sig_hash == sig_hash;
+}
+
+void pq_sig_store(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash) {
+    std::lock_guard lock(g_sig_mu);
+    g_pq_sig_slots[sig_slot(hash)] = PqSigHit{g_sig_epoch, hash, pub_hash, sig_hash};
+}
+
+}  // namespace
+
 void clear_signature_cache() {
     std::lock_guard lock(g_sig_mu);
     ++g_sig_epoch;
     if (g_sig_epoch == 0) {
         std::memset(g_sig_slots, 0, sizeof(g_sig_slots));
+        std::memset(g_pq_sig_slots, 0, sizeof(g_pq_sig_slots));
         g_sig_epoch = 1;
     }
 }
@@ -340,17 +368,164 @@ void verify_hash(const Pubkey& pub, const Hash& hash, const Sig& sig) {
     }
     sig_store(pub, hash, sig);
 }
+
 bool ed25519_point_ok(const Pubkey& pub) { return crypto_core_ed25519_is_valid_point(pub.data()) == 1; }
+
+bool ed25519_on_curve(const Pubkey& pub) {
+    // Canonical Edwards25519 curve membership test (RFC 8032):
+    // p = 2^255 - 19, d = -121665 * 121666^(-1) mod p.
+    // A 32-byte little-endian string encodes a curve point iff y < p and
+    // x^2 = (y^2 - 1) / (d*y^2 + 1) mod p is a quadratic residue (and if x == 0, sign bit == 0).
+    static const char* kP = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed";
+    static const char* kD = "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3";
+    static const char* kExp = "3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6";  // (p - 1) / 2
+
+    struct BnGuard {
+        BN_CTX* ctx = BN_CTX_new();
+        ~BnGuard() { if (ctx) BN_CTX_free(ctx); }
+    } guard;
+    if (!guard.ctx) throw Error("BN_CTX_new failed");
+    BN_CTX_start(guard.ctx);
+    auto finish = [&](bool r) {
+        BN_CTX_end(guard.ctx);
+        return r;
+    };
+
+    BIGNUM* p = BN_CTX_get(guard.ctx);
+    BIGNUM* d = BN_CTX_get(guard.ctx);
+    BIGNUM* exp = BN_CTX_get(guard.ctx);
+    BIGNUM* y = BN_CTX_get(guard.ctx);
+    BIGNUM* y2 = BN_CTX_get(guard.ctx);
+    BIGNUM* u = BN_CTX_get(guard.ctx);
+    BIGNUM* v = BN_CTX_get(guard.ctx);
+    BIGNUM* vinv = BN_CTX_get(guard.ctx);
+    BIGNUM* w = BN_CTX_get(guard.ctx);
+    BIGNUM* leg = BN_CTX_get(guard.ctx);
+    if (!leg) throw Error("BN_CTX_get failed");
+
+    BN_hex2bn(&p, kP);
+    BN_hex2bn(&d, kD);
+    BN_hex2bn(&exp, kExp);
+
+    uint8_t le[32];
+    std::memcpy(le, pub.data(), 32);
+    int sign_bit = (le[31] >> 7) & 1;
+    le[31] &= 0x7f;
+    BN_lebin2bn(le, 32, y);
+
+    if (BN_cmp(y, p) >= 0) return finish(false);
+
+    BN_mod_sqr(y2, y, p, guard.ctx);
+    // u = (y2 - 1) mod p
+    if (BN_is_zero(y2)) {
+        BN_sub(u, p, BN_value_one());
+    } else {
+        BN_sub(u, y2, BN_value_one());
+    }
+    if (BN_is_zero(u)) {
+        return finish(sign_bit == 0);
+    }
+
+    // v = (d * y2 + 1) mod p
+    BN_mod_mul(v, d, y2, p, guard.ctx);
+    BN_add(v, v, BN_value_one());
+    if (BN_cmp(v, p) >= 0) BN_sub(v, v, p);
+    if (!BN_mod_inverse(vinv, v, p, guard.ctx)) return finish(false);
+
+    BN_mod_mul(w, u, vinv, p, guard.ctx);
+    BN_mod_exp(leg, w, exp, p, guard.ctx);
+    return finish(BN_is_one(leg) == 1);
+}
+
+bool is_pq_account(const Pubkey& id) { return !ed25519_on_curve(id); }
+
+Pubkey pq_account_id(const std::vector<uint8_t>& pq_pubkey) {
+    if (pq_pubkey.size() != kPqPubkeyBytes) throw Error("invalid ML-DSA-44 public key length");
+    static constexpr char kDomain[] = "TACH.pq.addr.v1";
+    std::vector<uint8_t> buf;
+    buf.reserve(15 + 4 + kPqPubkeyBytes);
+    buf.insert(buf.end(), kDomain, kDomain + 15);
+    buf.resize(15 + 4);
+    buf.insert(buf.end(), pq_pubkey.begin(), pq_pubkey.end());
+    for (uint32_t counter = 0; counter < 1'000'000; ++counter) {
+        buf[15] = static_cast<uint8_t>(counter);
+        buf[16] = static_cast<uint8_t>(counter >> 8);
+        buf[17] = static_cast<uint8_t>(counter >> 16);
+        buf[18] = static_cast<uint8_t>(counter >> 24);
+        Hash id = sha256(buf);
+        if (!ed25519_on_curve(id)) return id;
+    }
+    throw Error("failed to derive PQ account id");
+}
+
+PqKeypair PqKeypair::from_seed(const std::array<uint8_t, kPqSeedBytes>& seed) {
+    PqKeypair k;
+    k.seed = seed;
+    k.public_key.resize(kPqPubkeyBytes);
+    k.secret_key.resize(kPqSecretKeyBytes);
+    if (pqcrystals_dilithium2_ref_keypair_from_seed(k.public_key.data(), k.secret_key.data(), seed.data()) != 0) {
+        throw Error("ML-DSA-44 keygen failed");
+    }
+    k.account_id = pq_account_id(k.public_key);
+    return k;
+}
+
+PqKeypair PqKeypair::generate() {
+    std::array<uint8_t, kPqSeedBytes> seed{};
+    randombytes_buf(seed.data(), seed.size());
+    return from_seed(seed);
+}
+
+PqKeypair PqKeypair::from_seed_hex(std::string_view hex) {
+    auto raw = hex_decode(hex);
+    if (raw.size() != kPqSeedBytes) throw Error("PQ seed length");
+    std::array<uint8_t, kPqSeedBytes> seed{};
+    std::memcpy(seed.data(), raw.data(), kPqSeedBytes);
+    return from_seed(seed);
+}
+
+std::vector<uint8_t> PqKeypair::sign_hash(const Hash& hash) const {
+    if (secret_key.size() != kPqSecretKeyBytes) throw Error("invalid ML-DSA-44 secret key length");
+    std::vector<uint8_t> sig(kPqSigBytes);
+    size_t siglen = 0;
+    if (pqcrystals_dilithium2_ref_signature(sig.data(), &siglen, hash.data(), hash.size(), nullptr, 0,
+                                            secret_key.data()) != 0 ||
+        siglen != kPqSigBytes) {
+        throw Error("ML-DSA-44 signing failed");
+    }
+    return sig;
+}
+
+std::string PqKeypair::address() const { return encode_address(account_id); }
+
+void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash, const std::vector<uint8_t>& pq_sig) {
+    if (pq_pubkey.size() != kPqPubkeyBytes || pq_sig.size() != kPqSigBytes) {
+        throw Error("bad signature");
+    }
+    Hash pub_hash = sha256(pq_pubkey);
+    Hash sig_hash = sha256(pq_sig);
+    if (pq_sig_cached(pub_hash, hash, sig_hash)) return;
+    if (pqcrystals_dilithium2_ref_verify(pq_sig.data(), pq_sig.size(), hash.data(), hash.size(), nullptr, 0,
+                                         pq_pubkey.data()) != 0) {
+        throw Error("bad signature");
+    }
+    pq_sig_store(pub_hash, hash, sig_hash);
+}
 
 std::string encode_address(const Pubkey& pub) {
     auto c = sha256d(pub.data(), pub.size());
-    return std::string(kAddressPrefix) + hex_encode(pub) + hex_encode(c.data(), 4);
+    const char* prefix = is_pq_account(pub) ? kPqAddressPrefix : kAddressPrefix;
+    return std::string(prefix) + hex_encode(pub) + hex_encode(c.data(), 4);
 }
 Pubkey decode_address(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
     std::string_view prefix;
-    if (s.rfind("ttch1", 0) == 0) prefix = "ttch1";
+    bool pq = false;
+    if (s.rfind("ttchq1", 0) == 0) { prefix = "ttchq1"; pq = true; }
+    else if (s.rfind("rtchq1", 0) == 0) { prefix = "rtchq1"; pq = true; }
+    else if (s.rfind("tchq1", 0) == 0) { prefix = "tchq1"; pq = true; }
+    else if (s.rfind("ttch1", 0) == 0) prefix = "ttch1";
     else if (s.rfind("rtch1", 0) == 0) prefix = "rtch1";
     else if (s.rfind("tch1", 0) == 0) prefix = "tch1";
     else throw Error("bad address");
@@ -360,7 +535,11 @@ Pubkey decode_address(std::string_view s) {
     auto given = hex_decode(rest.substr(64));
     auto checksum = sha256d(pk.data(), pk.size());
     if (given.size() != 4 || std::memcmp(given.data(), checksum.data(), 4) != 0) throw Error("bad address");
-    if (!ed25519_point_ok(pk)) throw Error("invalid public key");
+    if (pq) {
+        if (!is_pq_account(pk)) throw Error("invalid post-quantum address");
+    } else {
+        if (!ed25519_point_ok(pk)) throw Error("invalid public key");
+    }
     return pk;
 }
 

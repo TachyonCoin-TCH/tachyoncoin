@@ -13,6 +13,16 @@ void sort_unique(std::vector<Pubkey>& locks) {
 
 }  // namespace
 
+const char* sig_scheme_str(SigScheme s) {
+    switch (s) {
+        case SigScheme::Ed25519:
+            return "ed25519";
+        case SigScheme::MlDsa44:
+            return "ml-dsa-44";
+    }
+    return "unknown";
+}
+
 const char* kind_str(TxKind k) {
     switch (k) {
         case TxKind::Transfer:
@@ -77,10 +87,19 @@ std::vector<Pubkey> Transaction::required_locks() const {
     sort_unique(v);
     return v;
 }
+bool Transaction::is_pq() const {
+    return sig_scheme == SigScheme::MlDsa44 || is_pq_account(sender) || is_pq_account(receiver);
+}
+
 std::vector<uint8_t> Transaction::signing_preimage() const {
     std::vector<uint8_t> out;
-    out.reserve(192 + chain_id.size() + btc_address.size() + locks.size() * 32);
-    out.insert(out.end(), {'T', 'A', 'C', 'H', '.', 't', 'x', '.', 'v', '2'});
+    out.reserve(194 + chain_id.size() + btc_address.size() + locks.size() * 32);
+    if (sig_scheme == SigScheme::MlDsa44) {
+        out.insert(out.end(), {'T', 'A', 'C', 'H', '.', 't', 'x', '.', 'v', '3'});
+        out.push_back(static_cast<uint8_t>(sig_scheme));
+    } else {
+        out.insert(out.end(), {'T', 'A', 'C', 'H', '.', 't', 'x', '.', 'v', '2'});
+    }
     append_str(out, chain_id);
     out.push_back(static_cast<uint8_t>(kind));
     out.push_back(asset);
@@ -103,18 +122,59 @@ std::vector<uint8_t> Transaction::signing_preimage() const {
 Hash Transaction::hash() const { return sha256(signing_preimage()); }
 void Transaction::sign(const Keypair& key) {
     if (key.public_key != sender) throw Error("signer must be the sender");
+    sig_scheme = SigScheme::Ed25519;
+    pq_pubkey.clear();
+    pq_signature.clear();
     signature = key.sign_hash(hash());
 }
-void Transaction::verify_signature() const { verify_hash(sender, hash(), signature); }
+void Transaction::sign_pq(const PqKeypair& key) {
+    if (key.account_id != sender) throw Error("signer must be the sender");
+    sig_scheme = SigScheme::MlDsa44;
+    signature = {};
+    pq_pubkey = key.public_key;
+    pq_signature = key.sign_hash(hash());
+}
+void Transaction::verify_signature() const {
+    if (sig_scheme == SigScheme::MlDsa44) {
+        if (pq_pubkey.size() != kPqPubkeyBytes || pq_signature.size() != kPqSigBytes) {
+            throw Error("bad signature");
+        }
+        if (pq_account_id(pq_pubkey) != sender) {
+            throw Error("bad signature");
+        }
+        verify_pq_hash(pq_pubkey, hash(), pq_signature);
+        return;
+    }
+    if (!ed25519_point_ok(sender)) throw Error("bad signature");
+    verify_hash(sender, hash(), signature);
+}
 std::vector<uint8_t> Transaction::to_bytes() const {
     auto out = signing_preimage();
-    out.insert(out.end(), signature.begin(), signature.end());
+    if (sig_scheme == SigScheme::MlDsa44) {
+        if (pq_pubkey.size() != kPqPubkeyBytes || pq_signature.size() != kPqSigBytes) {
+            throw Error("malformed pq transaction witness");
+        }
+        append_u16(out, static_cast<uint16_t>(pq_pubkey.size()));
+        out.insert(out.end(), pq_pubkey.begin(), pq_pubkey.end());
+        append_u16(out, static_cast<uint16_t>(pq_signature.size()));
+        out.insert(out.end(), pq_signature.begin(), pq_signature.end());
+    } else {
+        out.insert(out.end(), signature.begin(), signature.end());
+    }
     return out;
 }
 Transaction Transaction::from_bytes(const std::vector<uint8_t>& bytes) {
+    bool v3 = bytes.size() >= 10 && std::memcmp(bytes.data(), "TACH.tx.v3", 10) == 0;
     Reader r(bytes);
-    r.expect("TACH.tx.v2");
+    r.expect(v3 ? "TACH.tx.v3" : "TACH.tx.v2");
     Transaction tx;
+    if (v3) {
+        uint8_t scheme = r.u8();
+        if (scheme != static_cast<uint8_t>(SigScheme::MlDsa44)) {
+            throw Error("malformed bytes: unsupported sig scheme");
+        }
+        tx.sig_scheme = SigScheme::MlDsa44;
+    }
     tx.chain_id = r.str();
     uint8_t kind = r.u8();
     if (kind < 1 || kind > 3) throw Error("malformed bytes: tx kind");
@@ -133,7 +193,16 @@ Transaction Transaction::from_bytes(const std::vector<uint8_t>& bytes) {
     if (flag == 1) tx.btc_txid = r.arr32();
     else if (flag != 0) throw Error("malformed bytes: txid flag");
     tx.btc_address = r.str();
-    tx.signature = r.arr64();
+    if (v3) {
+        uint16_t pk_len = r.u16();
+        if (pk_len != kPqPubkeyBytes) throw Error("malformed bytes: pq pubkey length");
+        tx.pq_pubkey = r.bytes(pk_len);
+        uint16_t sig_len = r.u16();
+        if (sig_len != kPqSigBytes) throw Error("malformed bytes: pq sig length");
+        tx.pq_signature = r.bytes(sig_len);
+    } else {
+        tx.signature = r.arr64();
+    }
     if (!r.done()) throw Error("malformed bytes: trailing tx bytes");
     return tx;
 }

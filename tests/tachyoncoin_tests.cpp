@@ -1702,3 +1702,317 @@ TEST(RpcHardening, AdminTokenStillOptionalAndChecked) {
     h2.stop();
     std::filesystem::remove_all(dir2);
 }
+
+#include <openssl/evp.h>
+#include <openssl/opensslv.h>
+
+TEST(PostQuantum, MlDsa44KeygenSignVerifyAndTamperRejection) {
+    // Verify exact NIST FIPS 204 ML-DSA-44 parameter sizes.
+    EXPECT_EQ(kPqSeedBytes, 32u);
+    EXPECT_EQ(kPqPubkeyBytes, 1312u);
+    EXPECT_EQ(kPqSecretKeyBytes, 2560u);
+    EXPECT_EQ(kPqSigBytes, 2420u);
+    EXPECT_EQ(kFork1Height, 6048u);
+    EXPECT_EQ(kPqActivationHeight, 12300u);
+
+    std::array<uint8_t, 32> seed{};
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i * 7 + 3);
+    auto kp1 = PqKeypair::from_seed(seed);
+    auto kp2 = PqKeypair::from_seed_hex(hex_encode(seed.data(), seed.size()));
+    EXPECT_EQ(kp1.public_key.size(), kPqPubkeyBytes);
+    EXPECT_EQ(kp1.secret_key.size(), kPqSecretKeyBytes);
+    EXPECT_EQ(kp1.public_key, kp2.public_key);
+    EXPECT_EQ(kp1.secret_key, kp2.secret_key);
+    EXPECT_EQ(kp1.account_id, kp2.account_id);
+    EXPECT_EQ(kp1.address(), kp2.address());
+
+    Hash msg = sha256(std::string_view("tachyoncoin-pq-test-message"));
+    auto sig = kp1.sign_hash(msg);
+    EXPECT_EQ(sig.size(), kPqSigBytes);
+
+    clear_signature_cache();
+    EXPECT_NO_THROW(verify_pq_hash(kp1.public_key, msg, sig));
+    // Cached hit still succeeds.
+    EXPECT_NO_THROW(verify_pq_hash(kp1.public_key, msg, sig));
+
+    // Flip 1 bit in signature -> rejected.
+    clear_signature_cache();
+    auto bad_sig = sig;
+    bad_sig[42] ^= 0x01;
+    EXPECT_THROW(verify_pq_hash(kp1.public_key, msg, bad_sig), Error);
+
+    // Flip 1 bit in message -> rejected.
+    Hash bad_msg = msg;
+    bad_msg[0] ^= 0x80;
+    EXPECT_THROW(verify_pq_hash(kp1.public_key, bad_msg, sig), Error);
+
+    // Wrong public key -> rejected.
+    auto other = PqKeypair::generate();
+    EXPECT_THROW(verify_pq_hash(other.public_key, msg, sig), Error);
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+TEST(PostQuantum, CrossVerifyAgainstOpenSsl35Fips204) {
+    // 1) Keypair & signature produced by our vendored FIPS 204 ML-DSA-44 verifies in OpenSSL 3.5.
+    auto kp = PqKeypair::generate();
+    Hash msg = sha256(std::string_view("cross-verify-vendored-to-openssl"));
+    auto sig = kp.sign_hash(msg);
+
+    EVP_PKEY* ossl_pub = EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-DSA-44", nullptr,
+                                                        kp.public_key.data(), kp.public_key.size());
+    ASSERT_NE(ossl_pub, nullptr);
+    EVP_MD_CTX* vctx = EVP_MD_CTX_new();
+    ASSERT_NE(vctx, nullptr);
+    ASSERT_EQ(EVP_DigestVerifyInit_ex(vctx, nullptr, nullptr, nullptr, nullptr, ossl_pub, nullptr), 1);
+    EXPECT_EQ(EVP_DigestVerify(vctx, sig.data(), sig.size(), msg.data(), msg.size()), 1);
+
+    // Tampered sig must fail in OpenSSL 3.5 too.
+    auto tampered = sig;
+    tampered[100] ^= 0x01;
+    EVP_MD_CTX* vctx2 = EVP_MD_CTX_new();
+    ASSERT_EQ(EVP_DigestVerifyInit_ex(vctx2, nullptr, nullptr, nullptr, nullptr, ossl_pub, nullptr), 1);
+    EXPECT_NE(EVP_DigestVerify(vctx2, tampered.data(), tampered.size(), msg.data(), msg.size()), 1);
+    EVP_MD_CTX_free(vctx2);
+    EVP_MD_CTX_free(vctx);
+    EVP_PKEY_free(ossl_pub);
+
+    // 2) Keypair & signature produced by OpenSSL 3.5 ML-DSA-44 verifies in our vendored FIPS 204 verifier.
+    EVP_PKEY* ossl_kp = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-44");
+    ASSERT_NE(ossl_kp, nullptr);
+    std::vector<uint8_t> raw_pk(kPqPubkeyBytes);
+    size_t pk_len = raw_pk.size();
+    ASSERT_EQ(EVP_PKEY_get_raw_public_key(ossl_kp, raw_pk.data(), &pk_len), 1);
+    ASSERT_EQ(pk_len, kPqPubkeyBytes);
+
+    Hash msg2 = sha256(std::string_view("cross-verify-openssl-to-vendored"));
+    EVP_MD_CTX* sctx = EVP_MD_CTX_new();
+    ASSERT_NE(sctx, nullptr);
+    ASSERT_EQ(EVP_DigestSignInit_ex(sctx, nullptr, nullptr, nullptr, nullptr, ossl_kp, nullptr), 1);
+    std::vector<uint8_t> ossl_sig(kPqSigBytes);
+    size_t sig_len = ossl_sig.size();
+    ASSERT_EQ(EVP_DigestSign(sctx, ossl_sig.data(), &sig_len, msg2.data(), msg2.size()), 1);
+    ASSERT_EQ(sig_len, kPqSigBytes);
+
+    clear_signature_cache();
+    EXPECT_NO_THROW(verify_pq_hash(raw_pk, msg2, ossl_sig));
+    ossl_sig[0] ^= 0x01;
+    EXPECT_THROW(verify_pq_hash(raw_pk, msg2, ossl_sig), Error);
+
+    EVP_MD_CTX_free(sctx);
+    EVP_PKEY_free(ossl_kp);
+}
+#endif
+
+TEST(PostQuantum, AddressFormatDisjointnessAndWireRoundTrip) {
+    // Classic tch1 keys are always on-curve and never PQ.
+    for (int i = 0; i < 32; ++i) {
+        auto classic = Keypair::generate();
+        EXPECT_TRUE(ed25519_on_curve(classic.public_key));
+        EXPECT_TRUE(ed25519_point_ok(classic.public_key));
+        EXPECT_FALSE(is_pq_account(classic.public_key));
+        std::string addr = encode_address(classic.public_key);
+        EXPECT_EQ(addr.rfind("tch1", 0), 0u);
+        EXPECT_EQ(addr.size(), 76u);
+        EXPECT_EQ(decode_address(addr), classic.public_key);
+        // Classic pubkey with tchq1 prefix must be rejected.
+        std::string spoofed = "tchq1" + addr.substr(4);
+        EXPECT_THROW(decode_address(spoofed), Error);
+    }
+
+    // Quantum-safe tchq1 accounts are NEVER valid Ed25519 curve points (immune to Ed25519 Shor forgery).
+    for (int i = 0; i < 16; ++i) {
+        auto pq = PqKeypair::generate();
+        EXPECT_FALSE(ed25519_on_curve(pq.account_id));
+        EXPECT_FALSE(ed25519_point_ok(pq.account_id));
+        EXPECT_TRUE(is_pq_account(pq.account_id));
+
+        std::string main_addr = encode_address_for(NetworkKind::Mainnet, pq.account_id);
+        std::string test_addr = encode_address_for(NetworkKind::Testnet, pq.account_id);
+        std::string reg_addr = encode_address_for(NetworkKind::Regtest, pq.account_id);
+        EXPECT_EQ(main_addr.rfind("tchq1", 0), 0u);
+        EXPECT_EQ(main_addr.size(), 77u);
+        EXPECT_EQ(test_addr.rfind("ttchq1", 0), 0u);
+        EXPECT_EQ(reg_addr.rfind("rtchq1", 0), 0u);
+        EXPECT_EQ(decode_address(main_addr), pq.account_id);
+        EXPECT_EQ(decode_address(test_addr), pq.account_id);
+        EXPECT_EQ(decode_address(reg_addr), pq.account_id);
+
+        // Bad checksum rejected.
+        std::string bad_cs = main_addr;
+        bad_cs.back() = (bad_cs.back() == '0') ? '1' : '0';
+        EXPECT_THROW(decode_address(bad_cs), Error);
+
+        // PQ account ID with tch1 prefix must be rejected.
+        std::string wrong_prefix = "tch1" + main_addr.substr(5);
+        EXPECT_THROW(decode_address(wrong_prefix), Error);
+    }
+
+    // TACH.tx.v3 serialization round-trip & Ed25519 forgery rejection against tchq1 sender.
+    auto pq = PqKeypair::generate();
+    auto classic = Keypair::generate();
+    auto tx = Transaction::transfer(pq.account_id, classic.public_key, 5 * kDecimals, 1, 0, "tachyoncoin-regtest");
+    tx.sign_pq(pq);
+    EXPECT_TRUE(tx.is_pq());
+    EXPECT_EQ(tx.sig_scheme, SigScheme::MlDsa44);
+    auto raw = tx.to_bytes();
+    EXPECT_GT(raw.size(), 3800u);
+    EXPECT_LT(raw.size(), 4200u);
+    auto decoded = Transaction::from_bytes(raw);
+    EXPECT_EQ(decoded.hash(), tx.hash());
+    EXPECT_EQ(decoded.sig_scheme, SigScheme::MlDsa44);
+    EXPECT_EQ(decoded.pq_pubkey, pq.public_key);
+    EXPECT_EQ(decoded.pq_signature, tx.pq_signature);
+    EXPECT_NO_THROW(decoded.verify_signature());
+
+    // Attempting to spend a tchq1 account with a legacy TACH.tx.v2 Ed25519 transaction must fail.
+    auto forged_v2 = Transaction::transfer(pq.account_id, classic.public_key, 5 * kDecimals, 1, 0, "tachyoncoin-regtest");
+    forged_v2.sig_scheme = SigScheme::Ed25519;
+    EXPECT_THROW(forged_v2.verify_signature(), Error);
+}
+
+TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-pq-e2e";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto alice = seq;  // miner earns 50 TCH per PoW block (fair-launch, no premine)
+    auto vault1 = PqKeypair::generate();
+    auto vault2 = PqKeypair::generate();
+
+    auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.consensus.pq_activation_height = 5;
+    auto h = start(c);
+
+    // 1) Genesis head reports pq_activation_height = 5 and pq_active = false.
+    auto head0 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head0["height"].get<uint64_t>(), 0u);
+    EXPECT_EQ(head0["pq_activation_height"].get<uint64_t>(), 5u);
+    EXPECT_FALSE(head0["pq_active"].get<bool>());
+
+    const std::string chain_id = head0["chain_id"].get<std::string>();
+    const uint64_t min_fee = std::stoull(head0["min_fee"].get<std::string>());
+
+    // Mine 1 block so miner (alice/seq) has 50 TCH coinbase balance at height 1 (< 5).
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+
+    // 2) Pre-activation (height 1 -> next block 2 < 5):
+    //    Classic tch1 -> tch1 works normally.
+    auto bob = Keypair::generate();
+    auto classic_pre = Transaction::transfer(alice.public_key, bob.public_key, 5 * kDecimals, min_fee, 0, chain_id);
+    classic_pre.sign(alice);
+    auto raw_pre = classic_pre.to_bytes();
+    auto res_pre = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                           {{"tx", hex_encode(raw_pre.data(), raw_pre.size())}});
+    EXPECT_EQ(res_pre["status"].get<std::string>(), "soft");
+    auto bob_acct = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", bob.address()}});
+    EXPECT_EQ(std::stoull(bob_acct["balance"].get<std::string>()), 5 * kDecimals);
+    EXPECT_EQ(bob_acct["account_type"].get<std::string>(), "ed25519");
+
+    //    Pre-activation: tch1 -> tchq1 MUST be rejected!
+    auto fund_pre = Transaction::transfer(alice.public_key, vault1.account_id, 10 * kDecimals, min_fee, 1, chain_id);
+    fund_pre.sign(alice);
+    auto raw_fund_pre = fund_pre.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                         {{"tx", hex_encode(raw_fund_pre.data(), raw_fund_pre.size())}}),
+                 std::exception);
+
+    //    Pre-activation: tchq1 -> tch1 MUST be rejected!
+    auto spend_pre = Transaction::transfer(vault1.account_id, bob.public_key, 1 * kDecimals, min_fee, 0, chain_id);
+    spend_pre.sign_pq(vault1);
+    auto raw_spend_pre = spend_pre.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                         {{"tx", hex_encode(raw_spend_pre.data(), raw_spend_pre.size())}}),
+                 std::exception);
+
+    //    Direct consensus check: execute(..., pq_active=false) rejects both.
+    State s_check = State::apply_genesis({{alice.public_key, 50 * kDecimals}, {vault1.account_id, 50 * kDecimals}});
+    EXPECT_THROW(execute(s_check, {fund_pre}, chain_id, min_fee, seq.public_key, false), Error);
+    EXPECT_THROW(execute(s_check, {spend_pre}, chain_id, min_fee, seq.public_key, false), Error);
+
+    // 3) Mine blocks until height >= 5 (activation height).
+    auto head_now = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    uint64_t cur_h = head_now["height"].get<uint64_t>();
+    if (cur_h < 5) {
+        l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 5 - cur_h}});
+    }
+    auto head5 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_GE(head5["height"].get<uint64_t>(), 5u);
+    EXPECT_TRUE(head5["pq_active"].get<bool>());
+
+    // 4) Post-activation: classic tch1 -> tch1 STILL works identically.
+    auto classic_post = Transaction::transfer(alice.public_key, bob.public_key, 2 * kDecimals, min_fee, 1, chain_id);
+    classic_post.sign(alice);
+    auto raw_cpost = classic_post.to_bytes();
+    auto res_cpost = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                             {{"tx", hex_encode(raw_cpost.data(), raw_cpost.size())}});
+    EXPECT_EQ(res_cpost["status"].get<std::string>(), "soft");
+
+    // 5) Post-activation: tch1 -> tchq1 (fund Vault 1 with 20 TCH).
+    auto fund_v1 = Transaction::transfer(alice.public_key, vault1.account_id, 20 * kDecimals, min_fee, 2, chain_id);
+    fund_v1.sign(alice);
+    auto raw_fv1 = fund_v1.to_bytes();
+    auto res_fv1 = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                           {{"tx", hex_encode(raw_fv1.data(), raw_fv1.size())}});
+    EXPECT_EQ(res_fv1["status"].get<std::string>(), "soft");
+
+    auto v1_acct = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", vault1.address()}});
+    EXPECT_EQ(v1_acct["address"].get<std::string>(), vault1.address());
+    EXPECT_EQ(v1_acct["account_type"].get<std::string>(), "pq-mldsa44");
+    EXPECT_EQ(std::stoull(v1_acct["balance"].get<std::string>()), 20 * kDecimals);
+    EXPECT_EQ(v1_acct["nonce"].get<uint64_t>(), 0u);
+
+    // 6) Post-activation: tchq1 -> tch1 (Vault 1 sends 6 TCH to Bob using ML-DSA-44).
+    auto v1_to_bob = Transaction::transfer(vault1.account_id, bob.public_key, 6 * kDecimals, min_fee, 0, chain_id);
+    v1_to_bob.sign_pq(vault1);
+    auto raw_v1_bob = v1_to_bob.to_bytes();
+    auto res_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                              {{"tx", hex_encode(raw_v1_bob.data(), raw_v1_bob.size())}});
+    EXPECT_EQ(res_v1_bob["status"].get<std::string>(), "soft");
+
+    auto blk_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_getBlockByHeight",
+                              {{"height", res_v1_bob["block_height"].get<uint64_t>()}});
+    ASSERT_GE(blk_v1_bob["txs"].size(), 1u);
+    EXPECT_EQ(blk_v1_bob["txs"][0]["sender"].get<std::string>(), vault1.address());
+    EXPECT_EQ(blk_v1_bob["txs"][0]["receiver"].get<std::string>(), bob.address());
+    EXPECT_EQ(blk_v1_bob["txs"][0]["sig_scheme"].get<std::string>(), "ml-dsa-44");
+    EXPECT_TRUE(blk_v1_bob["txs"][0]["post_quantum"].get<bool>());
+
+    // 7) Post-activation: tchq1 -> tchq1 (Vault 1 sends 8 TCH to Vault 2 using ML-DSA-44).
+    auto v1_to_v2 = Transaction::transfer(vault1.account_id, vault2.account_id, 8 * kDecimals, min_fee, 1, chain_id);
+    v1_to_v2.sign_pq(vault1);
+    auto raw_v1_v2 = v1_to_v2.to_bytes();
+    auto res_v1_v2 = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                             {{"tx", hex_encode(raw_v1_v2.data(), raw_v1_v2.size())}});
+    EXPECT_EQ(res_v1_v2["status"].get<std::string>(), "soft");
+
+    // Verify final balances and nonces.
+    auto v1_final = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", vault1.address()}});
+    auto v2_final = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", vault2.address()}});
+    auto bob_final = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", bob.address()}});
+    EXPECT_EQ(std::stoull(v1_final["balance"].get<std::string>()), 6 * kDecimals - 2 * min_fee);
+    EXPECT_EQ(v1_final["nonce"].get<uint64_t>(), 2u);
+    EXPECT_EQ(std::stoull(v2_final["balance"].get<std::string>()), 8 * kDecimals);
+    EXPECT_EQ(v2_final["nonce"].get<uint64_t>(), 0u);
+    EXPECT_EQ(std::stoull(bob_final["balance"].get<std::string>()), 13 * kDecimals);
+
+    // 8) Tampered / forged ML-DSA-44 signature (1-bit flip) MUST be rejected by RPC and consensus!
+    auto forged = Transaction::transfer(vault1.account_id, bob.public_key, 1 * kDecimals, min_fee, 2, chain_id);
+    forged.sign_pq(vault1);
+    forged.pq_signature[17] ^= 0x01;
+    auto raw_forged = forged.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                         {{"tx", hex_encode(raw_forged.data(), raw_forged.size())}}),
+                 std::exception);
+
+    // Tampered amount after signing MUST also be rejected!
+    auto forged_amt = Transaction::transfer(vault1.account_id, bob.public_key, 1 * kDecimals, min_fee, 2, chain_id);
+    forged_amt.sign_pq(vault1);
+    forged_amt.amount = 2 * kDecimals;
+    auto raw_forged_amt = forged_amt.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
+                         {{"tx", hex_encode(raw_forged_amt.data(), raw_forged_amt.size())}}),
+                 std::exception);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}

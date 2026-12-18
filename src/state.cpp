@@ -223,6 +223,774 @@ Update apply_one(const State& state, const Transaction& tx) {
 
 }  // namespace
 
+
+const char* covenant_kind_str(CovenantKind k) {
+    switch (k) {
+        case CovenantKind::Inherit: return "inherit";
+        case CovenantKind::Clawback: return "clawback";
+        case CovenantKind::Multisig: return "multisig";
+        case CovenantKind::Htlc: return "htlc";
+    }
+    return "unknown";
+}
+
+namespace {
+
+bool is_system_key(const Pubkey& k) {
+    return k == kSystemDepositsKey || k == kSystemDefiKey;
+}
+
+bool valid_token_name(std::string_view s) {
+    if (s.empty() || s.size() > 32) return false;
+    if (s.front() == ' ' || s.back() == ' ') return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+bool valid_token_symbol(std::string_view s) {
+    if (s.empty() || s.size() > 12) return false;
+    for (unsigned char c : s) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+    }
+    return true;
+}
+
+void static_check_defi_payload(const Transaction& tx) {
+    if (!is_valid_defi_op(static_cast<uint8_t>(tx.defi_op))) throw Error("unknown defi op");
+    if (tx.defi_data.size() > kMaxDefiDataBytes) throw Error("defi payload too large");
+    Reader r(tx.defi_data);
+    switch (tx.defi_op) {
+        case DefiOp::CovInheritCreate: {
+            Pubkey ben = r.arr32();
+            uint64_t amount = r.u64();
+            uint64_t inact = r.u64();
+            if (is_system_key(ben)) throw Error("system key is not an account");
+            if (ben == tx.sender) throw Error("beneficiary cannot be the owner");
+            if (amount == 0) throw Error("vault amount must be positive");
+            if (inact == 0) throw Error("inactivity_blocks must be positive");
+            break;
+        }
+        case DefiOp::CovInheritPing: {
+            r.arr20();
+            r.u64();
+            break;
+        }
+        case DefiOp::CovInheritWithdraw: {
+            r.arr20();
+            uint64_t amount = r.u64();
+            if (amount == 0) throw Error("withdraw amount must be positive");
+            break;
+        }
+        case DefiOp::CovInheritClaim:
+        case DefiOp::CovClawbackFinalize:
+        case DefiOp::CovClawbackSweep:
+        case DefiOp::CovHtlcRefund: {
+            r.arr20();
+            break;
+        }
+        case DefiOp::CovClawbackCreate: {
+            Pubkey rec = r.arr32();
+            uint64_t amount = r.u64();
+            uint64_t delay = r.u64();
+            if (is_system_key(rec)) throw Error("system key is not an account");
+            if (rec == tx.sender) throw Error("recovery address cannot be the owner");
+            if (amount == 0) throw Error("vault amount must be positive");
+            if (delay == 0) throw Error("delay_blocks must be positive");
+            break;
+        }
+        case DefiOp::CovClawbackInitiate: {
+            r.arr20();
+            Pubkey dest = r.arr32();
+            uint64_t amount = r.u64();
+            if (is_system_key(dest)) throw Error("system key is not an account");
+            if (amount == 0) throw Error("withdraw amount must be positive");
+            break;
+        }
+        case DefiOp::CovMultisigCreate: {
+            r.u64();  // initial amount may be 0 or positive
+            uint8_t threshold = r.u8();
+            uint8_t n = r.u8();
+            if (n == 0 || n > kMaxMultisigSigners) throw Error("invalid multisig signer count");
+            if (threshold == 0 || threshold > n) throw Error("invalid multisig threshold");
+            std::set<Pubkey> uniq;
+            for (uint8_t i = 0; i < n; ++i) {
+                Pubkey s = r.arr32();
+                if (is_system_key(s)) throw Error("system key is not an account");
+                if (!uniq.insert(s).second) throw Error("duplicate multisig signer");
+            }
+            break;
+        }
+        case DefiOp::CovMultisigDeposit: {
+            r.arr20();
+            uint64_t amount = r.u64();
+            if (amount == 0) throw Error("deposit amount must be positive");
+            break;
+        }
+        case DefiOp::CovMultisigPropose: {
+            r.arr20();
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            if (is_system_key(recip)) throw Error("system key is not an account");
+            if (amount == 0) throw Error("proposal amount must be positive");
+            break;
+        }
+        case DefiOp::CovMultisigApprove: {
+            r.arr20();
+            uint64_t pid = r.u64();
+            if (pid == 0) throw Error("invalid proposal id");
+            break;
+        }
+        case DefiOp::CovHtlcCreate: {
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            r.arr32();  // hashlock
+            uint64_t timelock = r.u64();
+            if (is_system_key(recip)) throw Error("system key is not an account");
+            if (amount == 0) throw Error("htlc amount must be positive");
+            if (timelock == 0) throw Error("timelock_height must be positive");
+            break;
+        }
+        case DefiOp::CovHtlcClaim: {
+            r.arr20();
+            uint16_t plen = r.u16();
+            if (plen == 0 || plen > 128) throw Error("invalid preimage length");
+            r.bytes(plen);
+            break;
+        }
+        case DefiOp::TokenCreate: {
+            std::string name = r.str();
+            std::string symbol = r.str();
+            uint8_t decimals = r.u8();
+            uint64_t init_sup = r.u64();
+            uint64_t max_sup = r.u64();
+            uint8_t mintable = r.u8();
+            if (!valid_token_name(name)) throw Error("invalid token name");
+            if (!valid_token_symbol(symbol)) throw Error("invalid token symbol");
+            if (decimals > 8) throw Error("token decimals must be 0..8");
+            if (max_sup == 0) throw Error("token max_supply must be positive");
+            if (init_sup > max_sup) throw Error("initial_supply exceeds max_supply");
+            if (mintable != 0 && mintable != 1) throw Error("invalid mintable flag");
+            break;
+        }
+        case DefiOp::TokenTransfer:
+        case DefiOp::TokenMint: {
+            r.arr20();
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            if (is_system_key(recip)) throw Error("system key is not an account");
+            if (amount == 0) throw Error("token amount must be positive");
+            break;
+        }
+        case DefiOp::TokenBurn: {
+            r.arr20();
+            uint64_t amount = r.u64();
+            if (amount == 0) throw Error("burn amount must be positive");
+            break;
+        }
+        case DefiOp::DexCreatePool: {
+            r.arr20();
+            uint64_t tch_amt = r.u64();
+            uint64_t tok_amt = r.u64();
+            if (tch_amt == 0 || tok_amt == 0) throw Error("pool initial amounts must be positive");
+            break;
+        }
+        case DefiOp::DexAddLiquidity: {
+            r.arr20();
+            uint64_t tch_amt = r.u64();
+            uint64_t tok_amt = r.u64();
+            r.u64();  // min_lp_shares
+            if (tch_amt == 0 || tok_amt == 0) throw Error("liquidity amounts must be positive");
+            break;
+        }
+        case DefiOp::DexRemoveLiquidity: {
+            r.arr20();
+            uint64_t lp = r.u64();
+            r.u64();
+            r.u64();
+            if (lp == 0) throw Error("lp_shares must be positive");
+            break;
+        }
+        case DefiOp::DexSwap: {
+            r.arr20();
+            uint8_t dir = r.u8();
+            uint64_t amt_in = r.u64();
+            r.u64();  // min_out
+            if (dir > 1) throw Error("invalid swap direction");
+            if (amt_in == 0) throw Error("swap amount_in must be positive");
+            break;
+        }
+        default:
+            throw Error("unknown defi op");
+    }
+    if (!r.done()) throw Error("trailing bytes in defi payload");
+}
+
+DexSwapQuote compute_swap_quote(uint64_t reserve_in, uint64_t reserve_out, uint64_t amount_in) {
+    if (reserve_in == 0 || reserve_out == 0) throw Error("pool has zero reserves");
+    if (amount_in == 0) throw Error("swap amount_in must be positive");
+    if (reserve_in > UINT64_MAX - amount_in) throw Error("reserve overflow");
+    u128 in_with_fee = static_cast<u128>(amount_in) * (1000 - kDexFeeBps / 10);  // 997
+    u128 num = in_with_fee * static_cast<u128>(reserve_out);
+    u128 den = static_cast<u128>(reserve_in) * 1000 + in_with_fee;
+    u128 out_128 = num / den;
+    if (out_128 == 0 || out_128 >= reserve_out) throw Error("insufficient pool liquidity for swap");
+    uint64_t out = static_cast<uint64_t>(out_128);
+    u128 ideal_after_fee = (in_with_fee * static_cast<u128>(reserve_out)) / (static_cast<u128>(reserve_in) * 1000);
+    uint64_t impact_bps = 0;
+    if (ideal_after_fee > out_128) {
+        impact_bps = static_cast<uint64_t>(((ideal_after_fee - out_128) * 10000) / ideal_after_fee);
+    }
+    DexSwapQuote q;
+    q.amount_in = amount_in;
+    q.amount_out = out;
+    q.reserve_in = reserve_in;
+    q.reserve_out = reserve_out;
+    q.new_reserve_in = reserve_in + amount_in;
+    q.new_reserve_out = reserve_out - out;
+    q.fee_bps = kDexFeeBps;
+    q.price_impact_bps = impact_bps;
+    return q;
+}
+
+void set_token_bal(State& state, const Id20& ca, const Pubkey& owner, uint64_t val) {
+    auto key = std::make_pair(ca, owner);
+    if (val == 0) state.token_balances.erase(key);
+    else state.token_balances[key] = val;
+}
+
+void set_lp_bal(State& state, const Id20& pool_id, const Pubkey& owner, uint64_t val) {
+    auto key = std::make_pair(pool_id, owner);
+    if (val == 0) state.lp_balances.erase(key);
+    else state.lp_balances[key] = val;
+}
+
+void credit_tch(State& state, const Pubkey& addr, uint64_t amount) {
+    if (amount == 0) return;
+    Account a = state.account(addr);
+    if (a.balance > UINT64_MAX - amount) throw Error("balance overflow");
+    a.balance += amount;
+    state.accounts[addr] = a;
+}
+
+void save_acct(State& state, const Pubkey& addr, const Account& a) {
+    if (a.empty()) state.accounts.erase(addr);
+    else state.accounts[addr] = a;
+}
+
+void apply_defi_inplace(State& state, const Transaction& tx, uint64_t block_height) {
+    Hash tx_hash = tx.hash();
+    auto fail = [&](const std::string& reason) {
+        throw Error("transaction " + hex_encode(tx_hash) + " rejected: " + reason);
+    };
+    Account sender = state.account(tx.sender);
+    if (sender.nonce != tx.nonce) {
+        fail("bad nonce: have " + std::to_string(sender.nonce) + ", tx " + std::to_string(tx.nonce));
+    }
+    if (sender.balance < tx.fee) fail("insufficient TCH for the fee");
+
+    auto debit_sender = [&](uint64_t extra_tch) {
+        if (extra_tch > UINT64_MAX - tx.fee) fail("balance overflow");
+        uint64_t total = extra_tch + tx.fee;
+        if (sender.balance < total) fail("insufficient TCH balance");
+        sender.balance -= total;
+        sender.nonce += 1;
+        save_acct(state, tx.sender, sender);
+    };
+
+    Reader r(tx.defi_data);
+    switch (tx.defi_op) {
+        case DefiOp::CovInheritCreate: {
+            Pubkey ben = r.arr32();
+            uint64_t amount = r.u64();
+            uint64_t inact = r.u64();
+            Id20 vid = derive_id20("TACH.vault.v1", tx_hash.data(), tx_hash.size());
+            if (state.covenants.count(vid)) fail("vault id already exists");
+            debit_sender(amount);
+            Covenant c;
+            c.id = vid;
+            c.kind = CovenantKind::Inherit;
+            c.owner = tx.sender;
+            c.balance = amount;
+            c.created_height = block_height;
+            c.beneficiary = ben;
+            c.inactivity_blocks = inact;
+            c.last_active_height = block_height;
+            state.covenants.emplace(vid, std::move(c));
+            return;
+        }
+        case DefiOp::CovInheritPing: {
+            Id20 vid = r.arr20();
+            uint64_t dep = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Inherit) fail("inheritance vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.owner != tx.sender) fail("only vault owner can ping");
+            if (c.balance > UINT64_MAX - dep) fail("vault balance overflow");
+            debit_sender(dep);
+            c.balance += dep;
+            c.last_active_height = block_height;
+            return;
+        }
+        case DefiOp::CovInheritWithdraw: {
+            Id20 vid = r.arr20();
+            uint64_t amount = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Inherit) fail("inheritance vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.owner != tx.sender) fail("only vault owner can withdraw");
+            if (amount > c.balance) fail("insufficient vault balance");
+            debit_sender(0);
+            c.balance -= amount;
+            c.last_active_height = block_height;
+            if (c.balance == 0) c.closed = true;
+            credit_tch(state, tx.sender, amount);
+            return;
+        }
+        case DefiOp::CovInheritClaim: {
+            Id20 vid = r.arr20();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Inherit) fail("inheritance vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.beneficiary != tx.sender) fail("only beneficiary can claim");
+            if (c.last_active_height > UINT64_MAX - c.inactivity_blocks ||
+                block_height < c.last_active_height + c.inactivity_blocks) {
+                fail("inactivity window has not elapsed yet");
+            }
+            debit_sender(0);
+            uint64_t payout = c.balance;
+            c.balance = 0;
+            c.closed = true;
+            credit_tch(state, tx.sender, payout);
+            return;
+        }
+        case DefiOp::CovClawbackCreate: {
+            Pubkey rec = r.arr32();
+            uint64_t amount = r.u64();
+            uint64_t delay = r.u64();
+            Id20 vid = derive_id20("TACH.vault.v1", tx_hash.data(), tx_hash.size());
+            if (state.covenants.count(vid)) fail("vault id already exists");
+            debit_sender(amount);
+            Covenant c;
+            c.id = vid;
+            c.kind = CovenantKind::Clawback;
+            c.owner = tx.sender;
+            c.balance = amount;
+            c.created_height = block_height;
+            c.recovery_address = rec;
+            c.delay_blocks = delay;
+            state.covenants.emplace(vid, std::move(c));
+            return;
+        }
+        case DefiOp::CovClawbackInitiate: {
+            Id20 vid = r.arr20();
+            Pubkey dest = r.arr32();
+            uint64_t amount = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Clawback) fail("clawback vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.owner != tx.sender) fail("only vault owner can initiate withdrawal");
+            if (c.pending_spend) fail("withdrawal already pending");
+            if (amount > c.balance) fail("insufficient vault balance");
+            if (block_height > UINT64_MAX - c.delay_blocks) fail("unlock height overflow");
+            debit_sender(0);
+            c.pending_spend = true;
+            c.pending_destination = dest;
+            c.pending_amount = amount;
+            c.pending_unlock_height = block_height + c.delay_blocks;
+            return;
+        }
+        case DefiOp::CovClawbackFinalize: {
+            Id20 vid = r.arr20();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Clawback) fail("clawback vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (!c.pending_spend) fail("no pending withdrawal");
+            if (block_height < c.pending_unlock_height) fail("clawback delay has not elapsed yet");
+            debit_sender(0);
+            Pubkey dest = c.pending_destination;
+            uint64_t payout = c.pending_amount;
+            c.balance -= payout;
+            c.pending_spend = false;
+            c.pending_destination = {};
+            c.pending_amount = 0;
+            c.pending_unlock_height = 0;
+            if (c.balance == 0) c.closed = true;
+            credit_tch(state, dest, payout);
+            return;
+        }
+        case DefiOp::CovClawbackSweep: {
+            Id20 vid = r.arr20();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Clawback) fail("clawback vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.recovery_address != tx.sender) fail("only recovery address can clawback");
+            debit_sender(0);
+            uint64_t payout = c.balance;
+            c.balance = 0;
+            c.pending_spend = false;
+            c.pending_destination = {};
+            c.pending_amount = 0;
+            c.pending_unlock_height = 0;
+            c.closed = true;
+            credit_tch(state, c.recovery_address, payout);
+            return;
+        }
+        case DefiOp::CovMultisigCreate: {
+            uint64_t amount = r.u64();
+            uint8_t threshold = r.u8();
+            uint8_t n = r.u8();
+            std::vector<Pubkey> signers;
+            signers.reserve(n);
+            for (uint8_t i = 0; i < n; ++i) signers.push_back(r.arr32());
+            Id20 vid = derive_id20("TACH.vault.v1", tx_hash.data(), tx_hash.size());
+            if (state.covenants.count(vid)) fail("vault id already exists");
+            debit_sender(amount);
+            Covenant c;
+            c.id = vid;
+            c.kind = CovenantKind::Multisig;
+            c.owner = tx.sender;
+            c.balance = amount;
+            c.created_height = block_height;
+            c.threshold = threshold;
+            c.signers = std::move(signers);
+            c.next_proposal_id = 1;
+            state.covenants.emplace(vid, std::move(c));
+            return;
+        }
+        case DefiOp::CovMultisigDeposit: {
+            Id20 vid = r.arr20();
+            uint64_t amount = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Multisig) fail("multisig vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (c.balance > UINT64_MAX - amount) fail("vault balance overflow");
+            debit_sender(amount);
+            c.balance += amount;
+            return;
+        }
+        case DefiOp::CovMultisigPropose: {
+            Id20 vid = r.arr20();
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Multisig) fail("multisig vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (std::find(c.signers.begin(), c.signers.end(), tx.sender) == c.signers.end()) {
+                fail("sender is not a multisig signer");
+            }
+            if (amount > c.balance) fail("insufficient multisig balance");
+            debit_sender(0);
+            uint64_t pid = c.next_proposal_id++;
+            MultisigProposal p;
+            p.id = pid;
+            p.recipient = recip;
+            p.amount = amount;
+            p.approvals.insert(tx.sender);
+            if (p.approvals.size() >= c.threshold) {
+                p.executed = true;
+                c.balance -= amount;
+                credit_tch(state, recip, amount);
+            }
+            c.proposals.emplace(pid, std::move(p));
+            return;
+        }
+        case DefiOp::CovMultisigApprove: {
+            Id20 vid = r.arr20();
+            uint64_t pid = r.u64();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Multisig) fail("multisig vault not found");
+            auto& c = it->second;
+            if (c.closed) fail("vault is closed");
+            if (std::find(c.signers.begin(), c.signers.end(), tx.sender) == c.signers.end()) {
+                fail("sender is not a multisig signer");
+            }
+            auto pit = c.proposals.find(pid);
+            if (pit == c.proposals.end()) fail("multisig proposal not found");
+            auto& p = pit->second;
+            if (p.executed) fail("proposal already executed");
+            if (p.approvals.count(tx.sender)) fail("signer already approved this proposal");
+            bool will_exec = (p.approvals.size() + 1) >= c.threshold;
+            if (will_exec && p.amount > c.balance) fail("insufficient multisig balance");
+            debit_sender(0);
+            p.approvals.insert(tx.sender);
+            if (will_exec) {
+                p.executed = true;
+                c.balance -= p.amount;
+                credit_tch(state, p.recipient, p.amount);
+            }
+            return;
+        }
+        case DefiOp::CovHtlcCreate: {
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            Hash hashlock = r.arr32();
+            uint64_t timelock = r.u64();
+            if (timelock <= block_height) fail("timelock_height must be in the future");
+            Id20 vid = derive_id20("TACH.vault.v1", tx_hash.data(), tx_hash.size());
+            if (state.covenants.count(vid)) fail("vault id already exists");
+            debit_sender(amount);
+            Covenant c;
+            c.id = vid;
+            c.kind = CovenantKind::Htlc;
+            c.owner = tx.sender;
+            c.balance = amount;
+            c.created_height = block_height;
+            c.htlc_recipient = recip;
+            c.hashlock = hashlock;
+            c.timelock_height = timelock;
+            state.covenants.emplace(vid, std::move(c));
+            return;
+        }
+        case DefiOp::CovHtlcClaim: {
+            Id20 vid = r.arr20();
+            uint16_t plen = r.u16();
+            auto preimage = r.bytes(plen);
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Htlc) fail("htlc not found");
+            auto& c = it->second;
+            if (c.closed) fail("htlc already settled");
+            if (c.htlc_recipient != tx.sender) fail("only htlc recipient can claim");
+            if (sha256(preimage) != c.hashlock) fail("invalid htlc preimage");
+            debit_sender(0);
+            uint64_t payout = c.balance;
+            c.balance = 0;
+            c.closed = true;
+            credit_tch(state, tx.sender, payout);
+            return;
+        }
+        case DefiOp::CovHtlcRefund: {
+            Id20 vid = r.arr20();
+            auto it = state.covenants.find(vid);
+            if (it == state.covenants.end() || it->second.kind != CovenantKind::Htlc) fail("htlc not found");
+            auto& c = it->second;
+            if (c.closed) fail("htlc already settled");
+            if (c.owner != tx.sender) fail("only htlc sender can refund");
+            if (block_height < c.timelock_height) fail("htlc timelock has not expired yet");
+            debit_sender(0);
+            uint64_t payout = c.balance;
+            c.balance = 0;
+            c.closed = true;
+            credit_tch(state, tx.sender, payout);
+            return;
+        }
+        case DefiOp::TokenCreate: {
+            std::string name = r.str();
+            std::string symbol = r.str();
+            uint8_t decimals = r.u8();
+            uint64_t init_sup = r.u64();
+            uint64_t max_sup = r.u64();
+            bool mintable = r.u8() == 1;
+            Id20 ca = derive_id20("TACH.token.v1", tx_hash.data(), tx_hash.size());
+            if (state.tokens.count(ca)) fail("token CA already exists");
+            if (state.tch_burned > UINT64_MAX - kTokenCreateBurnBase) fail("burned supply overflow");
+            debit_sender(kTokenCreateBurnBase);
+            state.tch_burned += kTokenCreateBurnBase;
+            Token tok;
+            tok.ca = ca;
+            tok.name = std::move(name);
+            tok.symbol = std::move(symbol);
+            tok.decimals = decimals;
+            tok.creator = tx.sender;
+            tok.total_supply = init_sup;
+            tok.max_supply = max_sup;
+            tok.mintable = mintable;
+            tok.created_height = block_height;
+            state.tokens.emplace(ca, std::move(tok));
+            if (init_sup > 0) set_token_bal(state, ca, tx.sender, init_sup);
+            return;
+        }
+        case DefiOp::TokenTransfer: {
+            Id20 ca = r.arr20();
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            if (!state.tokens.count(ca)) fail("token not found");
+            uint64_t sbal = state.token_balance(ca, tx.sender);
+            if (sbal < amount) fail("insufficient token balance");
+            debit_sender(0);
+            if (tx.sender != recip) {
+                uint64_t rbal = state.token_balance(ca, recip);
+                if (rbal > UINT64_MAX - amount) fail("token balance overflow");
+                set_token_bal(state, ca, tx.sender, sbal - amount);
+                set_token_bal(state, ca, recip, rbal + amount);
+            }
+            return;
+        }
+        case DefiOp::TokenMint: {
+            Id20 ca = r.arr20();
+            Pubkey recip = r.arr32();
+            uint64_t amount = r.u64();
+            auto it = state.tokens.find(ca);
+            if (it == state.tokens.end()) fail("token not found");
+            auto& tok = it->second;
+            if (!tok.mintable) fail("token is not mintable");
+            if (tok.creator != tx.sender) fail("only token creator can mint");
+            if (tok.total_supply > UINT64_MAX - amount || tok.total_supply + amount > tok.max_supply) {
+                fail("mint exceeds token max_supply");
+            }
+            uint64_t rbal = state.token_balance(ca, recip);
+            if (rbal > UINT64_MAX - amount) fail("token balance overflow");
+            debit_sender(0);
+            tok.total_supply += amount;
+            set_token_bal(state, ca, recip, rbal + amount);
+            return;
+        }
+        case DefiOp::TokenBurn: {
+            Id20 ca = r.arr20();
+            uint64_t amount = r.u64();
+            auto it = state.tokens.find(ca);
+            if (it == state.tokens.end()) fail("token not found");
+            uint64_t sbal = state.token_balance(ca, tx.sender);
+            if (sbal < amount) fail("insufficient token balance");
+            debit_sender(0);
+            it->second.total_supply -= amount;
+            set_token_bal(state, ca, tx.sender, sbal - amount);
+            return;
+        }
+        case DefiOp::DexCreatePool: {
+            Id20 ca = r.arr20();
+            uint64_t tch_amt = r.u64();
+            uint64_t tok_amt = r.u64();
+            if (!state.tokens.count(ca)) fail("token not found");
+            if (state.dex_pools.count(ca)) fail("dex pool already exists for token");
+            uint64_t sbal = state.token_balance(ca, tx.sender);
+            if (sbal < tok_amt) fail("insufficient token balance");
+            uint64_t init_lp = isqrt_u128(static_cast<u128>(tch_amt) * static_cast<u128>(tok_amt));
+            if (init_lp <= kDexMinLiquidity) fail("initial liquidity below minimum");
+            debit_sender(tch_amt);
+            set_token_bal(state, ca, tx.sender, sbal - tok_amt);
+            Id20 pid = derive_id20("TACH.pool.v1", ca.data(), ca.size());
+            DexPool pool;
+            pool.pool_id = pid;
+            pool.token_ca = ca;
+            pool.tch_reserve = tch_amt;
+            pool.token_reserve = tok_amt;
+            pool.total_lp_shares = init_lp;
+            pool.created_height = block_height;
+            state.dex_pools.emplace(ca, pool);
+            set_lp_bal(state, pid, tx.sender, init_lp - kDexMinLiquidity);
+            return;
+        }
+        case DefiOp::DexAddLiquidity: {
+            Id20 ca = r.arr20();
+            uint64_t tch_amt = r.u64();
+            uint64_t tok_amt = r.u64();
+            uint64_t min_lp = r.u64();
+            auto it = state.dex_pools.find(ca);
+            if (it == state.dex_pools.end()) fail("dex pool not found");
+            auto& pool = it->second;
+            u128 lp_tch = (static_cast<u128>(tch_amt) * pool.total_lp_shares) / pool.tch_reserve;
+            u128 lp_tok = (static_cast<u128>(tok_amt) * pool.total_lp_shares) / pool.token_reserve;
+            u128 lp_128 = std::min(lp_tch, lp_tok);
+            if (lp_128 == 0 || lp_128 > UINT64_MAX) fail("insufficient liquidity minted");
+            uint64_t lp_minted = static_cast<uint64_t>(lp_128);
+            if (lp_minted < min_lp) fail("slippage: lp shares below min_lp_shares");
+            if (pool.total_lp_shares > UINT64_MAX - lp_minted) fail("lp supply overflow");
+            // Ceil-round exact required deposits so existing LPs are never diluted.
+            uint64_t tch_used = static_cast<uint64_t>(
+                (static_cast<u128>(lp_minted) * pool.tch_reserve + pool.total_lp_shares - 1) / pool.total_lp_shares);
+            uint64_t tok_used = static_cast<uint64_t>(
+                (static_cast<u128>(lp_minted) * pool.token_reserve + pool.total_lp_shares - 1) / pool.total_lp_shares);
+            if (tch_used > tch_amt || tok_used > tok_amt) fail("liquidity ratio overflow");
+            if (pool.tch_reserve > UINT64_MAX - tch_used || pool.token_reserve > UINT64_MAX - tok_used) {
+                fail("pool reserve overflow");
+            }
+            uint64_t sbal = state.token_balance(ca, tx.sender);
+            if (sbal < tok_used) fail("insufficient token balance");
+            uint64_t cur_lp = state.lp_balance(pool.pool_id, tx.sender);
+            if (cur_lp > UINT64_MAX - lp_minted) fail("lp balance overflow");
+            debit_sender(tch_used);
+            set_token_bal(state, ca, tx.sender, sbal - tok_used);
+            pool.tch_reserve += tch_used;
+            pool.token_reserve += tok_used;
+            pool.total_lp_shares += lp_minted;
+            set_lp_bal(state, pool.pool_id, tx.sender, cur_lp + lp_minted);
+            return;
+        }
+        case DefiOp::DexRemoveLiquidity: {
+            Id20 ca = r.arr20();
+            uint64_t lp_shares = r.u64();
+            uint64_t min_tch = r.u64();
+            uint64_t min_tok = r.u64();
+            auto it = state.dex_pools.find(ca);
+            if (it == state.dex_pools.end()) fail("dex pool not found");
+            auto& pool = it->second;
+            uint64_t cur_lp = state.lp_balance(pool.pool_id, tx.sender);
+            if (cur_lp < lp_shares) fail("insufficient lp shares");
+            uint64_t tch_out = static_cast<uint64_t>((static_cast<u128>(lp_shares) * pool.tch_reserve) / pool.total_lp_shares);
+            uint64_t tok_out = static_cast<uint64_t>((static_cast<u128>(lp_shares) * pool.token_reserve) / pool.total_lp_shares);
+            if (tch_out < min_tch) fail("slippage: tch_out below min_tch_out");
+            if (tok_out < min_tok) fail("slippage: token_out below min_token_out");
+            if (tch_out == 0 && tok_out == 0) fail("zero liquidity output");
+            uint64_t sbal = state.token_balance(ca, tx.sender);
+            if (sbal > UINT64_MAX - tok_out) fail("token balance overflow");
+            debit_sender(0);
+            pool.tch_reserve -= tch_out;
+            pool.token_reserve -= tok_out;
+            pool.total_lp_shares -= lp_shares;
+            set_lp_bal(state, pool.pool_id, tx.sender, cur_lp - lp_shares);
+            credit_tch(state, tx.sender, tch_out);
+            set_token_bal(state, ca, tx.sender, sbal + tok_out);
+            return;
+        }
+        case DefiOp::DexSwap: {
+            Id20 ca = r.arr20();
+            uint8_t dir = r.u8();
+            uint64_t amt_in = r.u64();
+            uint64_t min_out = r.u64();
+            auto it = state.dex_pools.find(ca);
+            if (it == state.dex_pools.end()) fail("dex pool not found");
+            auto& pool = it->second;
+            if (dir == 0) {
+                // TCH -> Token
+                DexSwapQuote q;
+                try {
+                    q = compute_swap_quote(pool.tch_reserve, pool.token_reserve, amt_in);
+                } catch (const Error& e) {
+                    fail(e.what());
+                }
+                if (q.amount_out < min_out) fail("slippage: amount_out below min_amount_out");
+                uint64_t sbal = state.token_balance(ca, tx.sender);
+                if (sbal > UINT64_MAX - q.amount_out) fail("token balance overflow");
+                debit_sender(amt_in);
+                pool.tch_reserve = q.new_reserve_in;
+                pool.token_reserve = q.new_reserve_out;
+                set_token_bal(state, ca, tx.sender, sbal + q.amount_out);
+            } else {
+                // Token -> TCH
+                uint64_t sbal = state.token_balance(ca, tx.sender);
+                if (sbal < amt_in) fail("insufficient token balance");
+                DexSwapQuote q;
+                try {
+                    q = compute_swap_quote(pool.token_reserve, pool.tch_reserve, amt_in);
+                } catch (const Error& e) {
+                    fail(e.what());
+                }
+                if (q.amount_out < min_out) fail("slippage: amount_out below min_amount_out");
+                debit_sender(0);
+                set_token_bal(state, ca, tx.sender, sbal - amt_in);
+                pool.token_reserve = q.new_reserve_in;
+                pool.tch_reserve = q.new_reserve_out;
+                credit_tch(state, tx.sender, q.amount_out);
+            }
+            return;
+        }
+        default:
+            fail("unknown defi op");
+    }
+}
+
+}  // namespace
+
 Hash account_leaf(const Pubkey& addr, uint64_t balance, uint64_t xsat, uint64_t nonce) {
     uint8_t buf[12 + 32 + 24];
     std::memcpy(buf, "TACH.leaf.v2", 12);
@@ -252,11 +1020,92 @@ Hash deposits_leaf(const std::set<Hash>& deposits, uint64_t tch_minted) {
     return sha256(leaf, sizeof(leaf));
 }
 
+
+Hash defi_leaf(const State& state) {
+    std::vector<uint8_t> buf;
+    const char prefix[] = "TACH.defi.v1";
+    buf.insert(buf.end(), prefix, prefix + 12);
+    append_u64(buf, state.tch_burned);
+    append_u64(buf, state.covenants.size());
+    for (const auto& [id, c] : state.covenants) {
+        buf.insert(buf.end(), id.begin(), id.end());
+        buf.push_back(static_cast<uint8_t>(c.kind));
+        buf.insert(buf.end(), c.owner.begin(), c.owner.end());
+        append_u64(buf, c.balance);
+        append_u64(buf, c.created_height);
+        buf.push_back(c.closed ? 1 : 0);
+        buf.insert(buf.end(), c.beneficiary.begin(), c.beneficiary.end());
+        append_u64(buf, c.inactivity_blocks);
+        append_u64(buf, c.last_active_height);
+        buf.insert(buf.end(), c.recovery_address.begin(), c.recovery_address.end());
+        append_u64(buf, c.delay_blocks);
+        buf.push_back(c.pending_spend ? 1 : 0);
+        buf.insert(buf.end(), c.pending_destination.begin(), c.pending_destination.end());
+        append_u64(buf, c.pending_amount);
+        append_u64(buf, c.pending_unlock_height);
+        buf.push_back(c.threshold);
+        append_u16(buf, static_cast<uint16_t>(c.signers.size()));
+        for (const auto& s : c.signers) buf.insert(buf.end(), s.begin(), s.end());
+        append_u64(buf, c.next_proposal_id);
+        append_u64(buf, c.proposals.size());
+        for (const auto& [pid, p] : c.proposals) {
+            append_u64(buf, pid);
+            buf.insert(buf.end(), p.recipient.begin(), p.recipient.end());
+            append_u64(buf, p.amount);
+            buf.push_back(p.executed ? 1 : 0);
+            append_u16(buf, static_cast<uint16_t>(p.approvals.size()));
+            for (const auto& a : p.approvals) buf.insert(buf.end(), a.begin(), a.end());
+        }
+        buf.insert(buf.end(), c.htlc_recipient.begin(), c.htlc_recipient.end());
+        buf.insert(buf.end(), c.hashlock.begin(), c.hashlock.end());
+        append_u64(buf, c.timelock_height);
+    }
+    append_u64(buf, state.tokens.size());
+    for (const auto& [ca, t] : state.tokens) {
+        buf.insert(buf.end(), ca.begin(), ca.end());
+        append_str(buf, t.name);
+        append_str(buf, t.symbol);
+        buf.push_back(t.decimals);
+        buf.insert(buf.end(), t.creator.begin(), t.creator.end());
+        append_u64(buf, t.total_supply);
+        append_u64(buf, t.max_supply);
+        buf.push_back(t.mintable ? 1 : 0);
+        append_u64(buf, t.created_height);
+    }
+    append_u64(buf, state.token_balances.size());
+    for (const auto& [k, bal] : state.token_balances) {
+        buf.insert(buf.end(), k.first.begin(), k.first.end());
+        buf.insert(buf.end(), k.second.begin(), k.second.end());
+        append_u64(buf, bal);
+    }
+    append_u64(buf, state.dex_pools.size());
+    for (const auto& [ca, p] : state.dex_pools) {
+        buf.insert(buf.end(), p.pool_id.begin(), p.pool_id.end());
+        buf.insert(buf.end(), ca.begin(), ca.end());
+        append_u64(buf, p.tch_reserve);
+        append_u64(buf, p.token_reserve);
+        append_u64(buf, p.total_lp_shares);
+        append_u64(buf, p.created_height);
+    }
+    append_u64(buf, state.lp_balances.size());
+    for (const auto& [k, bal] : state.lp_balances) {
+        buf.insert(buf.end(), k.first.begin(), k.first.end());
+        buf.insert(buf.end(), k.second.begin(), k.second.end());
+        append_u64(buf, bal);
+    }
+    Hash inner = sha256(buf);
+    uint8_t leaf[15 + 32 + 32];
+    std::memcpy(leaf, "TACH.sysleaf.v1", 15);
+    std::memcpy(leaf + 15, kSystemDefiKey.data(), 32);
+    std::memcpy(leaf + 47, inner.data(), 32);
+    return sha256(leaf, sizeof(leaf));
+}
+
 bool MerkleProof::verify() const {
     // The synthetic deposits key is not an account. Its leaf is the deposit
     // commitment already stored in `leaf`; the sibling path binds that leaf
     // to the root. An empty user account is the default empty leaf.
-    Hash expected = address == kSystemDepositsKey ? leaf
+    Hash expected = (address == kSystemDepositsKey || address == kSystemDefiKey) ? leaf
                     : (balance == 0 && xsat == 0 && nonce == 0) ? defaults()[kDepth]
                                                                : account_leaf(address, balance, xsat, nonce);
     if (leaf != expected) return false;
@@ -281,6 +1130,25 @@ Account State::account(const Pubkey& addr) const {
     auto it = accounts.find(addr);
     return it == accounts.end() ? Account{} : it->second;
 }
+bool State::has_defi_state() const {
+    return tch_burned != 0 || !covenants.empty() || !tokens.empty() || !token_balances.empty() ||
+           !dex_pools.empty() || !lp_balances.empty();
+}
+uint64_t State::token_balance(const Id20& token_ca, const Pubkey& owner) const {
+    auto it = token_balances.find({token_ca, owner});
+    return it == token_balances.end() ? 0 : it->second;
+}
+uint64_t State::lp_balance(const Id20& pool_id, const Pubkey& owner) const {
+    auto it = lp_balances.find({pool_id, owner});
+    return it == lp_balances.end() ? 0 : it->second;
+}
+DexSwapQuote State::quote_dex_swap(const Id20& token_ca, uint8_t direction, uint64_t amount_in) const {
+    auto it = dex_pools.find(token_ca);
+    if (it == dex_pools.end()) throw Error("dex pool not found");
+    if (direction == 0) return compute_swap_quote(it->second.tch_reserve, it->second.token_reserve, amount_in);
+    if (direction == 1) return compute_swap_quote(it->second.token_reserve, it->second.tch_reserve, amount_in);
+    throw Error("invalid swap direction");
+}
 std::map<Pubkey, Hash> State::leaves() const {
     std::map<Pubkey, Hash> leaves;
     for (const auto& [addr, acct] : accounts) {
@@ -288,6 +1156,9 @@ std::map<Pubkey, Hash> State::leaves() const {
         leaves.emplace(addr, account_leaf(addr, acct.balance, acct.xsat, acct.nonce));
     }
     leaves.emplace(kSystemDepositsKey, deposits_leaf(deposits, tch_minted));
+    if (has_defi_state()) {
+        leaves.emplace(kSystemDefiKey, defi_leaf(*this));
+    }
     return leaves;
 }
 Hash State::root() const {
@@ -334,10 +1205,11 @@ bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const Batch
 }
 
 void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
-                  bool pq_active) {
+                  bool pq_active, bool defi_active) {
     if (tx.chain_id != chain_id) throw Error("wrong chain");
     if (!pq_active && tx.is_pq()) throw Error("post-quantum transactions are not active yet");
-    if (tx.sender == kSystemDepositsKey || tx.receiver == kSystemDepositsKey) throw Error("system key is not an account");
+    if (!defi_active && tx.is_defi()) throw Error("native covenants, tokens, and DEX are not active yet");
+    if (is_system_key(tx.sender) || is_system_key(tx.receiver)) throw Error("system key is not an account");
     try {
         tx.verify_signature();
     } catch (const Error& e) {
@@ -361,21 +1233,26 @@ void static_check(const Transaction& tx, const std::string& chain_id, uint64_t m
         if (tx.amount == 0) throw Error("withdraw amount is zero");
         if (tx.btc_address.size() < 10 || tx.btc_address.size() > 128) throw Error("bad settlement address");
         if (tx.receiver != tx.sender) throw Error("withdraw receiver must be the sender");
-    } else {
+    } else if (tx.kind == TxKind::Deposit) {
         if (tx.sender != federation) throw Error("deposit is not signed by the federation key");
         if (tx.fee != 0) throw Error("deposit fee must be zero");
         if (!tx.btc_txid) throw Error("deposit missing settlement txid");
         if (tx.amount == 0) throw Error("deposit amount is zero");
+    } else if (tx.kind == TxKind::Defi) {
+        if (tx.fee < min_fee) throw Error("fee below minimum");
+        static_check_defi_payload(tx);
+    } else {
+        throw Error("unknown tx kind");
     }
 }
 
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active) {
+                  const Pubkey& federation, bool pq_active, bool defi_active) {
     Schedule out;
     std::vector<Transaction> pending;
     for (auto& tx : txs) {
         try {
-            static_check(tx, chain_id, min_fee, federation, pq_active);
+            static_check(tx, chain_id, min_fee, federation, pq_active, defi_active);
             pending.push_back(std::move(tx));
         } catch (const Error& e) {
             out.rejected.emplace_back(std::move(tx), e.what());
@@ -408,16 +1285,21 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
         std::vector<Transaction> wave;
         std::vector<Transaction> later;
         std::vector<Hash> later_hashes;
+        bool wave_has_defi = false;
         for (size_t i = 0; i < remaining.size(); ++i) {
             auto& tx = remaining[i];
             uint64_t expect = projected.count(tx.sender) ? projected[tx.sender] : state.account(tx.sender).nonce;
-            bool free = true;
-            for (const auto& a : tx.locks) {
-                if (locked.count(a)) free = false;
+            bool free = !wave_has_defi;
+            if (tx.is_defi() && !wave.empty()) free = false;
+            if (free) {
+                for (const auto& a : tx.locks) {
+                    if (locked.count(a)) free = false;
+                }
             }
             if (tx.nonce == expect && free) {
                 locked.insert(tx.locks.begin(), tx.locks.end());
                 projected[tx.sender] = tx.nonce + 1;
+                if (tx.is_defi()) wave_has_defi = true;
                 wave.push_back(std::move(tx));
             } else {
                 later.push_back(std::move(tx));
@@ -436,8 +1318,9 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
 }
 
 ExecResult execute(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
-                   uint64_t min_fee, const Pubkey& federation, bool pq_active) {
-    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active);
+                   uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
+                   uint64_t block_height) {
+    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active, defi_active);
     if (!sched.rejected.empty() || !sched.deferred.empty()) throw Error("block is not in canonical schedule order");
     std::vector<Transaction> flat;
     for (const auto& wave : sched.waves) flat.insert(flat.end(), wave.begin(), wave.end());
@@ -447,6 +1330,10 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
     }
     State state = input;
     for (const auto& wave : sched.waves) {
+        if (wave.size() == 1 && wave[0].is_defi()) {
+            apply_defi_inplace(state, wave[0], block_height);
+            continue;
+        }
         std::vector<Update> updates;
         updates.reserve(wave.size());
         if (wave.size() < 2) {
@@ -483,11 +1370,17 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
 }
 
 ExecResult execute_sequential(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
-                              uint64_t min_fee, const Pubkey& federation, bool pq_active) {
+                              uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
+                              uint64_t block_height) {
     State state = input;
     uint32_t applied = 0;
     for (const auto& tx : txs) {
-        static_check(tx, chain_id, min_fee, federation, pq_active);
+        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active);
+        if (tx.is_defi()) {
+            apply_defi_inplace(state, tx, block_height);
+            ++applied;
+            continue;
+        }
         auto up = apply_one(state, tx);
         for (auto& [addr, acct] : up.accounts) {
             if (acct.empty()) state.accounts.erase(addr);
@@ -527,10 +1420,11 @@ uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, co
 }
 
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
-                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active) {
+                            uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active,
+                            bool defi_active, uint64_t block_height) {
     PreparedBlock prepared;
     while (true) {
-        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active);
+        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active);
         for (auto& [tx, reason] : sched.rejected) prepared.rejected.emplace_back(tx.hash(), reason);
         std::vector<Transaction> flat;
         for (const auto& wave : sched.waves) {
@@ -541,7 +1435,7 @@ PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, c
             if (flat.size() == max_txs) break;
         }
         try {
-            auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active);
+            auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active, defi_active, block_height);
             std::set<Hash> included;
             for (const auto& tx : flat) included.insert(tx.hash());
             for (auto& tx : sched.deferred)

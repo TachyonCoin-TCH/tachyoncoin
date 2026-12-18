@@ -20,6 +20,14 @@ inline constexpr uint64_t kFork1Height = 6048;
 // Post-quantum (NIST FIPS 204 ML-DSA-44, tchq1...) consensus activation height on mainnet.
 // Before this height, PQ transactions and tchq1... addresses are rejected by consensus.
 inline constexpr uint64_t kPqActivationHeight = 12300;
+// Native covenants, native tokens (tcht1...), and built-in constant-product DEX (tchp1...) activation height.
+// Before this height, TACH.tx.v4 transactions are rejected by consensus.
+inline constexpr uint64_t kDefiActivationHeight = 13000;
+inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
+inline constexpr uint64_t kDexMinLiquidity = 1000;
+inline constexpr uint64_t kDexFeeBps = 30;
+inline constexpr size_t kMaxMultisigSigners = 10;
+inline constexpr size_t kMaxDefiDataBytes = 4096;
 inline constexpr uint64_t kMaxReorgDepth = 100;     // refuse reorgs deeper than this once synced (H-3/H-4)
 
 inline constexpr uint64_t kTargetSpacingSecs = 600;
@@ -57,7 +65,35 @@ Hash block_work(uint32_t bits);
 Hash add_work(const Hash& a, const Hash& b);
 std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits);
 
-enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3 };
+enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3, Defi = 4 };
+enum class DefiOp : uint8_t {
+    None = 0,
+    CovInheritCreate = 1,
+    CovInheritPing = 2,
+    CovInheritWithdraw = 3,
+    CovInheritClaim = 4,
+    CovClawbackCreate = 10,
+    CovClawbackInitiate = 11,
+    CovClawbackFinalize = 12,
+    CovClawbackSweep = 13,
+    CovMultisigCreate = 20,
+    CovMultisigDeposit = 21,
+    CovMultisigPropose = 22,
+    CovMultisigApprove = 23,
+    CovHtlcCreate = 30,
+    CovHtlcClaim = 31,
+    CovHtlcRefund = 32,
+    TokenCreate = 40,
+    TokenTransfer = 41,
+    TokenMint = 42,
+    TokenBurn = 43,
+    DexCreatePool = 50,
+    DexAddLiquidity = 51,
+    DexRemoveLiquidity = 52,
+    DexSwap = 53,
+};
+const char* defi_op_str(DefiOp op);
+bool is_valid_defi_op(uint8_t op);
 enum class SigScheme : uint8_t { Ed25519 = 0, MlDsa44 = 1 };
 const char* sig_scheme_str(SigScheme s);
 const char* kind_str(TxKind k);
@@ -78,6 +114,8 @@ struct Transaction {
     SigScheme sig_scheme = SigScheme::Ed25519;
     std::vector<uint8_t> pq_pubkey;
     std::vector<uint8_t> pq_signature;
+    DefiOp defi_op = DefiOp::None;
+    std::vector<uint8_t> defi_data;
 
     static Transaction transfer(Pubkey sender, Pubkey receiver, uint64_t amount, uint64_t fee, uint64_t nonce,
                                 std::string chain_id);
@@ -85,10 +123,61 @@ struct Transaction {
                                 std::string btc_address);
     static Transaction deposit(Pubkey federation, Pubkey receiver, uint64_t amount, uint64_t nonce, std::string chain_id,
                                Hash btc_txid);
+    // Phase 1: Native Covenants (TACH.tx.v4)
+    static Transaction cov_inherit_create(Pubkey owner, Pubkey beneficiary, uint64_t amount, uint64_t inactivity_blocks,
+                                          uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction cov_inherit_ping(Pubkey owner, Id20 vault_id, uint64_t deposit_amount, uint64_t fee,
+                                        uint64_t nonce, std::string chain_id);
+    static Transaction cov_inherit_withdraw(Pubkey owner, Id20 vault_id, uint64_t amount, uint64_t fee,
+                                            uint64_t nonce, std::string chain_id);
+    static Transaction cov_inherit_claim(Pubkey beneficiary, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                         std::string chain_id);
+    static Transaction cov_clawback_create(Pubkey owner, Pubkey recovery_address, uint64_t amount,
+                                           uint64_t delay_blocks, uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction cov_clawback_initiate(Pubkey owner, Id20 vault_id, Pubkey destination, uint64_t amount,
+                                             uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction cov_clawback_finalize(Pubkey caller, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                             std::string chain_id);
+    static Transaction cov_clawback_sweep(Pubkey recovery_address, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                          std::string chain_id);
+    static Transaction cov_multisig_create(Pubkey creator, uint64_t amount, uint8_t threshold,
+                                           std::vector<Pubkey> signers, uint64_t fee, uint64_t nonce,
+                                           std::string chain_id);
+    static Transaction cov_multisig_deposit(Pubkey sender, Id20 vault_id, uint64_t amount, uint64_t fee,
+                                            uint64_t nonce, std::string chain_id);
+    static Transaction cov_multisig_propose(Pubkey signer, Id20 vault_id, Pubkey recipient, uint64_t amount,
+                                            uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction cov_multisig_approve(Pubkey signer, Id20 vault_id, uint64_t proposal_id, uint64_t fee,
+                                            uint64_t nonce, std::string chain_id);
+    static Transaction cov_htlc_create(Pubkey sender, Pubkey recipient, uint64_t amount, Hash hashlock,
+                                       uint64_t timelock_height, uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction cov_htlc_claim(Pubkey recipient, Id20 vault_id, std::vector<uint8_t> preimage, uint64_t fee,
+                                      uint64_t nonce, std::string chain_id);
+    static Transaction cov_htlc_refund(Pubkey sender, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                       std::string chain_id);
+    // Phase 2: Native Tokens (tcht1...) & Built-in Constant-Product DEX (tchp1...)
+    static Transaction token_create(Pubkey creator, std::string name, std::string symbol, uint8_t decimals,
+                                    uint64_t initial_supply, uint64_t max_supply, bool mintable, uint64_t fee,
+                                    uint64_t nonce, std::string chain_id);
+    static Transaction token_transfer(Pubkey sender, Id20 token_ca, Pubkey recipient, uint64_t amount, uint64_t fee,
+                                      uint64_t nonce, std::string chain_id);
+    static Transaction token_mint(Pubkey creator, Id20 token_ca, Pubkey recipient, uint64_t amount, uint64_t fee,
+                                  uint64_t nonce, std::string chain_id);
+    static Transaction token_burn(Pubkey holder, Id20 token_ca, uint64_t amount, uint64_t fee, uint64_t nonce,
+                                  std::string chain_id);
+    static Transaction dex_create_pool(Pubkey creator, Id20 token_ca, uint64_t tch_amount, uint64_t token_amount,
+                                       uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction dex_add_liquidity(Pubkey provider, Id20 token_ca, uint64_t tch_amount, uint64_t token_amount,
+                                         uint64_t min_lp_shares, uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction dex_remove_liquidity(Pubkey provider, Id20 token_ca, uint64_t lp_shares, uint64_t min_tch_out,
+                                            uint64_t min_token_out, uint64_t fee, uint64_t nonce, std::string chain_id);
+    static Transaction dex_swap(Pubkey trader, Id20 token_ca, uint8_t direction, uint64_t amount_in,
+                                uint64_t min_amount_out, uint64_t fee, uint64_t nonce, std::string chain_id);
     std::vector<Pubkey> required_locks() const;
     std::vector<uint8_t> signing_preimage() const;
     Hash hash() const;
     bool is_pq() const;
+    bool is_defi() const { return kind == TxKind::Defi; }
     void sign(const Keypair& key);
     void sign_pq(const PqKeypair& key);
     void verify_signature() const;

@@ -423,10 +423,11 @@ public:
 
     std::tuple<State, uint32_t, uint64_t> execute_coinbase(const Block& block) const {
         const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
+        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
         if (!pq_active && is_pq_account(block.miner)) {
             throw Error("post-quantum miner payout address is not active yet");
         }
-        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation, pq_active);
+        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation, pq_active, defi_active, block.height);
         uint64_t fees = 0;
         for (const auto& tx : block.txs) fees += tx.fee;
         State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
@@ -748,8 +749,10 @@ public:
         }
         if (mempool.size() >= kMaxMempool) return {AdmitCode::Rejected, hash, "mempool is full"};
         try {
-            const bool pq_active = (tip().height + 1) >= cfg.consensus.pq_activation_height;
-            static_check(tx, cfg.chain_id, min_fee, parsed.federation, pq_active);
+            const uint64_t next_h = tip().height + 1;
+            const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
+            const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
+            static_check(tx, cfg.chain_id, min_fee, parsed.federation, pq_active, defi_active);
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
@@ -800,8 +803,10 @@ public:
             received[m.tx.hash()] = m.received_ms;
             pool.push_back(m.tx);
         }
-        const bool pq_active = (tip().height + 1) >= cfg.consensus.pq_activation_height;
-        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot, pq_active);
+        const uint64_t next_h = tip().height + 1;
+        const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
+        const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
+        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot, pq_active, defi_active, next_h);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -1412,6 +1417,7 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.retarget_interval = getu("consensus", "retarget_interval", kRetargetInterval);
     cfg.consensus.fork1_height = getu("consensus", "fork1_height", kFork1Height);
     cfg.consensus.pq_activation_height = getu("consensus", "pq_activation_height", kPqActivationHeight);
+    cfg.consensus.defi_activation_height = getu("consensus", "defi_activation_height", kDefiActivationHeight);
     cfg.consensus.target_spacing_secs = getu("consensus", "target_spacing_secs", kTargetSpacingSecs);
     cfg.consensus.pow_limit_bits = static_cast<uint32_t>(getu("consensus", "pow_limit_bits", params.pow_limit_bits));
     if (!pow_set) cfg.consensus.pow_limit_bits = params.pow_limit_bits;
@@ -1538,7 +1544,7 @@ void require_admin_token(detail::Node& node, const nlohmann::json& params) {
 nlohmann::json full_block_json(detail::Node& node, const Block& block) {
     nlohmann::json txs = nlohmann::json::array();
     for (const auto& tx : block.txs) {
-        txs.push_back({{"hash", hex_encode(tx.hash())},
+        nlohmann::json tj = {{"hash", hex_encode(tx.hash())},
                        {"kind", kind_str(tx.kind)},
                        {"sender", encode_address(tx.sender)},
                        {"receiver", encode_address(tx.receiver)},
@@ -1546,7 +1552,9 @@ nlohmann::json full_block_json(detail::Node& node, const Block& block) {
                        {"fee", std::to_string(tx.fee)},
                        {"nonce", tx.nonce},
                        {"sig_scheme", sig_scheme_str(tx.sig_scheme)},
-                       {"post_quantum", tx.is_pq()}});
+                       {"post_quantum", tx.is_pq()}};
+        if (tx.is_defi()) tj["defi_op"] = defi_op_str(tx.defi_op);
+        txs.push_back(std::move(tj));
     }
     auto block_bytes = block.to_bytes();
     return {{"height", block.height},
@@ -1695,6 +1703,90 @@ nlohmann::json network_stats_json(const detail::Node& node, const Handle::Shared
     return r;
 }
 
+
+nlohmann::json covenant_json(const Covenant& c) {
+    nlohmann::json j = {
+        {"id", encode_vault_id(c.id)},
+        {"kind", covenant_kind_str(c.kind)},
+        {"owner", encode_address(c.owner)},
+        {"balance", std::to_string(c.balance)},
+        {"balance_tch", format_amount(c.balance)},
+        {"created_height", c.created_height},
+        {"closed", c.closed},
+    };
+    if (c.kind == CovenantKind::Inherit) {
+        j["beneficiary"] = encode_address(c.beneficiary);
+        j["inactivity_blocks"] = c.inactivity_blocks;
+        j["last_active_height"] = c.last_active_height;
+        j["claimable_height"] = c.last_active_height + c.inactivity_blocks;
+    } else if (c.kind == CovenantKind::Clawback) {
+        j["recovery_address"] = encode_address(c.recovery_address);
+        j["delay_blocks"] = c.delay_blocks;
+        j["pending_spend"] = c.pending_spend;
+        if (c.pending_spend) {
+            j["pending_destination"] = encode_address(c.pending_destination);
+            j["pending_amount"] = std::to_string(c.pending_amount);
+            j["pending_amount_tch"] = format_amount(c.pending_amount);
+            j["pending_unlock_height"] = c.pending_unlock_height;
+        }
+    } else if (c.kind == CovenantKind::Multisig) {
+        j["threshold"] = c.threshold;
+        nlohmann::json signers = nlohmann::json::array();
+        for (const auto& s : c.signers) signers.push_back(encode_address(s));
+        j["signers"] = std::move(signers);
+        j["next_proposal_id"] = c.next_proposal_id;
+        nlohmann::json props = nlohmann::json::array();
+        for (const auto& [pid, p] : c.proposals) {
+            nlohmann::json apps = nlohmann::json::array();
+            for (const auto& a : p.approvals) apps.push_back(encode_address(a));
+            props.push_back({{"id", p.id},
+                             {"recipient", encode_address(p.recipient)},
+                             {"amount", std::to_string(p.amount)},
+                             {"amount_tch", format_amount(p.amount)},
+                             {"approvals", std::move(apps)},
+                             {"approval_count", p.approvals.size()},
+                             {"executed", p.executed}});
+        }
+        j["proposals"] = std::move(props);
+    } else if (c.kind == CovenantKind::Htlc) {
+        j["recipient"] = encode_address(c.htlc_recipient);
+        j["hashlock"] = hex_encode(c.hashlock);
+        j["timelock_height"] = c.timelock_height;
+    }
+    return j;
+}
+
+nlohmann::json token_json(const Token& t) {
+    return {{"ca", encode_token_ca(t.ca)},
+            {"name", t.name},
+            {"symbol", t.symbol},
+            {"decimals", t.decimals},
+            {"creator", encode_address(t.creator)},
+            {"total_supply", std::to_string(t.total_supply)},
+            {"max_supply", std::to_string(t.max_supply)},
+            {"mintable", t.mintable},
+            {"created_height", t.created_height}};
+}
+
+nlohmann::json dex_pool_json(const DexPool& p, const State& state) {
+    nlohmann::json j = {
+        {"pool_id", encode_pool_id(p.pool_id)},
+        {"token_ca", encode_token_ca(p.token_ca)},
+        {"tch_reserve", std::to_string(p.tch_reserve)},
+        {"tch_reserve_tch", format_amount(p.tch_reserve)},
+        {"token_reserve", std::to_string(p.token_reserve)},
+        {"total_lp_shares", std::to_string(p.total_lp_shares)},
+        {"fee_bps", kDexFeeBps},
+        {"created_height", p.created_height},
+    };
+    if (auto it = state.tokens.find(p.token_ca); it != state.tokens.end()) {
+        j["token_symbol"] = it->second.symbol;
+        j["token_name"] = it->second.name;
+        j["token_decimals"] = it->second.decimals;
+    }
+    return j;
+}
+
 nlohmann::json pending_tx_json(const detail::Node& node, const Transaction& tx) {
     auto st = tx_status_json(node, tx.hash());
     st["kind"] = kind_str(tx.kind);
@@ -1705,6 +1797,7 @@ nlohmann::json pending_tx_json(const detail::Node& node, const Transaction& tx) 
     st["nonce"] = tx.nonce;
     st["sig_scheme"] = sig_scheme_str(tx.sig_scheme);
     st["post_quantum"] = tx.is_pq();
+    if (tx.is_defi()) st["defi_op"] = defi_op_str(tx.defi_op);
     return st;
 }
 
@@ -1750,12 +1843,16 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"finality_confirmations", node.cfg.finality_confirmations},
                       {"min_fee", std::to_string(node.min_fee)},
                       {"pq_activation_height", node.cfg.consensus.pq_activation_height},
-                      {"pq_active", tip.height >= node.cfg.consensus.pq_activation_height}};
+                      {"pq_active", tip.height >= node.cfg.consensus.pq_activation_height},
+                      {"defi_activation_height", node.cfg.consensus.defi_activation_height},
+                      {"defi_active", tip.height >= node.cfg.consensus.defi_activation_height}};
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
             result = {{"circulating", std::to_string(node.state.tch_minted)},
                       {"circulating_tch", format_amount(node.state.tch_minted)},
+                      {"burned", std::to_string(node.state.tch_burned)},
+                      {"burned_tch", format_amount(node.state.tch_burned)},
                       {"max", std::to_string(em.max_supply)},
                       {"max_tch", format_amount(em.max_supply)},
                       {"current_reward", std::to_string(em.subsidy_at(height))},
@@ -1864,7 +1961,7 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                 if (it != node.blocks.end()) {
                     const auto& b = it->second;
                     for (const auto& tx : b.txs) {
-                        arr.push_back({{"hash", hex_encode(tx.hash())},
+                        nlohmann::json tj = {{"hash", hex_encode(tx.hash())},
                                        {"kind", kind_str(tx.kind)},
                                        {"sender", encode_address(tx.sender)},
                                        {"receiver", encode_address(tx.receiver)},
@@ -1874,7 +1971,9 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                                        {"post_quantum", tx.is_pq()},
                                        {"height", b.height},
                                        {"block_hash", hex_encode(b.hash())},
-                                       {"timestamp_ms", b.timestamp_ms}});
+                                       {"timestamp_ms", b.timestamp_ms}};
+                        if (tx.is_defi()) tj["defi_op"] = defi_op_str(tx.defi_op);
+                        arr.push_back(std::move(tj));
                         if (arr.size() >= limit) break;
                     }
                 }
@@ -1922,6 +2021,107 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                 result = {{"hash", hex_encode(hash)}, {"status", pending ? "pending" : "unknown"}};
                 if (pending) result["label"] = "Received by node, not yet confirmed";
             }
+        } else if (method == "tachyoncoin_getCovenant") {
+            auto vid = decode_vault_id(arg(params, "id", 0).get<std::string>());
+            auto it = node.state.covenants.find(vid);
+            if (it == node.state.covenants.end()) throw Error("covenant not found");
+            result = covenant_json(it->second);
+        } else if (method == "tachyoncoin_listCovenants") {
+            auto addr_p = arg(params, "address", 0);
+            std::optional<Pubkey> filter;
+            if (!addr_p.is_null() && addr_p.is_string() && !addr_p.get<std::string>().empty()) {
+                filter = parse_account(addr_p.get<std::string>());
+            }
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [vid, c] : node.state.covenants) {
+                if (filter) {
+                    bool match = (c.owner == *filter) ||
+                                 (c.kind == CovenantKind::Inherit && c.beneficiary == *filter) ||
+                                 (c.kind == CovenantKind::Clawback &&
+                                  (c.recovery_address == *filter || (c.pending_spend && c.pending_destination == *filter))) ||
+                                 (c.kind == CovenantKind::Multisig &&
+                                  std::find(c.signers.begin(), c.signers.end(), *filter) != c.signers.end()) ||
+                                 (c.kind == CovenantKind::Htlc && c.htlc_recipient == *filter);
+                    if (!match) continue;
+                }
+                arr.push_back(covenant_json(c));
+            }
+            result = {{"count", arr.size()}, {"covenants", std::move(arr)}};
+        } else if (method == "tachyoncoin_getToken") {
+            auto ca_p = arg(params, "ca", 0);
+            if (ca_p.is_null()) ca_p = arg(params, "token_ca", 0);
+            auto ca = decode_token_ca(ca_p.get<std::string>());
+            auto it = node.state.tokens.find(ca);
+            if (it == node.state.tokens.end()) throw Error("token not found");
+            result = token_json(it->second);
+        } else if (method == "tachyoncoin_listTokens") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [ca, t] : node.state.tokens) arr.push_back(token_json(t));
+            result = {{"count", arr.size()}, {"tokens", std::move(arr)}};
+        } else if (method == "tachyoncoin_getTokenBalances") {
+            auto address = parse_account(arg(params, "address", 0).get<std::string>());
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [k, bal] : node.state.token_balances) {
+                if (k.second != address || bal == 0) continue;
+                nlohmann::json row = {{"ca", encode_token_ca(k.first)}, {"balance", std::to_string(bal)}};
+                if (auto tit = node.state.tokens.find(k.first); tit != node.state.tokens.end()) {
+                    row["symbol"] = tit->second.symbol;
+                    row["name"] = tit->second.name;
+                    row["decimals"] = tit->second.decimals;
+                }
+                arr.push_back(std::move(row));
+            }
+            result = {{"address", encode_address(address)}, {"count", arr.size()}, {"balances", std::move(arr)}};
+        } else if (method == "tachyoncoin_getDexPool") {
+            auto id_p = arg(params, "ca", 0);
+            if (id_p.is_null()) id_p = arg(params, "token_ca", 0);
+            if (id_p.is_null()) id_p = arg(params, "pool_id", 0);
+            std::string s = id_p.get<std::string>();
+            const DexPool* found = nullptr;
+            if (s.rfind(kPoolIdPrefix, 0) == 0) {
+                auto pid = decode_pool_id(s);
+                for (const auto& [ca, p] : node.state.dex_pools) {
+                    if (p.pool_id == pid) { found = &p; break; }
+                }
+            } else {
+                auto ca = decode_token_ca(s);
+                auto it = node.state.dex_pools.find(ca);
+                if (it != node.state.dex_pools.end()) found = &it->second;
+            }
+            if (!found) throw Error("dex pool not found");
+            result = dex_pool_json(*found, node.state);
+        } else if (method == "tachyoncoin_listDexPools") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [ca, p] : node.state.dex_pools) arr.push_back(dex_pool_json(p, node.state));
+            result = {{"count", arr.size()}, {"pools", std::move(arr)}};
+        } else if (method == "tachyoncoin_quoteDexSwap") {
+            auto ca_p = arg(params, "ca", 0);
+            if (ca_p.is_null()) ca_p = arg(params, "token_ca", 0);
+            auto ca = decode_token_ca(ca_p.get<std::string>());
+            auto dir_p = arg(params, "direction", 1);
+            uint8_t dir = 0;
+            if (dir_p.is_string()) {
+                auto ds = dir_p.get<std::string>();
+                if (ds == "tch_to_token" || ds == "0") dir = 0;
+                else if (ds == "token_to_tch" || ds == "1") dir = 1;
+                else throw Error("invalid swap direction");
+            } else {
+                uint64_t dv = uint_arg(dir_p, 99);
+                if (dv > 1) throw Error("invalid swap direction");
+                dir = static_cast<uint8_t>(dv);
+            }
+            uint64_t amt_in = uint_arg(arg(params, "amount_in", 2), 0);
+            auto q = node.state.quote_dex_swap(ca, dir, amt_in);
+            result = {{"token_ca", encode_token_ca(ca)},
+                      {"direction", dir == 0 ? "tch_to_token" : "token_to_tch"},
+                      {"amount_in", std::to_string(q.amount_in)},
+                      {"amount_out", std::to_string(q.amount_out)},
+                      {"reserve_in", std::to_string(q.reserve_in)},
+                      {"reserve_out", std::to_string(q.reserve_out)},
+                      {"new_reserve_in", std::to_string(q.new_reserve_in)},
+                      {"new_reserve_out", std::to_string(q.new_reserve_out)},
+                      {"fee_bps", q.fee_bps},
+                      {"price_impact_bps", q.price_impact_bps}};
         } else if (method == "tachyoncoin_getAccount") {
             auto address = parse_account(arg(params, "address", 0).get<std::string>());
             auto account = node.state.account(address);
@@ -1932,8 +2132,10 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"xsat_amount", format_amount(account.xsat)},
                       {"nonce", account.nonce},
                       {"account_type", is_pq_account(address) ? "pq-mldsa44" : "ed25519"}};
-        } else if (method == "tachyoncoin_sendTransaction") {
-            auto raw = hex_decode(arg(params, "tx", 0).get<std::string>());
+        } else if (method == "tachyoncoin_sendTransaction" || method == "tachyoncoin_sendRawTransaction") {
+            auto tx_param = arg(params, "tx", 0);
+            if (tx_param.is_null()) tx_param = arg(params, "raw_tx", 0);
+            auto raw = hex_decode(tx_param.get<std::string>());
             auto tx = Transaction::from_bytes(raw);
             Hash hash = tx.hash();
             auto res = node.try_admit(std::move(tx), true, 0, true);

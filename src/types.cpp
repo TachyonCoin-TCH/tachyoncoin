@@ -31,8 +31,71 @@ const char* kind_str(TxKind k) {
             return "withdraw";
         case TxKind::Deposit:
             return "deposit";
+        case TxKind::Defi:
+            return "defi";
     }
     return "unknown";
+}
+
+const char* defi_op_str(DefiOp op) {
+    switch (op) {
+        case DefiOp::None: return "none";
+        case DefiOp::CovInheritCreate: return "cov_inherit_create";
+        case DefiOp::CovInheritPing: return "cov_inherit_ping";
+        case DefiOp::CovInheritWithdraw: return "cov_inherit_withdraw";
+        case DefiOp::CovInheritClaim: return "cov_inherit_claim";
+        case DefiOp::CovClawbackCreate: return "cov_clawback_create";
+        case DefiOp::CovClawbackInitiate: return "cov_clawback_initiate";
+        case DefiOp::CovClawbackFinalize: return "cov_clawback_finalize";
+        case DefiOp::CovClawbackSweep: return "cov_clawback_sweep";
+        case DefiOp::CovMultisigCreate: return "cov_multisig_create";
+        case DefiOp::CovMultisigDeposit: return "cov_multisig_deposit";
+        case DefiOp::CovMultisigPropose: return "cov_multisig_propose";
+        case DefiOp::CovMultisigApprove: return "cov_multisig_approve";
+        case DefiOp::CovHtlcCreate: return "cov_htlc_create";
+        case DefiOp::CovHtlcClaim: return "cov_htlc_claim";
+        case DefiOp::CovHtlcRefund: return "cov_htlc_refund";
+        case DefiOp::TokenCreate: return "token_create";
+        case DefiOp::TokenTransfer: return "token_transfer";
+        case DefiOp::TokenMint: return "token_mint";
+        case DefiOp::TokenBurn: return "token_burn";
+        case DefiOp::DexCreatePool: return "dex_create_pool";
+        case DefiOp::DexAddLiquidity: return "dex_add_liquidity";
+        case DefiOp::DexRemoveLiquidity: return "dex_remove_liquidity";
+        case DefiOp::DexSwap: return "dex_swap";
+    }
+    return "unknown";
+}
+
+bool is_valid_defi_op(uint8_t op) {
+    switch (static_cast<DefiOp>(op)) {
+        case DefiOp::CovInheritCreate:
+        case DefiOp::CovInheritPing:
+        case DefiOp::CovInheritWithdraw:
+        case DefiOp::CovInheritClaim:
+        case DefiOp::CovClawbackCreate:
+        case DefiOp::CovClawbackInitiate:
+        case DefiOp::CovClawbackFinalize:
+        case DefiOp::CovClawbackSweep:
+        case DefiOp::CovMultisigCreate:
+        case DefiOp::CovMultisigDeposit:
+        case DefiOp::CovMultisigPropose:
+        case DefiOp::CovMultisigApprove:
+        case DefiOp::CovHtlcCreate:
+        case DefiOp::CovHtlcClaim:
+        case DefiOp::CovHtlcRefund:
+        case DefiOp::TokenCreate:
+        case DefiOp::TokenTransfer:
+        case DefiOp::TokenMint:
+        case DefiOp::TokenBurn:
+        case DefiOp::DexCreatePool:
+        case DefiOp::DexAddLiquidity:
+        case DefiOp::DexRemoveLiquidity:
+        case DefiOp::DexSwap:
+            return true;
+        default:
+            return false;
+    }
 }
 
 Transaction Transaction::transfer(Pubkey sender, Pubkey receiver, uint64_t amount, uint64_t fee, uint64_t nonce,
@@ -81,17 +144,277 @@ Transaction Transaction::deposit(Pubkey federation, Pubkey receiver, uint64_t am
     tx.btc_txid = btc_txid;
     return tx;
 }
+namespace {
+Transaction make_defi_tx(Pubkey sender, DefiOp op, std::vector<uint8_t> data, uint64_t fee, uint64_t nonce,
+                         std::string chain_id) {
+    Transaction tx;
+    tx.kind = TxKind::Defi;
+    tx.asset = kAssetTch;
+    tx.sender = sender;
+    tx.receiver = sender;
+    tx.amount = 0;
+    tx.fee = fee;
+    tx.nonce = nonce;
+    tx.chain_id = std::move(chain_id);
+    tx.locks = {sender};
+    tx.defi_op = op;
+    tx.defi_data = std::move(data);
+    return tx;
+}
+void append_id20(std::vector<uint8_t>& out, const Id20& id) {
+    out.insert(out.end(), id.begin(), id.end());
+}
+void append_pk(std::vector<uint8_t>& out, const Pubkey& pk) {
+    out.insert(out.end(), pk.begin(), pk.end());
+}
+}  // namespace
+
+Transaction Transaction::cov_inherit_create(Pubkey owner, Pubkey beneficiary, uint64_t amount,
+                                            uint64_t inactivity_blocks, uint64_t fee, uint64_t nonce,
+                                            std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_pk(d, beneficiary);
+    append_u64(d, amount);
+    append_u64(d, inactivity_blocks);
+    return make_defi_tx(owner, DefiOp::CovInheritCreate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_inherit_ping(Pubkey owner, Id20 vault_id, uint64_t deposit_amount, uint64_t fee,
+                                          uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_u64(d, deposit_amount);
+    return make_defi_tx(owner, DefiOp::CovInheritPing, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_inherit_withdraw(Pubkey owner, Id20 vault_id, uint64_t amount, uint64_t fee,
+                                              uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_u64(d, amount);
+    return make_defi_tx(owner, DefiOp::CovInheritWithdraw, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_inherit_claim(Pubkey beneficiary, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                           std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    return make_defi_tx(beneficiary, DefiOp::CovInheritClaim, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_clawback_create(Pubkey owner, Pubkey recovery_address, uint64_t amount,
+                                             uint64_t delay_blocks, uint64_t fee, uint64_t nonce,
+                                             std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_pk(d, recovery_address);
+    append_u64(d, amount);
+    append_u64(d, delay_blocks);
+    return make_defi_tx(owner, DefiOp::CovClawbackCreate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_clawback_initiate(Pubkey owner, Id20 vault_id, Pubkey destination, uint64_t amount,
+                                               uint64_t fee, uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_pk(d, destination);
+    append_u64(d, amount);
+    return make_defi_tx(owner, DefiOp::CovClawbackInitiate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_clawback_finalize(Pubkey caller, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                               std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    return make_defi_tx(caller, DefiOp::CovClawbackFinalize, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_clawback_sweep(Pubkey recovery_address, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                            std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    return make_defi_tx(recovery_address, DefiOp::CovClawbackSweep, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_multisig_create(Pubkey creator, uint64_t amount, uint8_t threshold,
+                                             std::vector<Pubkey> signers, uint64_t fee, uint64_t nonce,
+                                             std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_u64(d, amount);
+    d.push_back(threshold);
+    d.push_back(static_cast<uint8_t>(signers.size()));
+    for (const auto& s : signers) append_pk(d, s);
+    return make_defi_tx(creator, DefiOp::CovMultisigCreate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_multisig_deposit(Pubkey sender, Id20 vault_id, uint64_t amount, uint64_t fee,
+                                              uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_u64(d, amount);
+    return make_defi_tx(sender, DefiOp::CovMultisigDeposit, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_multisig_propose(Pubkey signer, Id20 vault_id, Pubkey recipient, uint64_t amount,
+                                              uint64_t fee, uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_pk(d, recipient);
+    append_u64(d, amount);
+    return make_defi_tx(signer, DefiOp::CovMultisigPropose, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_multisig_approve(Pubkey signer, Id20 vault_id, uint64_t proposal_id, uint64_t fee,
+                                              uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_u64(d, proposal_id);
+    return make_defi_tx(signer, DefiOp::CovMultisigApprove, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_htlc_create(Pubkey sender, Pubkey recipient, uint64_t amount, Hash hashlock,
+                                         uint64_t timelock_height, uint64_t fee, uint64_t nonce,
+                                         std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_pk(d, recipient);
+    append_u64(d, amount);
+    d.insert(d.end(), hashlock.begin(), hashlock.end());
+    append_u64(d, timelock_height);
+    return make_defi_tx(sender, DefiOp::CovHtlcCreate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_htlc_claim(Pubkey recipient, Id20 vault_id, std::vector<uint8_t> preimage, uint64_t fee,
+                                        uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    append_u16(d, static_cast<uint16_t>(preimage.size()));
+    d.insert(d.end(), preimage.begin(), preimage.end());
+    return make_defi_tx(recipient, DefiOp::CovHtlcClaim, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::cov_htlc_refund(Pubkey sender, Id20 vault_id, uint64_t fee, uint64_t nonce,
+                                         std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, vault_id);
+    return make_defi_tx(sender, DefiOp::CovHtlcRefund, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::token_create(Pubkey creator, std::string name, std::string symbol, uint8_t decimals,
+                                      uint64_t initial_supply, uint64_t max_supply, bool mintable, uint64_t fee,
+                                      uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_str(d, name);
+    append_str(d, symbol);
+    d.push_back(decimals);
+    append_u64(d, initial_supply);
+    append_u64(d, max_supply);
+    d.push_back(mintable ? 1 : 0);
+    return make_defi_tx(creator, DefiOp::TokenCreate, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::token_transfer(Pubkey sender, Id20 token_ca, Pubkey recipient, uint64_t amount, uint64_t fee,
+                                        uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_pk(d, recipient);
+    append_u64(d, amount);
+    return make_defi_tx(sender, DefiOp::TokenTransfer, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::token_mint(Pubkey creator, Id20 token_ca, Pubkey recipient, uint64_t amount, uint64_t fee,
+                                    uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_pk(d, recipient);
+    append_u64(d, amount);
+    return make_defi_tx(creator, DefiOp::TokenMint, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::token_burn(Pubkey holder, Id20 token_ca, uint64_t amount, uint64_t fee, uint64_t nonce,
+                                    std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_u64(d, amount);
+    return make_defi_tx(holder, DefiOp::TokenBurn, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::dex_create_pool(Pubkey creator, Id20 token_ca, uint64_t tch_amount, uint64_t token_amount,
+                                         uint64_t fee, uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_u64(d, tch_amount);
+    append_u64(d, token_amount);
+    return make_defi_tx(creator, DefiOp::DexCreatePool, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::dex_add_liquidity(Pubkey provider, Id20 token_ca, uint64_t tch_amount, uint64_t token_amount,
+                                           uint64_t min_lp_shares, uint64_t fee, uint64_t nonce,
+                                           std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_u64(d, tch_amount);
+    append_u64(d, token_amount);
+    append_u64(d, min_lp_shares);
+    return make_defi_tx(provider, DefiOp::DexAddLiquidity, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::dex_remove_liquidity(Pubkey provider, Id20 token_ca, uint64_t lp_shares, uint64_t min_tch_out,
+                                              uint64_t min_token_out, uint64_t fee, uint64_t nonce,
+                                              std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    append_u64(d, lp_shares);
+    append_u64(d, min_tch_out);
+    append_u64(d, min_token_out);
+    return make_defi_tx(provider, DefiOp::DexRemoveLiquidity, std::move(d), fee, nonce, std::move(chain_id));
+}
+Transaction Transaction::dex_swap(Pubkey trader, Id20 token_ca, uint8_t direction, uint64_t amount_in,
+                                  uint64_t min_amount_out, uint64_t fee, uint64_t nonce, std::string chain_id) {
+    std::vector<uint8_t> d;
+    append_id20(d, token_ca);
+    d.push_back(direction);
+    append_u64(d, amount_in);
+    append_u64(d, min_amount_out);
+    return make_defi_tx(trader, DefiOp::DexSwap, std::move(d), fee, nonce, std::move(chain_id));
+}
+
 std::vector<Pubkey> Transaction::required_locks() const {
-    if (kind == TxKind::Withdraw) return {sender};
+    if (kind == TxKind::Withdraw || kind == TxKind::Defi) return {sender};
     std::vector<Pubkey> v{sender, receiver};
     sort_unique(v);
     return v;
 }
 bool Transaction::is_pq() const {
-    return sig_scheme == SigScheme::MlDsa44 || is_pq_account(sender) || is_pq_account(receiver);
+    if (sig_scheme == SigScheme::MlDsa44 || is_pq_account(sender) || is_pq_account(receiver)) return true;
+    if (kind == TxKind::Defi) {
+        try {
+            Reader r(defi_data);
+            switch (defi_op) {
+                case DefiOp::CovInheritCreate:
+                case DefiOp::CovClawbackCreate:
+                case DefiOp::CovHtlcCreate:
+                    return is_pq_account(r.arr32());
+                case DefiOp::CovClawbackInitiate:
+                case DefiOp::CovMultisigPropose:
+                case DefiOp::TokenTransfer:
+                case DefiOp::TokenMint:
+                    r.arr20();
+                    return is_pq_account(r.arr32());
+                case DefiOp::CovMultisigCreate: {
+                    r.u64();
+                    r.u8();
+                    uint8_t n = r.u8();
+                    for (uint8_t i = 0; i < n; ++i) {
+                        if (is_pq_account(r.arr32())) return true;
+                    }
+                    return false;
+                }
+                default:
+                    return false;
+            }
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
 }
 
 std::vector<uint8_t> Transaction::signing_preimage() const {
+    if (kind == TxKind::Defi) {
+        std::vector<uint8_t> out;
+        out.reserve(96 + chain_id.size() + locks.size() * 32 + defi_data.size());
+        out.insert(out.end(), {'T', 'A', 'C', 'H', '.', 't', 'x', '.', 'v', '4'});
+        out.push_back(static_cast<uint8_t>(sig_scheme));
+        append_str(out, chain_id);
+        out.push_back(static_cast<uint8_t>(kind));
+        out.insert(out.end(), sender.begin(), sender.end());
+        append_u64(out, fee);
+        append_u64(out, nonce);
+        append_u16(out, static_cast<uint16_t>(locks.size()));
+        for (const auto& lock : locks) out.insert(out.end(), lock.begin(), lock.end());
+        out.push_back(static_cast<uint8_t>(defi_op));
+        append_u16(out, static_cast<uint16_t>(defi_data.size()));
+        out.insert(out.end(), defi_data.begin(), defi_data.end());
+        return out;
+    }
     std::vector<uint8_t> out;
     out.reserve(194 + chain_id.size() + btc_address.size() + locks.size() * 32);
     if (sig_scheme == SigScheme::MlDsa44) {
@@ -164,6 +487,49 @@ std::vector<uint8_t> Transaction::to_bytes() const {
     return out;
 }
 Transaction Transaction::from_bytes(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() >= 10 && std::memcmp(bytes.data(), "TACH.tx.v4", 10) == 0) {
+        Reader r(bytes);
+        r.expect("TACH.tx.v4");
+        Transaction tx;
+        uint8_t scheme = r.u8();
+        if (scheme == static_cast<uint8_t>(SigScheme::Ed25519)) {
+            tx.sig_scheme = SigScheme::Ed25519;
+        } else if (scheme == static_cast<uint8_t>(SigScheme::MlDsa44)) {
+            tx.sig_scheme = SigScheme::MlDsa44;
+        } else {
+            throw Error("malformed bytes: unsupported sig scheme");
+        }
+        tx.chain_id = r.str();
+        uint8_t kind = r.u8();
+        if (kind != static_cast<uint8_t>(TxKind::Defi)) throw Error("malformed bytes: v4 tx kind");
+        tx.kind = TxKind::Defi;
+        tx.asset = kAssetTch;
+        tx.sender = r.arr32();
+        tx.receiver = tx.sender;
+        tx.fee = r.u64();
+        tx.nonce = r.u64();
+        auto nlocks = r.u16();
+        if (nlocks > 16) throw Error("malformed bytes: too many locks");
+        for (int i = 0; i < nlocks; ++i) tx.locks.push_back(r.arr32());
+        uint8_t op = r.u8();
+        if (!is_valid_defi_op(op)) throw Error("malformed bytes: unknown defi op");
+        tx.defi_op = static_cast<DefiOp>(op);
+        uint16_t dlen = r.u16();
+        if (dlen > kMaxDefiDataBytes) throw Error("malformed bytes: defi payload too large");
+        tx.defi_data = r.bytes(dlen);
+        if (tx.sig_scheme == SigScheme::MlDsa44) {
+            uint16_t pk_len = r.u16();
+            if (pk_len != kPqPubkeyBytes) throw Error("malformed bytes: pq pubkey length");
+            tx.pq_pubkey = r.bytes(pk_len);
+            uint16_t sig_len = r.u16();
+            if (sig_len != kPqSigBytes) throw Error("malformed bytes: pq sig length");
+            tx.pq_signature = r.bytes(sig_len);
+        } else {
+            tx.signature = r.arr64();
+        }
+        if (!r.done()) throw Error("malformed bytes: trailing tx bytes");
+        return tx;
+    }
     bool v3 = bytes.size() >= 10 && std::memcmp(bytes.data(), "TACH.tx.v3", 10) == 0;
     Reader r(bytes);
     r.expect(v3 ? "TACH.tx.v3" : "TACH.tx.v2");

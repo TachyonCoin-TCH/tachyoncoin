@@ -2016,3 +2016,546 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     h.stop();
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================================
+// Phase 1 (Native Covenants) + Phase 2 (Native Tokens + Built-in AMM DEX)
+// ============================================================================
+
+TEST(Defi, ConstantsSerializationAndPreActivationRejection) {
+    EXPECT_EQ(kFork1Height, 6048u);
+    EXPECT_EQ(kPqActivationHeight, 12300u);
+    EXPECT_EQ(kDefiActivationHeight, 13000u);
+
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto pq = PqKeypair::generate();
+
+    // Genesis / legacy state has no DeFi leaf so historical state_root is 100% unchanged.
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}, {pq.account_id, 100 * kDecimals}});
+    EXPECT_FALSE(s.has_defi_state());
+    EXPECT_EQ(s.leaves().count(kSystemDefiKey), 0u);
+
+    // TACH.tx.v4 round-trip with Ed25519 (tch1)
+    auto tx_ed = Transaction::token_create(alice.public_key, "Tachyon Gold", "TGOLD", 8,
+                                           1'000'000 * kDecimals, 10'000'000 * kDecimals, true, 10, 0, "tachyoncoin");
+    tx_ed.sign(alice);
+    auto raw_ed = tx_ed.to_bytes();
+    ASSERT_GE(raw_ed.size(), 10u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(raw_ed.data()), 10), "TACH.tx.v4");
+    auto dec_ed = Transaction::from_bytes(raw_ed);
+    EXPECT_EQ(dec_ed.hash(), tx_ed.hash());
+    EXPECT_EQ(dec_ed.kind, TxKind::Defi);
+    EXPECT_EQ(dec_ed.defi_op, DefiOp::TokenCreate);
+    EXPECT_EQ(dec_ed.sig_scheme, SigScheme::Ed25519);
+    EXPECT_NO_THROW(dec_ed.verify_signature());
+
+    // Tampered Ed25519 v4 tx rejected
+    auto bad_ed = dec_ed;
+    bad_ed.defi_data[0] ^= 0x01;
+    EXPECT_THROW(bad_ed.verify_signature(), Error);
+
+    // TACH.tx.v4 round-trip with ML-DSA-44 (tchq1)
+    auto tx_pq = Transaction::cov_inherit_create(pq.account_id, bob.public_key, 10 * kDecimals, 100, 10, 0, "tachyoncoin");
+    tx_pq.sign_pq(pq);
+    auto raw_pq = tx_pq.to_bytes();
+    auto dec_pq = Transaction::from_bytes(raw_pq);
+    EXPECT_EQ(dec_pq.hash(), tx_pq.hash());
+    EXPECT_EQ(dec_pq.sig_scheme, SigScheme::MlDsa44);
+    EXPECT_TRUE(dec_pq.is_pq());
+    EXPECT_TRUE(dec_pq.is_defi());
+    EXPECT_NO_THROW(dec_pq.verify_signature());
+
+    // Pre-activation rejection (defi_active = false)
+    EXPECT_THROW(static_check(tx_ed, "tachyoncoin", 1, alice.public_key, true, false), Error);
+    EXPECT_THROW(execute(s, {tx_ed}, "tachyoncoin", 1, alice.public_key, true, false, 12999), Error);
+    EXPECT_THROW(execute(s, {tx_pq}, "tachyoncoin", 1, alice.public_key, true, false, 12999), Error);
+}
+
+TEST(Defi, CovenantInheritanceVaultLifecycle) {
+    auto owner = Keypair::generate();
+    auto heir = Keypair::generate();
+    auto stranger = Keypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{owner.public_key, 100 * kDecimals},
+                                     {heir.public_key, 1 * kDecimals},
+                                     {stranger.public_key, 1 * kDecimals}});
+
+    // Create vault at height 100 with inactivity_blocks = 20
+    auto create = Transaction::cov_inherit_create(owner.public_key, heir.public_key, 40 * kDecimals, 20, 1, 0, cid);
+    create.sign(owner);
+    Id20 vid = derive_id20("TACH.vault.v1", create.hash().data(), create.hash().size());
+    EXPECT_EQ(encode_vault_id(vid).substr(0, 5), "tchv1");
+
+    st = execute(st, {create}, cid, 1, owner.public_key, true, true, 100).state;
+    ASSERT_EQ(st.covenants.count(vid), 1u);
+    EXPECT_EQ(st.covenants.at(vid).balance, 40 * kDecimals);
+    EXPECT_EQ(st.covenants.at(vid).last_active_height, 100u);
+
+    // Early claim at height 119 rejected
+    auto early_claim = Transaction::cov_inherit_claim(heir.public_key, vid, 1, 0, cid);
+    early_claim.sign(heir);
+    EXPECT_THROW(execute(st, {early_claim}, cid, 1, owner.public_key, true, true, 119), Error);
+
+    // Non-owner ping rejected
+    auto bad_ping = Transaction::cov_inherit_ping(stranger.public_key, vid, 0, 1, 0, cid);
+    bad_ping.sign(stranger);
+    EXPECT_THROW(execute(st, {bad_ping}, cid, 1, owner.public_key, true, true, 115), Error);
+
+    // Owner pings with +10 TCH top-up at height 115 -> resets timer to 115 (claimable at 135)
+    auto ping = Transaction::cov_inherit_ping(owner.public_key, vid, 10 * kDecimals, 1, 1, cid);
+    ping.sign(owner);
+    st = execute(st, {ping}, cid, 1, owner.public_key, true, true, 115).state;
+    EXPECT_EQ(st.covenants.at(vid).balance, 50 * kDecimals);
+    EXPECT_EQ(st.covenants.at(vid).last_active_height, 115u);
+
+    // Claim at old deadline (height 120) now rejected because timer reset!
+    EXPECT_THROW(execute(st, {early_claim}, cid, 1, owner.public_key, true, true, 120), Error);
+
+    // Owner withdraws 15 TCH at height 125 -> balance 35 TCH, timer resets to 125 (claimable at 145)
+    auto wd = Transaction::cov_inherit_withdraw(owner.public_key, vid, 15 * kDecimals, 1, 2, cid);
+    wd.sign(owner);
+    st = execute(st, {wd}, cid, 1, owner.public_key, true, true, 125).state;
+    EXPECT_EQ(st.covenants.at(vid).balance, 35 * kDecimals);
+    EXPECT_EQ(st.covenants.at(vid).last_active_height, 125u);
+
+    // Beneficiary claims at height 145 -> succeeds and closes vault
+    uint64_t heir_before = st.account(heir.public_key).balance;
+    st = execute(st, {early_claim}, cid, 1, owner.public_key, true, true, 145).state;
+    EXPECT_TRUE(st.covenants.at(vid).closed);
+    EXPECT_EQ(st.covenants.at(vid).balance, 0u);
+    EXPECT_EQ(st.account(heir.public_key).balance, heir_before + 35 * kDecimals - 1);
+
+    // Second claim rejected
+    auto claim2 = Transaction::cov_inherit_claim(heir.public_key, vid, 1, 1, cid);
+    claim2.sign(heir);
+    EXPECT_THROW(execute(st, {claim2}, cid, 1, owner.public_key, true, true, 146), Error);
+}
+
+TEST(Defi, CovenantClawbackSecurityVaultLifecycle) {
+    auto owner = Keypair::generate();
+    auto recovery = Keypair::generate();
+    auto dest = Keypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{owner.public_key, 200 * kDecimals},
+                                     {recovery.public_key, 1 * kDecimals},
+                                     {dest.public_key, 1 * kDecimals}});
+
+    // Vault 1: owner initiates spend, recovery key sweeps before unlock!
+    auto c1 = Transaction::cov_clawback_create(owner.public_key, recovery.public_key, 50 * kDecimals, 10, 1, 0, cid);
+    c1.sign(owner);
+    Id20 v1 = derive_id20("TACH.vault.v1", c1.hash().data(), c1.hash().size());
+    st = execute(st, {c1}, cid, 1, owner.public_key, true, true, 100).state;
+
+    auto init1 = Transaction::cov_clawback_initiate(owner.public_key, v1, dest.public_key, 30 * kDecimals, 1, 1, cid);
+    init1.sign(owner);
+    st = execute(st, {init1}, cid, 1, owner.public_key, true, true, 101).state;
+    EXPECT_TRUE(st.covenants.at(v1).pending_spend);
+    EXPECT_EQ(st.covenants.at(v1).pending_unlock_height, 111u);
+
+    // Early finalize at height 110 rejected
+    auto fin1 = Transaction::cov_clawback_finalize(dest.public_key, v1, 1, 0, cid);
+    fin1.sign(dest);
+    EXPECT_THROW(execute(st, {fin1}, cid, 1, owner.public_key, true, true, 110), Error);
+
+    // Recovery sweeps at height 105 -> cancels spend, sweeps full 50 TCH to recovery!
+    uint64_t rec_before = st.account(recovery.public_key).balance;
+    auto sweep = Transaction::cov_clawback_sweep(recovery.public_key, v1, 1, 0, cid);
+    sweep.sign(recovery);
+    st = execute(st, {sweep}, cid, 1, owner.public_key, true, true, 105).state;
+    EXPECT_TRUE(st.covenants.at(v1).closed);
+    EXPECT_FALSE(st.covenants.at(v1).pending_spend);
+    EXPECT_EQ(st.account(recovery.public_key).balance, rec_before + 50 * kDecimals - 1);
+
+    // Vault 2: owner initiates spend, waits delay, anyone finalizes at unlock_height
+    auto c2 = Transaction::cov_clawback_create(owner.public_key, recovery.public_key, 40 * kDecimals, 5, 1, 2, cid);
+    c2.sign(owner);
+    Id20 v2 = derive_id20("TACH.vault.v1", c2.hash().data(), c2.hash().size());
+    st = execute(st, {c2}, cid, 1, owner.public_key, true, true, 200).state;
+
+    auto init2 = Transaction::cov_clawback_initiate(owner.public_key, v2, dest.public_key, 25 * kDecimals, 1, 3, cid);
+    init2.sign(owner);
+    st = execute(st, {init2}, cid, 1, owner.public_key, true, true, 201).state;
+
+    uint64_t dest_before = st.account(dest.public_key).balance;
+    auto fin2 = Transaction::cov_clawback_finalize(dest.public_key, v2, 1, 0, cid);
+    fin2.sign(dest);
+    st = execute(st, {fin2}, cid, 1, owner.public_key, true, true, 206).state;
+    EXPECT_FALSE(st.covenants.at(v2).closed);
+    EXPECT_EQ(st.covenants.at(v2).balance, 15 * kDecimals);
+    EXPECT_EQ(st.account(dest.public_key).balance, dest_before + 25 * kDecimals - 1);
+}
+
+TEST(Defi, CovenantMultisigMixedEd25519AndPq) {
+    auto s1 = Keypair::generate();
+    auto s2 = Keypair::generate();
+    auto s3_pq = PqKeypair::generate();
+    auto outsider = Keypair::generate();
+    auto recipient = Keypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{s1.public_key, 100 * kDecimals},
+                                     {s2.public_key, 10 * kDecimals},
+                                     {s3_pq.account_id, 10 * kDecimals},
+                                     {outsider.public_key, 10 * kDecimals}});
+
+    // 2-of-3 multisig mixing tch1 + tchq1 signers
+    auto create = Transaction::cov_multisig_create(
+        s1.public_key, 30 * kDecimals, 2, {s1.public_key, s2.public_key, s3_pq.account_id}, 1, 0, cid);
+    create.sign(s1);
+    Id20 vid = derive_id20("TACH.vault.v1", create.hash().data(), create.hash().size());
+    st = execute(st, {create}, cid, 1, s1.public_key, true, true, 100).state;
+
+    // Anyone can deposit more TCH
+    auto dep = Transaction::cov_multisig_deposit(outsider.public_key, vid, 5 * kDecimals, 1, 0, cid);
+    dep.sign(outsider);
+    st = execute(st, {dep}, cid, 1, s1.public_key, true, true, 101).state;
+    EXPECT_EQ(st.covenants.at(vid).balance, 35 * kDecimals);
+
+    // Outsider cannot propose
+    auto bad_prop = Transaction::cov_multisig_propose(outsider.public_key, vid, recipient.public_key, 10 * kDecimals, 1, 1, cid);
+    bad_prop.sign(outsider);
+    EXPECT_THROW(execute(st, {bad_prop}, cid, 1, s1.public_key, true, true, 102), Error);
+
+    // Signer 1 (Ed25519) proposes 20 TCH -> 1/2 approvals, not executed yet
+    auto prop = Transaction::cov_multisig_propose(s1.public_key, vid, recipient.public_key, 20 * kDecimals, 1, 1, cid);
+    prop.sign(s1);
+    st = execute(st, {prop}, cid, 1, s1.public_key, true, true, 102).state;
+    ASSERT_EQ(st.covenants.at(vid).proposals.count(1), 1u);
+    EXPECT_FALSE(st.covenants.at(vid).proposals.at(1).executed);
+    EXPECT_EQ(st.account(recipient.public_key).balance, 0u);
+
+    // Duplicate approval by Signer 1 rejected
+    auto dup = Transaction::cov_multisig_approve(s1.public_key, vid, 1, 1, 2, cid);
+    dup.sign(s1);
+    EXPECT_THROW(execute(st, {dup}, cid, 1, s1.public_key, true, true, 103), Error);
+
+    // Signer 3 (ML-DSA-44 post-quantum!) approves -> 2/2 -> auto-executes!
+    auto app_pq = Transaction::cov_multisig_approve(s3_pq.account_id, vid, 1, 1, 0, cid);
+    app_pq.sign_pq(s3_pq);
+    st = execute(st, {app_pq}, cid, 1, s1.public_key, true, true, 103).state;
+    EXPECT_TRUE(st.covenants.at(vid).proposals.at(1).executed);
+    EXPECT_EQ(st.covenants.at(vid).balance, 15 * kDecimals);
+    EXPECT_EQ(st.account(recipient.public_key).balance, 20 * kDecimals);
+}
+
+TEST(Defi, CovenantHtlcClaimAndRefund) {
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{alice.public_key, 100 * kDecimals}, {bob.public_key, 1 * kDecimals}});
+
+    std::vector<uint8_t> secret = {'t', 'a', 'c', 'h', 'y', 'o', 'n', '-', 's', 'w', 'a', 'p', '-', '4', '2'};
+    Hash hashlock = sha256(secret);
+
+    // HTLC 1: claimed by Bob with valid preimage
+    auto h1 = Transaction::cov_htlc_create(alice.public_key, bob.public_key, 12 * kDecimals, hashlock, 200, 1, 0, cid);
+    h1.sign(alice);
+    Id20 v1 = derive_id20("TACH.vault.v1", h1.hash().data(), h1.hash().size());
+    st = execute(st, {h1}, cid, 1, alice.public_key, true, true, 100).state;
+
+    // Wrong preimage rejected
+    auto bad_claim = Transaction::cov_htlc_claim(bob.public_key, v1, {'w', 'r', 'o', 'n', 'g'}, 1, 0, cid);
+    bad_claim.sign(bob);
+    EXPECT_THROW(execute(st, {bad_claim}, cid, 1, alice.public_key, true, true, 105), Error);
+
+    // Valid preimage claims funds
+    uint64_t bob_before = st.account(bob.public_key).balance;
+    auto claim = Transaction::cov_htlc_claim(bob.public_key, v1, secret, 1, 0, cid);
+    claim.sign(bob);
+    st = execute(st, {claim}, cid, 1, alice.public_key, true, true, 105).state;
+    EXPECT_TRUE(st.covenants.at(v1).closed);
+    EXPECT_EQ(st.account(bob.public_key).balance, bob_before + 12 * kDecimals - 1);
+
+    // HTLC 2: refunded by Alice after timelock
+    auto h2 = Transaction::cov_htlc_create(alice.public_key, bob.public_key, 8 * kDecimals, hashlock, 150, 1, 1, cid);
+    h2.sign(alice);
+    Id20 v2 = derive_id20("TACH.vault.v1", h2.hash().data(), h2.hash().size());
+    st = execute(st, {h2}, cid, 1, alice.public_key, true, true, 110).state;
+
+    auto ref = Transaction::cov_htlc_refund(alice.public_key, v2, 1, 2, cid);
+    ref.sign(alice);
+    EXPECT_THROW(execute(st, {ref}, cid, 1, alice.public_key, true, true, 149), Error);
+
+    uint64_t alice_before = st.account(alice.public_key).balance;
+    st = execute(st, {ref}, cid, 1, alice.public_key, true, true, 150).state;
+    EXPECT_TRUE(st.covenants.at(v2).closed);
+    EXPECT_EQ(st.account(alice.public_key).balance, alice_before + 8 * kDecimals - 1);
+}
+
+TEST(Defi, NativeTokensLifecycleAndParallelVsSequentialMatch) {
+    auto creator = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto pq_holder = PqKeypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{creator.public_key, 100 * kDecimals},
+                                     {bob.public_key, 10 * kDecimals},
+                                     {pq_holder.account_id, 10 * kDecimals}});
+
+    // Mintable token
+    auto t1 = Transaction::token_create(creator.public_key, "Tachyon USD", "TUSD", 6,
+                                        1'000'000, 2'000'000, true, 1, 0, cid);
+    t1.sign(creator);
+    Id20 ca1 = derive_id20("TACH.token.v1", t1.hash().data(), t1.hash().size());
+    EXPECT_EQ(encode_token_ca(ca1).substr(0, 5), "tcht1");
+    EXPECT_EQ(encode_token_ca(ca1).size(), 45u);
+
+    // Execute both parallel & sequential and verify identical state roots
+    auto r_par = execute(st, {t1}, cid, 1, creator.public_key, true, true, 50);
+    auto r_seq = execute_sequential(st, {t1}, cid, 1, creator.public_key, true, true, 50);
+    EXPECT_EQ(r_par.state.root(), r_seq.state.root());
+    st = r_par.state;
+
+    EXPECT_EQ(st.tch_burned, kTokenCreateBurnBase);
+    EXPECT_EQ(st.account(creator.public_key).balance, 100 * kDecimals - kTokenCreateBurnBase - 1);
+    EXPECT_EQ(st.token_balance(ca1, creator.public_key), 1'000'000u);
+
+    // Transfer to bob and pq_holder
+    auto xfer1 = Transaction::token_transfer(creator.public_key, ca1, bob.public_key, 250'000, 1, 1, cid);
+    xfer1.sign(creator);
+    auto xfer2 = Transaction::token_transfer(creator.public_key, ca1, pq_holder.account_id, 150'000, 1, 2, cid);
+    xfer2.sign(creator);
+    st = execute(st, {xfer1, xfer2}, cid, 1, creator.public_key, true, true, 51).state;
+    EXPECT_EQ(st.token_balance(ca1, creator.public_key), 600'000u);
+    EXPECT_EQ(st.token_balance(ca1, bob.public_key), 250'000u);
+    EXPECT_EQ(st.token_balance(ca1, pq_holder.account_id), 150'000u);
+
+    // Mint up to cap succeeds; exceeding cap fails; non-creator fails
+    auto mint_ok = Transaction::token_mint(creator.public_key, ca1, bob.public_key, 1'000'000, 1, 3, cid);
+    mint_ok.sign(creator);
+    st = execute(st, {mint_ok}, cid, 1, creator.public_key, true, true, 52).state;
+    EXPECT_EQ(st.tokens.at(ca1).total_supply, 2'000'000u);
+
+    auto mint_over = Transaction::token_mint(creator.public_key, ca1, bob.public_key, 1, 1, 4, cid);
+    mint_over.sign(creator);
+    EXPECT_THROW(execute(st, {mint_over}, cid, 1, creator.public_key, true, true, 53), Error);
+
+    auto mint_unauth = Transaction::token_mint(bob.public_key, ca1, bob.public_key, 1, 1, 0, cid);
+    mint_unauth.sign(bob);
+    EXPECT_THROW(execute(st, {mint_unauth}, cid, 1, creator.public_key, true, true, 53), Error);
+
+    // PQ holder burns 50,000 tokens
+    auto burn_pq = Transaction::token_burn(pq_holder.account_id, ca1, 50'000, 1, 0, cid);
+    burn_pq.sign_pq(pq_holder);
+    st = execute(st, {burn_pq}, cid, 1, creator.public_key, true, true, 54).state;
+    EXPECT_EQ(st.token_balance(ca1, pq_holder.account_id), 100'000u);
+    EXPECT_EQ(st.tokens.at(ca1).total_supply, 1'950'000u);
+
+    // Non-mintable token rejects minting
+    auto t2 = Transaction::token_create(creator.public_key, "Fixed Coin", "FIX", 8,
+                                        500'000, 500'000, false, 1, 4, cid);
+    t2.sign(creator);
+    Id20 ca2 = derive_id20("TACH.token.v1", t2.hash().data(), t2.hash().size());
+    st = execute(st, {t2}, cid, 1, creator.public_key, true, true, 55).state;
+    auto bad_mint = Transaction::token_mint(creator.public_key, ca2, creator.public_key, 1, 1, 5, cid);
+    bad_mint.sign(creator);
+    EXPECT_THROW(execute(st, {bad_mint}, cid, 1, creator.public_key, true, true, 56), Error);
+}
+
+TEST(Defi, BuiltInDexAmmConstantProductMathAndSlippage) {
+    auto lp = Keypair::generate();
+    auto trader = Keypair::generate();
+    const std::string cid = "dev";
+    State st = State::apply_genesis({{lp.public_key, 1'000 * kDecimals}, {trader.public_key, 500 * kDecimals}});
+
+    auto tc = Transaction::token_create(lp.public_key, "Tachyon Meme", "TMEME", 8,
+                                        1'000'000 * kDecimals, 1'000'000 * kDecimals, false, 1, 0, cid);
+    tc.sign(lp);
+    Id20 ca = derive_id20("TACH.token.v1", tc.hash().data(), tc.hash().size());
+    st = execute(st, {tc}, cid, 1, lp.public_key, true, true, 100).state;
+
+    // Create pool: 100 TCH + 100,000 TMEME
+    uint64_t init_tch = 100 * kDecimals;
+    uint64_t init_tok = 100'000 * kDecimals;
+    auto cp = Transaction::dex_create_pool(lp.public_key, ca, init_tch, init_tok, 1, 1, cid);
+    cp.sign(lp);
+    st = execute(st, {cp}, cid, 1, lp.public_key, true, true, 101).state;
+    ASSERT_EQ(st.dex_pools.count(ca), 1u);
+    const auto& pool0 = st.dex_pools.at(ca);
+    EXPECT_EQ(encode_pool_id(pool0.pool_id).substr(0, 5), "tchp1");
+    uint64_t expected_lp = isqrt_u128(static_cast<u128>(init_tch) * static_cast<u128>(init_tok));
+    EXPECT_EQ(pool0.total_lp_shares, expected_lp);
+    EXPECT_EQ(st.lp_balance(pool0.pool_id, lp.public_key), expected_lp - kDexMinLiquidity);
+
+    // Duplicate pool rejected
+    auto cp_dup = Transaction::dex_create_pool(lp.public_key, ca, 10 * kDecimals, 10'000 * kDecimals, 1, 2, cid);
+    cp_dup.sign(lp);
+    EXPECT_THROW(execute(st, {cp_dup}, cid, 1, lp.public_key, true, true, 102), Error);
+
+    // Add liquidity (+50 TCH, +50,000 TMEME -> +50% LP shares)
+    auto add = Transaction::dex_add_liquidity(lp.public_key, ca, 50 * kDecimals, 50'000 * kDecimals, 1, 1, 2, cid);
+    add.sign(lp);
+    st = execute(st, {add}, cid, 1, lp.public_key, true, true, 102).state;
+    EXPECT_EQ(st.dex_pools.at(ca).tch_reserve, 150 * kDecimals);
+    EXPECT_EQ(st.dex_pools.at(ca).token_reserve, 150'000 * kDecimals);
+
+    // Quote & execute TCH -> Token swap (15 TCH in)
+    uint64_t swap_in = 15 * kDecimals;
+    auto q1 = st.quote_dex_swap(ca, 0, swap_in);
+    u128 k_before = static_cast<u128>(st.dex_pools.at(ca).tch_reserve) * st.dex_pools.at(ca).token_reserve;
+
+    // Slippage protection: min_out = q1.amount_out + 1 MUST revert!
+    auto swap_slip = Transaction::dex_swap(trader.public_key, ca, 0, swap_in, q1.amount_out + 1, 1, 0, cid);
+    swap_slip.sign(trader);
+    EXPECT_THROW(execute(st, {swap_slip}, cid, 1, lp.public_key, true, true, 103), Error);
+
+    // Exact quote min_out succeeds
+    auto swap1 = Transaction::dex_swap(trader.public_key, ca, 0, swap_in, q1.amount_out, 1, 0, cid);
+    swap1.sign(trader);
+    st = execute(st, {swap1}, cid, 1, lp.public_key, true, true, 103).state;
+    EXPECT_EQ(st.token_balance(ca, trader.public_key), q1.amount_out);
+    u128 k_after1 = static_cast<u128>(st.dex_pools.at(ca).tch_reserve) * st.dex_pools.at(ca).token_reserve;
+    EXPECT_GT(k_after1, k_before);  // 0.30% LP fee grows k!
+
+    // Reverse swap: Token -> TCH
+    uint64_t tok_back = q1.amount_out / 2;
+    auto q2 = st.quote_dex_swap(ca, 1, tok_back);
+    uint64_t trader_tch_before = st.account(trader.public_key).balance;
+    auto swap2 = Transaction::dex_swap(trader.public_key, ca, 1, tok_back, q2.amount_out, 1, 1, cid);
+    swap2.sign(trader);
+    st = execute(st, {swap2}, cid, 1, lp.public_key, true, true, 104).state;
+    EXPECT_EQ(st.account(trader.public_key).balance, trader_tch_before + q2.amount_out - 1);
+    u128 k_after2 = static_cast<u128>(st.dex_pools.at(ca).tch_reserve) * st.dex_pools.at(ca).token_reserve;
+    EXPECT_GT(k_after2, k_after1);
+
+    // Remove half of LP's shares
+    uint64_t lp_bal = st.lp_balance(st.dex_pools.at(ca).pool_id, lp.public_key);
+    auto rem = Transaction::dex_remove_liquidity(lp.public_key, ca, lp_bal / 2, 1, 1, 1, 3, cid);
+    rem.sign(lp);
+    st = execute(st, {rem}, cid, 1, lp.public_key, true, true, 105).state;
+    EXPECT_EQ(st.lp_balance(st.dex_pools.at(ca).pool_id, lp.public_key), lp_bal - lp_bal / 2);
+}
+
+TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-defi-e2e";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto heir = Keypair::generate();
+    auto pq_trader = PqKeypair::generate();
+
+    auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.consensus.pq_activation_height = 4;
+    c.consensus.defi_activation_height = 6;
+    auto h = start(c);
+
+    // 1) Genesis head reports defi_activation_height = 6, defi_active = false.
+    auto head0 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head0["defi_activation_height"].get<uint64_t>(), 6u);
+    EXPECT_FALSE(head0["defi_active"].get<bool>());
+    const std::string cid = head0["chain_id"].get<std::string>();
+    const uint64_t min_fee = std::stoull(head0["min_fee"].get<std::string>());
+
+    // Mine 2 blocks so miner (seq) has 100 TCH at height 2 (< 6).
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+
+    // 2) Pre-activation: TACH.tx.v4 MUST be rejected via RPC!
+    auto pre_tok = Transaction::token_create(seq.public_key, "Early", "EARLY", 8,
+                                             1'000'000, 1'000'000, false, min_fee, 0, cid);
+    pre_tok.sign(seq);
+    auto raw_pre = pre_tok.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction",
+                         {{"tx", hex_encode(raw_pre.data(), raw_pre.size())}}),
+                 std::exception);
+
+    // 3) Mine to activation height 6 -> defi_active == true (and pq_active == true).
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+    auto head6 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_GE(head6["height"].get<uint64_t>(), 6u);
+    EXPECT_TRUE(head6["defi_active"].get<bool>());
+    EXPECT_TRUE(head6["pq_active"].get<bool>());
+
+    auto send_tx = [&](const Transaction& tx) {
+        auto raw = tx.to_bytes();
+        return l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction",
+                       {{"tx", hex_encode(raw.data(), raw.size())}});
+    };
+
+    // 4) Create Inheritance Covenant (tchv1...)
+    auto cov_tx = Transaction::cov_inherit_create(seq.public_key, heir.public_key, 15 * kDecimals, 50, min_fee, 0, cid);
+    cov_tx.sign(seq);
+    auto cov_res = send_tx(cov_tx);
+    EXPECT_EQ(cov_res["status"].get<std::string>(), "soft");
+    std::string vid_str = encode_vault_id(derive_id20("TACH.vault.v1", cov_tx.hash().data(), cov_tx.hash().size()));
+
+    auto cov_rpc = l2_call(h.rpc_url(), "tachyoncoin_getCovenant", {{"id", vid_str}});
+    EXPECT_EQ(cov_rpc["id"].get<std::string>(), vid_str);
+    EXPECT_EQ(cov_rpc["kind"].get<std::string>(), "inherit");
+    EXPECT_EQ(std::stoull(cov_rpc["balance"].get<std::string>()), 15 * kDecimals);
+
+    auto cov_list = l2_call(h.rpc_url(), "tachyoncoin_listCovenants", {{"address", heir.address()}});
+    EXPECT_EQ(cov_list["count"].get<size_t>(), 1u);
+
+    // 5) Create Native Token (tcht1...)
+    auto tok_tx = Transaction::token_create(seq.public_key, "Tachyon Coin DeFi", "TDEFI", 8,
+                                            1'000'000 * kDecimals, 10'000'000 * kDecimals, true, min_fee, 1, cid);
+    tok_tx.sign(seq);
+    auto tok_res = send_tx(tok_tx);
+    EXPECT_EQ(tok_res["status"].get<std::string>(), "soft");
+    Id20 ca = derive_id20("TACH.token.v1", tok_tx.hash().data(), tok_tx.hash().size());
+    std::string ca_str = encode_token_ca(ca);
+    EXPECT_EQ(ca_str.substr(0, 5), "tcht1");
+
+    auto tok_rpc = l2_call(h.rpc_url(), "tachyoncoin_getToken", {{"ca", ca_str}});
+    EXPECT_EQ(tok_rpc["symbol"].get<std::string>(), "TDEFI");
+    EXPECT_EQ(tok_rpc["ca"].get<std::string>(), ca_str);
+
+    auto sup_rpc = l2_call(h.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_EQ(std::stoull(sup_rpc["burned"].get<std::string>()), kTokenCreateBurnBase);
+
+    // 6) Create DEX Pool (tchp1...) with 50 TCH + 500,000 TDEFI
+    auto pool_tx = Transaction::dex_create_pool(seq.public_key, ca, 50 * kDecimals, 500'000 * kDecimals, min_fee, 2, cid);
+    pool_tx.sign(seq);
+    send_tx(pool_tx);
+    auto pool_rpc = l2_call(h.rpc_url(), "tachyoncoin_getDexPool", {{"ca", ca_str}});
+    EXPECT_EQ(pool_rpc["pool_id"].get<std::string>().substr(0, 5), "tchp1");
+    EXPECT_EQ(std::stoull(pool_rpc["tch_reserve"].get<std::string>()), 50 * kDecimals);
+
+    // 7) Fund PQ trader (tchq1...) with 20 TCH, then PQ trader swaps 10 TCH -> TDEFI using ML-DSA-44!
+    auto fund_pq = Transaction::transfer(seq.public_key, pq_trader.account_id, 20 * kDecimals, min_fee, 3, cid);
+    fund_pq.sign(seq);
+    send_tx(fund_pq);
+
+    auto quote = l2_call(h.rpc_url(), "tachyoncoin_quoteDexSwap",
+                         {{"ca", ca_str}, {"direction", "tch_to_token"}, {"amount_in", std::to_string(10 * kDecimals)}});
+    uint64_t quoted_out = std::stoull(quote["amount_out"].get<std::string>());
+    EXPECT_GT(quoted_out, 0u);
+
+    auto swap_pq = Transaction::dex_swap(pq_trader.account_id, ca, 0, 10 * kDecimals, quoted_out, min_fee, 0, cid);
+    swap_pq.sign_pq(pq_trader);
+    auto swap_res = send_tx(swap_pq);
+    EXPECT_EQ(swap_res["status"].get<std::string>(), "soft");
+
+    auto pq_bals = l2_call(h.rpc_url(), "tachyoncoin_getTokenBalances", {{"address", pq_trader.address()}});
+    ASSERT_EQ(pq_bals["count"].get<size_t>(), 1u);
+    EXPECT_EQ(std::stoull(pq_bals["balances"][0]["balance"].get<std::string>()), quoted_out);
+
+    // Record full state snapshot before restart
+    auto head_before = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    auto pool_before = l2_call(h.rpc_url(), "tachyoncoin_getDexPool", {{"ca", ca_str}});
+
+    // 8) STOP and RESTART the node on the exact same data_dir — verify 100% deterministic replay!
+    h.stop();
+    auto h2 = start(c);
+
+    auto head_after = l2_call(h2.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head_after["height"].get<uint64_t>(), head_before["height"].get<uint64_t>());
+    EXPECT_EQ(head_after["state_root"].get<std::string>(), head_before["state_root"].get<std::string>());
+    EXPECT_EQ(head_after["block_hash"].get<std::string>(), head_before["block_hash"].get<std::string>());
+
+    auto cov_after = l2_call(h2.rpc_url(), "tachyoncoin_getCovenant", {{"id", vid_str}});
+    EXPECT_EQ(cov_after, cov_rpc);
+
+    auto tok_after = l2_call(h2.rpc_url(), "tachyoncoin_getToken", {{"ca", ca_str}});
+    EXPECT_EQ(tok_after, tok_rpc);
+
+    auto pool_after = l2_call(h2.rpc_url(), "tachyoncoin_getDexPool", {{"ca", ca_str}});
+    EXPECT_EQ(pool_after, pool_before);
+
+    auto pq_bals_after = l2_call(h2.rpc_url(), "tachyoncoin_getTokenBalances", {{"address", pq_trader.address()}});
+    EXPECT_EQ(pq_bals_after, pq_bals);
+
+    auto sup_after = l2_call(h2.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_EQ(std::stoull(sup_after["burned"].get<std::string>()), kTokenCreateBurnBase);
+
+    h2.stop();
+    std::filesystem::remove_all(dir);
+}

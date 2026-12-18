@@ -242,6 +242,11 @@ uint64_t Reader::u64() {
     for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b[i]) << (8 * i);
     return v;
 }
+Id20 Reader::arr20() {
+    Id20 out{};
+    std::memcpy(out.data(), take(20), 20);
+    return out;
+}
 Hash Reader::arr32() {
     Hash h{};
     std::memcpy(h.data(), take(32), 32);
@@ -541,6 +546,61 @@ Pubkey decode_address(std::string_view s) {
         if (!ed25519_point_ok(pk)) throw Error("invalid public key");
     }
     return pk;
+}
+
+std::string encode_id20(std::string_view prefix, const Id20& id) {
+    return std::string(prefix) + hex_encode(id.data(), id.size());
+}
+
+Id20 decode_id20(std::string_view prefix, std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (s.size() != prefix.size() + 40 || s.rfind(prefix, 0) != 0) {
+        throw Error("bad identifier: expected prefix " + std::string(prefix));
+    }
+    auto raw = hex_decode(s.substr(prefix.size()));
+    if (raw.size() != 20) throw Error("bad identifier length");
+    Id20 out{};
+    std::memcpy(out.data(), raw.data(), 20);
+    return out;
+}
+
+Id20 derive_id20(std::string_view domain, const uint8_t* data, size_t n) {
+    std::vector<uint8_t> buf;
+    buf.reserve(domain.size() + n);
+    buf.insert(buf.end(), domain.begin(), domain.end());
+    buf.insert(buf.end(), data, data + n);
+    Hash h = sha256(buf);
+    Id20 out{};
+    std::memcpy(out.data(), h.data(), 20);
+    return out;
+}
+
+std::string encode_vault_id(const Id20& id) { return encode_id20(kVaultIdPrefix, id); }
+Id20 decode_vault_id(std::string_view s) { return decode_id20(kVaultIdPrefix, s); }
+std::string encode_token_ca(const Id20& id) { return encode_id20(kTokenCaPrefix, id); }
+Id20 decode_token_ca(std::string_view s) { return decode_id20(kTokenCaPrefix, s); }
+std::string encode_pool_id(const Id20& id) { return encode_id20(kPoolIdPrefix, id); }
+Id20 decode_pool_id(std::string_view s) { return decode_id20(kPoolIdPrefix, s); }
+
+uint64_t isqrt_u128(u128 x) {
+    if (x == 0) return 0;
+    uint64_t lo = 1;
+    uint64_t hi = UINT64_MAX;
+    uint64_t ans = 1;
+    while (lo <= hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        u128 sq = static_cast<u128>(mid) * static_cast<u128>(mid);
+        if (sq == x) return mid;
+        if (sq < x) {
+            ans = mid;
+            if (mid == UINT64_MAX) break;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
 }
 
 uint64_t now_ms() {

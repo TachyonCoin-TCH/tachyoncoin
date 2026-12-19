@@ -29,6 +29,10 @@ public:
     std::optional<std::vector<uint8_t>> get_ghostdag(const Hash& hash) const;
     void put_dag_tips(const std::vector<Hash>& tips);
     std::vector<Hash> dag_tips() const;
+    void put_undo(const Hash& hash, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_undo(const Hash& hash) const;
+    void delete_undo(const Hash& hash);
+    void delete_batch(uint64_t number);
 
 private:
     struct Impl;

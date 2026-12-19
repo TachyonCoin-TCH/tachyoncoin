@@ -3,6 +3,7 @@
 #include "tachyoncoin/hashstats.hpp"
 #include "tachyoncoin/p2p.hpp"
 #include "tachyoncoin/randomx.hpp"
+#include "tachyoncoin/undo.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -250,6 +251,9 @@ public:
     std::map<Hash, Transaction> conflict_txs;  // signed competing txs we did not admit (served to peers once)
     Hash last_pruned_tip{};
     uint64_t last_prune_ms = 0;
+    std::map<Hash, BlockUndo> undos;
+    uint64_t undo_reorgs_count = 0;
+    uint64_t fallback_replay_reorgs_count = 0;
 
     explicit Node(NodeConfig c)
         : cfg(std::move(c)),
@@ -839,6 +843,13 @@ public:
         }
         check_pow(block);
         // (C-2: the post-fork tx_root that binds the header fields was already checked above.)
+        State before = state;
+        Hash prev_tip_hash = tipb.hash();
+        uint64_t prev_height = tipb.height;
+        Hash prev_virtual = virtual_tip;
+        std::vector<Hash> prev_tips(dag_tips.begin(), dag_tips.end());
+        uint64_t prev_fee = current_min_fee();
+        uint64_t prev_weight = block_weight(tipb);
         auto [next, waves, fees] = execute_coinbase(block);
         (void)fees;
         if (waves != block.waves) throw Error("wave count mismatch");
@@ -871,6 +882,42 @@ public:
             virtual_tip = remembered;
             if (persist) persist_dag_meta(remembered);
         }
+        record_undo(remembered, before, state, prev_tip_hash, prev_height, prev_virtual, prev_tips, prev_fee, prev_weight);
+    }
+
+    void record_undo(const Hash& hash, const State& before, const State& after, const Hash& prev_tip, uint64_t prev_height,
+                     const Hash& prev_virtual, const std::vector<Hash>& prev_tips, uint64_t prev_fee, uint64_t prev_weight) {
+        std::vector<Hash> executed;
+        auto bit = all_blocks.find(hash);
+        if (bit != all_blocks.end())
+            for (const auto& tx : bit->second.txs) executed.push_back(tx.hash());
+        uint64_t applied_weight = bit == all_blocks.end() ? 0 : block_weight(bit->second);
+        BlockUndo undo = capture_undo(before, after, hash, prev_tip, prev_height, prev_virtual, prev_tips, prev_fee, prev_weight,
+                                      applied_weight, executed);
+        undos[hash] = undo;
+        store.put_undo(hash, undo.to_bytes());
+    }
+
+    std::optional<BlockUndo> load_undo(const Hash& hash) {
+        if (auto it = undos.find(hash); it != undos.end()) return it->second;
+        auto raw = store.get_undo(hash);
+        if (!raw) return std::nullopt;
+        try {
+            BlockUndo undo = BlockUndo::from_bytes(*raw);
+            undos[hash] = undo;
+            return undo;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    void drop_stale_batches(uint64_t common) {
+        std::vector<LiveBatch> keep;
+        for (auto& batch : batches) {
+            if (batch.header.last_height > common) store.delete_batch(batch.header.number);
+            else keep.push_back(std::move(batch));
+        }
+        batches = std::move(keep);
     }
 
     Hash tip_work() const {
@@ -921,6 +968,13 @@ public:
         } else if (is_pq_account(block.miner)) {
             throw Error("post-quantum miner payout address is not active yet");
         }
+        State before = dag_states.at(gd.selected_parent);
+        Hash prev_tip_hash = gd.selected_parent;
+        uint64_t prev_height = all_blocks.at(gd.selected_parent).height;
+        Hash prev_virtual = virtual_tip;
+        std::vector<Hash> prev_tips(dag_tips.begin(), dag_tips.end());
+        uint64_t prev_fee = min_fee_for(block.height, gd.selected_parent);
+        uint64_t prev_weight = block_weight(all_blocks.at(gd.selected_parent));
         State next = execute_dag_block(block, gd, true);
         // Wave count is recomputed from the selected-parent state plus this block's own txs.
         auto sched_state = dag_states.at(gd.selected_parent);
@@ -984,14 +1038,80 @@ public:
             rejections.erase(tx.hash());
         }
 
+        record_undo(hash, before, next, prev_tip_hash, prev_height, prev_virtual, prev_tips, prev_fee, prev_weight);
+
         Hash new_virtual = pick_virtual_tip();
         bool extended = new_virtual != virtual_tip;
         if (extended) {
-            install_selected_chain(new_virtual);
+            activate_virtual(new_virtual);
             store.commit_block(tip().height, tip().to_bytes(), {});
             prune_mempool(now_ms());
         }
         return extended;
+    }
+
+    std::vector<Hash> selected_chain(const Hash& tip_hash) const {
+        std::vector<Hash> path;
+        Hash cursor = tip_hash;
+        std::set<Hash> seen;
+        while (cursor != Hash{} && seen.insert(cursor).second) {
+            path.push_back(cursor);
+            auto gd = ghostdag.find(cursor);
+            if (gd == ghostdag.end() || gd->second.selected_parent == Hash{}) break;
+            cursor = gd->second.selected_parent;
+        }
+        std::reverse(path.begin(), path.end());
+        return path;
+    }
+
+    void activate_virtual(const Hash& new_virtual) {
+        Hash old_virtual = virtual_tip;
+        if (old_virtual == Hash{} || old_virtual == new_virtual) {
+            install_selected_chain(new_virtual);
+            return;
+        }
+        auto old_path = selected_chain(old_virtual);
+        auto new_path = selected_chain(new_virtual);
+        size_t i = 0;
+        while (i < old_path.size() && i < new_path.size() && old_path[i] == new_path[i]) ++i;
+        if (i == 0) {
+            install_selected_chain(new_virtual);
+            return;
+        }
+        if (i == old_path.size()) {
+            // Simple extension of the current selected chain: no disconnect.
+            install_selected_chain(new_virtual);
+            return;
+        }
+        bool can_undo = true;
+        for (size_t k = old_path.size(); k > i; --k) {
+            if (!load_undo(old_path[k - 1])) {
+                can_undo = false;
+                break;
+            }
+        }
+        if (!can_undo) {
+            install_selected_chain(new_virtual);
+            ++fallback_replay_reorgs_count;
+            return;
+        }
+        try {
+            for (size_t k = old_path.size(); k > i; --k) {
+                auto undo = load_undo(old_path[k - 1]);
+                apply_undo(state, *undo);
+            }
+            for (size_t k = i; k < new_path.size(); ++k) {
+                auto sit = dag_states.find(new_path[k]);
+                if (sit == dag_states.end()) throw Error("missing DAG state while reconnecting");
+                state = sit->second;
+            }
+            install_selected_chain(new_virtual);
+            if (state.root() != tip().state_root) throw Error("undo DAG reorg state root mismatch");
+            ++undo_reorgs_count;
+        } catch (...) {
+            install_selected_chain(old_virtual);
+            throw;
+        }
     }
 
     bool accept_block(Block block) {
@@ -1062,23 +1182,59 @@ public:
         // bad branch can never leave the node with a half-applied chain.
         auto b_blocks = blocks; auto b_by_hash = by_hash; auto b_included = included;
         auto b_receipts = receipts; auto b_snapshots = snapshots; auto b_withdrawals = withdrawals;
-        auto b_state = state;
+        auto b_state = state; auto b_virtual = virtual_tip; auto b_tips = dag_tips; auto b_batches = batches;
         // Txs in the blocks this reorg disconnects go back to the mempool if still valid.
         std::vector<Transaction> disconnected;
         for (uint64_t h = common + 1; h <= cur_height; ++h)
             if (auto bit = blocks.find(h); bit != blocks.end())
                 for (const auto& t : bit->second.txs) disconnected.push_back(t);
+        bool can_undo = common < cur_height;
+        for (uint64_t h = common + 1; can_undo && h <= cur_height; ++h) {
+            auto bit = blocks.find(h);
+            if (bit == blocks.end() || !load_undo(bit->second.hash())) can_undo = false;
+        }
         try {
-            blocks.clear(); by_hash.clear(); included.clear();
-            receipts.clear(); snapshots.clear(); withdrawals.clear();
-            install_genesis(path.front(), false);
-            for (size_t i = 1; i < path.size(); ++i) check_and_apply(path[i], {}, false);
+            if (can_undo) {
+                while (tip().height > common) {
+                    Block gone = tip();
+                    Hash gh = gone.hash();
+                    auto undo = load_undo(gh);
+                    if (!undo) throw Error("missing undo during rollback");
+                    apply_undo(state, *undo);
+                    for (const auto& tx : gone.txs) {
+                        included.erase(tx.hash());
+                        receipts.erase(tx.hash());
+                        withdrawals.erase(tx.hash());
+                    }
+                    snapshots.erase(gone.height);
+                    by_hash.erase(gh);
+                    blocks.erase(gone.height);
+                    virtual_tip = undo->prev_virtual_tip == Hash{} ? tip().hash() : undo->prev_virtual_tip;
+                    if (!undo->prev_dag_tips.empty()) {
+                        dag_tips.clear();
+                        for (const auto& t : undo->prev_dag_tips) dag_tips.insert(t);
+                    }
+                }
+                if (state.root() != blocks.at(common).state_root) throw Error("undo rollback state root mismatch");
+                for (size_t i = 0; i < path.size(); ++i)
+                    if (path[i].height > common) check_and_apply(path[i], {}, false);
+                if (state.root() != tip().state_root) throw Error("undo reorg state root mismatch");
+                ++undo_reorgs_count;
+            } else {
+                blocks.clear(); by_hash.clear(); included.clear();
+                receipts.clear(); snapshots.clear(); withdrawals.clear();
+                install_genesis(path.front(), false);
+                for (size_t i = 1; i < path.size(); ++i) check_and_apply(path[i], {}, false);
+                ++fallback_replay_reorgs_count;
+            }
         } catch (...) {
             blocks = std::move(b_blocks); by_hash = std::move(b_by_hash); included = std::move(b_included);
             receipts = std::move(b_receipts); snapshots = std::move(b_snapshots);
             withdrawals = std::move(b_withdrawals); state = std::move(b_state);
+            virtual_tip = b_virtual; dag_tips = std::move(b_tips); batches = std::move(b_batches);
             throw;
         }
+        drop_stale_batches(common);
         // Validated: persist the new canonical branch so a restart loads it (H-1).
         // Blocks at or below the fork point are unchanged, so only the new branch is written.
         for (size_t i = 0; i < path.size(); ++i)
@@ -2121,6 +2277,7 @@ struct Handle::Shared {
     std::unique_ptr<detail::Node> node;
     std::unique_ptr<P2pNode> p2p;
     int listen_fd = -1;
+    bool ignore_peer_txs = false;
 };
 
 namespace {
@@ -3052,7 +3209,34 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                 net["banned"] = st.banned;
                 net["tx_requests_in_flight"] = st.tx_requests_in_flight;
                 net["seeds"] = st.seeds;
+                net["persistent_peers"] = st.persistent_peers;
+                net["compact_blocks_sent"] = st.compact_blocks_sent;
+                net["compact_blocks_received"] = st.compact_blocks_received;
+                net["mempool_hit_count"] = st.mempool_hit_count;
+                net["missing_tx_recoveries"] = st.missing_tx_recoveries;
             }
+            net["height"] = node.tip().height;
+            net["mempool"] = node.mempool.size();
+            net["undo_reorgs_count"] = node.undo_reorgs_count;
+            net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
+            result = net;
+        } else if (method == "tachyoncoin_getP2pStats") {
+            nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
+            if (shared.p2p) {
+                auto st = shared.p2p->stats();
+                net["listen"] = shared.p2p->bound();
+                net["inbound"] = st.inbound;
+                net["outbound"] = st.outbound;
+                net["persistent_peers"] = st.persistent_peers;
+                net["compact_blocks_sent"] = st.compact_blocks_sent;
+                net["compact_blocks_received"] = st.compact_blocks_received;
+                net["mempool_hit_count"] = st.mempool_hit_count;
+                net["missing_tx_recoveries"] = st.missing_tx_recoveries;
+                net["known_addresses"] = st.known_addresses;
+                net["banned"] = st.banned;
+            }
+            net["undo_reorgs_count"] = node.undo_reorgs_count;
+            net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
             net["height"] = node.tip().height;
             net["mempool"] = node.mempool.size();
             result = net;
@@ -3641,6 +3825,23 @@ Pubkey Handle::sequencer_pubkey() const {
     return shared->node->parsed.sequencer;
 }
 std::string Handle::p2p_bound() const { return shared && shared->p2p ? shared->p2p->bound() : std::string(); }
+void Handle::testing_ignore_peer_txs(bool ignore) {
+    std::lock_guard lock(shared->mu);
+    shared->ignore_peer_txs = ignore;
+}
+void Handle::testing_drop_undo(const Hash& block_hash) {
+    std::lock_guard lock(shared->mu);
+    shared->node->undos.erase(block_hash);
+    shared->node->store.delete_undo(block_hash);
+}
+uint64_t Handle::undo_reorgs_count() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->undo_reorgs_count;
+}
+uint64_t Handle::fallback_replay_reorgs_count() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->fallback_replay_reorgs_count;
+}
 
 Handle start(NodeConfig cfg) {
     if (cfg.network == NetworkKind::Mainnet) {
@@ -3691,6 +3892,17 @@ Handle start(NodeConfig cfg) {
         pc.tip_hash = [shared] {
             std::lock_guard lock(shared->mu);
             return shared->node->tip().hash();
+        };
+        pc.dag_tips = [shared] {
+            std::lock_guard lock(shared->mu);
+            return std::vector<Hash>(shared->node->dag_tips.begin(), shared->node->dag_tips.end());
+        };
+        pc.mempool_txs = [shared] {
+            std::lock_guard lock(shared->mu);
+            std::vector<Transaction> out;
+            out.reserve(shared->node->mempool.size());
+            for (const auto& m : shared->node->mempool) out.push_back(m.tx);
+            return out;
         };
         pc.block_height = [shared](const Hash& hash) {
             std::lock_guard lock(shared->mu);
@@ -3748,6 +3960,7 @@ Handle start(NodeConfig cfg) {
             }
             hash_out = tx.hash();
             std::lock_guard lock(shared->mu);
+            if (shared->ignore_peer_txs) return TxVerdict::Rejected;
             auto res = shared->node->try_admit(std::move(tx), true, peer, false);
             switch (res.code) {
                 case detail::AdmitCode::Accepted:

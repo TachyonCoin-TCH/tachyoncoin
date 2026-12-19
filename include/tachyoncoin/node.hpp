@@ -172,6 +172,10 @@ public:
     Hash work_of(const Hash& block_hash) const;
     Pubkey sequencer_pubkey() const;
     std::string p2p_bound() const;
+    void testing_drop_undo(const Hash& block_hash);
+    void testing_ignore_peer_txs(bool ignore);
+    uint64_t undo_reorgs_count() const;
+    uint64_t fallback_replay_reorgs_count() const;
 
     struct Shared;
     std::shared_ptr<Shared> shared;

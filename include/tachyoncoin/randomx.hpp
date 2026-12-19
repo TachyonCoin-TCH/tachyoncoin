@@ -8,9 +8,9 @@
 
 namespace tachyoncoin {
 
-// Mainnet Phase 2 activation. 22176 = 11 * 2016, a retarget boundary well above
-// the current chain (~14,600). Override with consensus.randomx_activation_height.
-inline constexpr uint64_t kRandomXActivationHeight = 22176;
+// Mainnet Phase 2 activation. 14700 sits inside the retarget window that runs
+// from 14112 to 16128. Override with consensus.randomx_activation_height.
+inline constexpr uint64_t kRandomXActivationHeight = 14700;
 inline constexpr uint64_t kRandomXNever = ~uint64_t{0};
 inline constexpr uint64_t kRandomXEpochBlocks = 2048;
 inline constexpr uint64_t kRandomXSeedLag = 64;

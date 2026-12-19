@@ -24,7 +24,7 @@ inline constexpr uint64_t kPqActivationHeight = 12300;
 // Before this height, TACH.tx.v4 transactions are rejected by consensus.
 inline constexpr uint64_t kDefiActivationHeight = 12300;
 // Phase 2 (RandomX PoW + dynamic fee market) lives in randomx.hpp / fees.hpp.
-// kRandomXActivationHeight defaults to 22176 on mainnet and testnet.
+// kRandomXActivationHeight defaults to 14700 on mainnet and testnet.
 inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
 inline constexpr uint64_t kDexMinLiquidity = 1000;
 inline constexpr uint64_t kDexFeeBps = 30;

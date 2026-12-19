@@ -64,7 +64,7 @@ Tests use the same right-shift function with a short interval (10 blocks in the 
 
 ## Proof of work
 
-The header is 184 bytes: version, chain-id hash, parent, transaction root, state root, miner pubkey, coinbase, time, compact bits, and nonce. The block id is the double SHA-256 of that header at every height. Before height 22176 that digest is the proof of work. From height 22176 the proof of work is RandomX of the header, keyed by an ancestor block id on a 2048-block epoch with a 64-block lag. The digest is compared to the compact target as a little-endian integer, the same comparison Bitcoin uses. At activation the difficulty resets for CPU RandomX hash rates.
+The header is 184 bytes: version, chain-id hash, parent, transaction root, state root, miner pubkey, coinbase, time, compact bits, and nonce. The block id is the double SHA-256 of that header at every height. Before height 14700 that digest is the proof of work. From height 14700 the proof of work is RandomX of the header, keyed by an ancestor block id on a 2048-block epoch with a 64-block lag. The digest is compared to the compact target as a little-endian integer, the same comparison Bitcoin uses. At activation the difficulty resets for CPU RandomX hash rates. Height 14700 is mid-window, so the retarget at 16128 uses only the RandomX blocks mined since 14700.
 
 Every 2016 blocks the target is adjusted toward a 600-second spacing. The measured timespan is clamped to a factor of four in either direction, and the result is clamped to the proof-of-work limit. Work per block is approximately `2^256 / (target + 1)`. The canonical chain is the most cumulative work. A heavier fork replaces the tip and state is replayed from genesis along the new chain.
 

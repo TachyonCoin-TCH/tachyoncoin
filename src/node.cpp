@@ -432,10 +432,18 @@ public:
         if (activation != kRandomXNever && height > activation) {
             params.pow_limit_bits = randomx_limit_bits();
             if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
-            // A retarget window that still contains SHA-256 blocks would mix incompatible
-            // hash rates. Hold the parent bits until a full RandomX window has elapsed.
-            if (height < activation + params.retarget_interval) return parent_bits;
             uint64_t window = height - params.retarget_interval;
+            // 14700 is mid-window (14112..16128). The first RandomX retarget at 16128
+            // must ignore the SHA-256 prefix and measure only blocks 14700..16127.
+            if (window < activation && activation > 0) {
+                uint64_t rx_blocks = height - activation;
+                if (rx_blocks == 0) return parent_bits;
+                uint64_t first_time = ancestor_time(parent_hash, activation - 1);
+                int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+                PowParams partial = params;
+                partial.retarget_interval = rx_blocks;
+                return retarget_bits(parent_bits, span, partial);
+            }
             uint64_t first_time = ancestor_time(parent_hash, window);
             int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
             return retarget_bits(parent_bits, span, params);

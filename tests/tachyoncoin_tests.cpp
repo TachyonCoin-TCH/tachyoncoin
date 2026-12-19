@@ -2570,8 +2570,12 @@ TEST(Phase2, ConstantsAndSeedEpoch) {
     EXPECT_EQ(kFork1Height, 6048u);
     EXPECT_EQ(kPqActivationHeight, 12300u);
     EXPECT_EQ(kDefiActivationHeight, 12300u);
-    EXPECT_EQ(kRandomXActivationHeight, 22176u);
-    EXPECT_EQ(kRandomXActivationHeight % kRetargetInterval, 0u);
+    EXPECT_EQ(kRandomXActivationHeight, 14700u);
+    EXPECT_EQ(7 * kRetargetInterval, 14112u);
+    EXPECT_EQ(8 * kRetargetInterval, 16128u);
+    EXPECT_GT(kRandomXActivationHeight, 14112u);
+    EXPECT_LT(kRandomXActivationHeight, 16128u);
+    EXPECT_NE(kRandomXActivationHeight % kRetargetInterval, 0u);
     EXPECT_GT(kRandomXActivationHeight, 14600u);
     EXPECT_EQ(kRandomXEpochBlocks, 2048u);
     EXPECT_EQ(kRandomXSeedLag, 64u);
@@ -2588,7 +2592,7 @@ TEST(Phase2, ConstantsAndSeedEpoch) {
     EXPECT_EQ(randomx_seed_height(4096 + kRandomXSeedLag, act), 4096u);
 
     auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-rx-parse\"\n");
-    EXPECT_EQ(cfg.consensus.randomx_activation_height, 22176u);
+    EXPECT_EQ(cfg.consensus.randomx_activation_height, 14700u);
     auto reg = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"tachyoncoin-regtest\"\ndata_dir = \"/tmp/tch-rx-reg\"\n");
     EXPECT_EQ(reg.consensus.randomx_activation_height, kRandomXNever);
     auto over = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"x\"\ndata_dir = \"/tmp/tch-rx-over\"\n"
@@ -2757,10 +2761,29 @@ TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
     EXPECT_EQ(std::stoull(supply["max"].get<std::string>()), kMaxSupplyBase);
     EXPECT_LE(std::stoull(supply["circulating"].get<std::string>()), kMaxSupplyBase);
 
-    // Height 8 is a retarget, but the window still contains SHA-256 blocks, so bits stay put.
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 5}});
-    ASSERT_EQ(leader.tip().height, 8u);
+    // Activation 3 is mid-window for retarget interval 8, matching 14700 inside 14112..16128.
+    // Bits stay at the reset value until the next boundary, then retarget on RandomX blocks only.
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+    ASSERT_EQ(leader.tip().height, 7u);
     EXPECT_EQ(leader.tip().bits, 545259504u);
+    auto before_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(before_retarget["next_retarget_height"], 8);
+    const std::string expected_next = before_retarget["next_bits"].get<std::string>();
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 8u);
+    auto at_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(at_retarget["bits"].get<std::string>(), expected_next);
+    EXPECT_EQ(at_retarget["pow_algorithm"], "randomx");
+    // Height 16 is the next full RandomX window and must also mine and retarget.
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 7}});
+    ASSERT_EQ(leader.tip().height, 15u);
+    auto before_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(before_full["next_retarget_height"], 16);
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 16u);
+    auto at_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(at_full["bits"].get<std::string>(), before_full["next_bits"].get<std::string>());
+    EXPECT_EQ(at_full["pow_algorithm"], "randomx");
 
     leader.stop();
     std::filesystem::remove_all(dir);

@@ -1643,13 +1643,24 @@ public:
                 if (a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             });
+            // Always extend the selected parent. Extra tips are included only when the
+            // resulting mergeset stays within the consensus bound, so a deep stale side
+            // branch cannot make template construction throw "DAG mergeset exceeds...".
+            Hash selected = pick_virtual_tip();
+            if (!dag_tips.count(selected)) selected = ranked.empty() ? parent : ranked.front().second;
+            parents.push_back(selected);
+            auto view = dag_view();
             for (const auto& [w, h] : ranked) {
                 (void)w;
-                parents.push_back(h);
+                if (h == selected) continue;
                 if (parents.size() >= kMaxDagParents) break;
+                std::vector<Hash> trial = parents;
+                trial.push_back(h);
+                if (dag_mergeset_size(view, trial) > kDagMaxMergeset) continue;
+                parents.push_back(h);
             }
             if (parents.empty()) parents.push_back(parent);
-            parent = selected_parent_hash(dag_view(), parents);
+            parent = selected_parent_hash(view, parents);
             height = all_blocks.at(parent).height + 1;
         }
         std::vector<Hash> tx_hashes;

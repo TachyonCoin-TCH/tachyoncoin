@@ -123,9 +123,7 @@ bool dag_in_anticone(const DagView& view, const Hash& a, const Hash& b) {
     return !dag_is_ancestor(view, a, b) && !dag_is_ancestor(view, b, a);
 }
 
-namespace {
-
-std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
     auto past_sp = dag_past(view, selected, true);
     std::set<Hash> merge;
     for (const auto& p : parents) {
@@ -138,6 +136,13 @@ std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const s
     for (const auto& h : merge) {
         if (!past_sp.count(h)) out.push_back(h);
     }
+    return out;
+}
+
+namespace {
+
+std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+    auto out = mergeset_blocks(view, selected, parents);
     if (out.size() > kDagMaxMergeset) throw Error("DAG mergeset exceeds the consensus bound");
     return out;
 }
@@ -203,6 +208,12 @@ bool blue_candidate_ok(const DagView& view, const Hash& candidate, const std::ve
 }
 
 }  // namespace
+
+size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents) {
+    if (parents.empty()) return 0;
+    Hash selected = selected_parent_hash(view, parents);
+    return mergeset_blocks(view, selected, parents).size();
+}
 
 GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_in, uint32_t k) {
     auto parents = parents_in;

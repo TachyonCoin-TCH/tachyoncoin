@@ -3830,6 +3830,87 @@ TEST(Phase4, SelectedChainExtensionMatchesFullReplay) {
     std::filesystem::remove_all(dir);
 }
 
+TEST(Phase4, MiningSkipsDeepSideTipThatWouldOverflowMergeset) {
+    // A stale side branch longer than kDagMaxMergeset must not make template
+    // construction throw. Mining still extends the selected parent and the
+    // resulting block remains consensus-valid.
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-deep-side-tip";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+    auto leader = start(cfg);
+    genesis = leader.genesis();
+
+    const uint64_t main_blocks = kDagMaxMergeset + 8;
+    const uint64_t side_blocks = kDagMaxMergeset + 1;
+    uint64_t ts = leader.tip().timestamp_ms;
+    for (uint64_t i = 0; i < main_blocks; ++i) {
+        ts += 1000;
+        leader.testing_force_mine(ts);
+    }
+    ASSERT_EQ(leader.tip().height, main_blocks);
+    Hash selected_before = leader.tip().hash();
+
+    auto fork_raw = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    Block fork = Block::from_bytes(hex_decode(fork_raw["hex"].get<std::string>()));
+    State side_state = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+    {
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(fork.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>();
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, side_state.tch_minted, true);
+        side_state = apply_coinbase_subsidy(std::move(side_state), fork.miner, fork.coinbase, 0, subsidy,
+                                            cfg.consensus.max_supply);
+    }
+
+    Block side_parent = fork;
+    uint64_t side_ts = fork.timestamp_ms;
+    Hash side_tip{};
+    for (uint64_t i = 0; i < side_blocks; ++i) {
+        side_ts += 3;
+        Block child = mine_manual_dag(cfg, side_parent, {side_parent.hash()}, side_ts, side_state, seq);
+        auto stored = leader.testing_accept(child);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored << " at side block " << i;
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(child.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>();
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, side_state.tch_minted, true);
+        side_state = apply_coinbase_subsidy(std::move(side_state), child.miner, child.coinbase, 0, subsidy,
+                                            cfg.consensus.max_supply);
+        side_parent = child;
+        side_tip = child.hash();
+    }
+    EXPECT_EQ(leader.tip().hash(), selected_before);
+    auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 2u);
+
+    ts = std::max(ts, side_ts) + 1000;
+    EXPECT_NO_THROW(leader.testing_force_mine(ts));
+    EXPECT_EQ(leader.tip().height, main_blocks + 1);
+    EXPECT_EQ(leader.tip().parent, selected_before);
+    EXPECT_FALSE(leader.tip().parent_hashes.empty());
+    bool named_selected = false;
+    bool named_side = false;
+    for (const auto& p : leader.tip().parent_hashes) {
+        if (p == selected_before) named_selected = true;
+        if (p == side_tip) named_side = true;
+    }
+    EXPECT_TRUE(named_selected);
+    EXPECT_FALSE(named_side);
+    auto mined_gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(leader.tip().hash())}});
+    EXPECT_EQ(mined_gd["selected_parent"], hex_encode(selected_before));
+    EXPECT_LE(mined_gd["mergeset_blues"].size() + mined_gd["mergeset_reds"].size(), kDagMaxMergeset + 1);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
 // ============================================================================
 // Phase 1: incremental undo-log reorgs and persistent compact-block P2P
 // ============================================================================

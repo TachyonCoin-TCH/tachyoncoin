@@ -1,12 +1,14 @@
 #include "tachyoncoin/node.hpp"
+#include "tachyoncoin/stark.hpp"
 
 #include <fstream>
 #include <iostream>
+#include <iterator>
 
 namespace {
 
 void usage() {
-    std::cerr << "usage: tachyoncoin-wallet <keygen|keygen-pq|balance|faucet|transfer|withdraw|fees|prove|bridge> [options]\n";
+    std::cerr << "usage: tachyoncoin-wallet <keygen|keygen-pq|balance|faucet|transfer|withdraw|fees|prove|bridge|stark-prove|stark-verify> [options]\n";
 }
 
 std::string flag(int argc, char** argv, const std::string& name) {
@@ -135,6 +137,28 @@ int main(int argc, char** argv) {
             if (!found) throw std::runtime_error("the state root is not in a TachyonCoin OP_RETURN");
             std::cout << proof.dump(2) << "\n";
             return 0;
+        }
+        if (cmd == "stark-prove") {
+            auto proof = tachyoncoin::stark_prove_fibonacci({1, 1});
+            std::cout << tachyoncoin::hex_encode(proof.bytes.data(), proof.bytes.size()) << "\n";
+            return 0;
+        }
+        if (cmd == "stark-verify") {
+            auto hex = flag(argc, argv, "--proof");
+            auto path = flag(argc, argv, "--proof-file");
+            if (hex.empty() && !path.empty()) {
+                std::ifstream in(path);
+                if (!in) throw std::runtime_error("cannot read proof file");
+                hex.assign(std::istreambuf_iterator<char>(in), {});
+                while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r')) hex.pop_back();
+            }
+            if (hex.empty()) throw std::runtime_error("--proof or --proof-file is required");
+            auto bytes = tachyoncoin::hex_decode(hex);
+            auto parsed = tachyoncoin::stark_proof_from_bytes(bytes);
+            std::string err;
+            bool ok = tachyoncoin::stark_verify(parsed.air, parsed.public_inputs, bytes, &err);
+            std::cout << (ok ? "ok" : err) << "\n";
+            return ok ? 0 : 1;
         }
         usage();
         return 2;

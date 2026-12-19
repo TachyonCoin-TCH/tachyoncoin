@@ -112,6 +112,8 @@ The follower has the same genesis block and the same public keys. It pulls block
 
 JSON-RPC methods are named `tachyoncoin_*`. They include chain head, block, transaction, account, fee schedule, send, faucet, batch, Merkle proof, bridge info, withdrawal, `tachyoncoin_getsupply`, `tachyoncoin_getmininginfo`, and `tachyoncoin_generate`.
 
+Phase 3 activates at height 20160 unless `consensus.stark_activation_height` overrides it. After that height the node accepts `TACH.tx.v5` transactions for rollup registration, STARK-verified batch root updates, rollup deposits and proof-checked withdrawals, and the optional shielded pool. The verifier is a hash-based STARK over the Goldilocks field with SHA-256 Merkle commitments and FRI. Shielded notes, rollup escrow, and nullifiers are committed in the state root, so a restart replays them from LevelDB blocks. Read methods include `tachyoncoin_getStarkStatus`, `tachyoncoin_getRollup`, `tachyoncoin_listRollups`, `tachyoncoin_getShieldedPool`, `tachyoncoin_checkNullifier`, and `tachyoncoin_verifyStarkProof`.
+
 ## Bridge
 
 Deposits lock satoshis in a 2-of-3 P2SH multisig and name the recipient in a version `0x02` payload. After N confirmations the leader includes a deposit transaction signed by the federation Ed25519 key. The credit is xSAT, one base unit per satoshi. The follower checks the Bitcoin transaction before accepting that block.

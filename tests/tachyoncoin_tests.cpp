@@ -2885,3 +2885,300 @@ TEST(Phase2, CapPreservedAcrossRandomXBlocks) {
     EXPECT_EQ(after.tch_minted, params.subsidy_at(kRandomXActivationHeight));
     EXPECT_LE(after.tch_minted, kMaxSupplyBase);
 }
+
+// ============================================================================
+// Phase 3: native hash-based zk-STARK, rollups, shielded pool
+// ============================================================================
+
+namespace {
+void put_u64_le(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put_u32_le(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+Hash root_from_acc(uint64_t acc) {
+    Hash h{};
+    for (int i = 0; i < 8; ++i) h[i] = static_cast<uint8_t>(acc >> (8 * i));
+    return h;
+}
+}  // namespace
+
+TEST(Phase3, ConstantsAndActivationDefaults) {
+    EXPECT_EQ(kStarkActivationHeight, 20160u);
+    EXPECT_EQ(kStarkActivationHeight % kRetargetInterval, 0u);
+    EXPECT_GT(kStarkActivationHeight, kRandomXActivationHeight);
+    EXPECT_EQ(kMaxSupplyTch, 30'000'000u);
+    EXPECT_EQ(kGoldilocksModulus, 0xFFFFFFFF00000001ULL);
+    auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-stark-parse\"\n");
+    EXPECT_EQ(cfg.consensus.stark_activation_height, 20160u);
+    auto over = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"x\"\ndata_dir = \"/tmp/tch-stark-over\"\n"
+                                      "[consensus]\nstark_activation_height = 3\n");
+    EXPECT_EQ(over.consensus.stark_activation_height, 3u);
+}
+
+TEST(Phase3, StarkProverVerifierAndTamperRejection) {
+    auto proof = stark_prove_fibonacci({1, 1});
+    std::string err;
+    EXPECT_TRUE(stark_verify(AirKind::Fibonacci, proof.public_inputs, proof.bytes, &err)) << err;
+    auto bad_pub = proof.public_inputs;
+    bad_pub[2] += 1;
+    EXPECT_FALSE(stark_verify(AirKind::Fibonacci, bad_pub, proof.bytes, &err));
+    auto flipped = proof.bytes;
+    flipped[flipped.size() / 3] ^= 0x01;
+    EXPECT_FALSE(stark_verify(AirKind::Fibonacci, proof.public_inputs, flipped, &err));
+    auto path = proof.bytes;
+    path.back() ^= 0x5a;
+    EXPECT_FALSE(stark_verify(AirKind::Fibonacci, proof.public_inputs, path, &err));
+
+    RollupBatchWitness w;
+    w.old_acc = 5;
+    w.da_mix = 9;
+    w.steps.assign(31, 1);
+    auto batch = stark_prove_rollup_batch(w, 4);
+    EXPECT_TRUE(stark_verify(AirKind::RollupBatch, batch.public_inputs, batch.bytes, &err)) << err;
+    auto fri = batch.bytes;
+    fri[fri.size() / 2] ^= 0x02;
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, batch.public_inputs, fri, &err));
+}
+
+TEST(Phase3, PreActivationRejectsStarkTransactions) {
+    auto alice = Keypair::generate();
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
+    EXPECT_FALSE(s.has_stark_state());
+    std::vector<uint8_t> data;
+    put_u64_le(data, 10);
+    put_u64_le(data, 12345);
+    auto tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, data, 1, 0, "tachyoncoin");
+    tx.sign(alice);
+    auto raw = tx.to_bytes();
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(raw.data()), 10), "TACH.tx.v5");
+    auto dec = Transaction::from_bytes(raw);
+    EXPECT_EQ(dec.hash(), tx.hash());
+    EXPECT_THROW(static_check(tx, "tachyoncoin", 1, alice.public_key, true, true, false), Error);
+    EXPECT_THROW(execute(s, {tx}, "tachyoncoin", 1, alice.public_key, true, true, 1, false), Error);
+}
+
+TEST(Phase3, RollupLifecycleEscrowAndInvalidProof) {
+    auto op = Keypair::generate();
+    auto user = Keypair::generate();
+    State s = State::apply_genesis({{op.public_key, 50 * kDecimals}, {user.public_key, 20 * kDecimals}});
+    const uint64_t minted = s.tch_minted;
+
+    uint64_t secret = 99;
+    uint64_t authority = rescue_hash2(secret, 0x57495448ULL);
+    Hash genesis_root = root_from_acc(11);
+    std::vector<uint8_t> reg;
+    reg.insert(reg.end(), genesis_root.begin(), genesis_root.end());
+    put_u64_le(reg, authority);
+    auto rtx = Transaction::stark_tx(op.public_key, StarkOp::RollupRegister, reg, 1, 0, "tachyoncoin");
+    rtx.sign(op);
+    s = execute(s, {rtx}, "tachyoncoin", 1, op.public_key, true, true, 10, true).state;
+    ASSERT_EQ(s.rollups.size(), 1u);
+    Id20 id = s.rollups.begin()->first;
+
+    std::vector<uint8_t> dep;
+    dep.insert(dep.end(), id.begin(), id.end());
+    put_u64_le(dep, 5 * kDecimals);
+    auto dtx = Transaction::stark_tx(user.public_key, StarkOp::RollupDeposit, dep, 1, 0, "tachyoncoin");
+    dtx.sign(user);
+    s = execute(s, {dtx}, "tachyoncoin", 1, op.public_key, true, true, 11, true).state;
+    EXPECT_EQ(s.rollups.at(id).escrow, 5 * kDecimals);
+    EXPECT_EQ(s.tch_minted, minted);
+
+    RollupBatchWitness bw;
+    bw.old_acc = hash_to_field(genesis_root);
+    bw.da_mix = 77;
+    bw.steps.assign(31, 3);
+    auto proof = stark_prove_rollup_batch(bw, 3);
+    Hash new_root = root_from_acc(proof.public_inputs[1]);
+    Hash da = root_from_acc(77);
+    std::vector<uint8_t> batch;
+    batch.insert(batch.end(), id.begin(), id.end());
+    batch.insert(batch.end(), genesis_root.begin(), genesis_root.end());
+    batch.insert(batch.end(), new_root.begin(), new_root.end());
+    batch.insert(batch.end(), da.begin(), da.end());
+    put_u64_le(batch, 3);
+    put_u32_le(batch, static_cast<uint32_t>(proof.bytes.size()));
+    batch.insert(batch.end(), proof.bytes.begin(), proof.bytes.end());
+    auto btx = Transaction::stark_tx(op.public_key, StarkOp::RollupBatch, batch, 1, 1, "tachyoncoin");
+    btx.sign(op);
+    s = execute(s, {btx}, "tachyoncoin", 1, op.public_key, true, true, 12, true).state;
+    EXPECT_EQ(s.rollups.at(id).state_root, new_root);
+    EXPECT_EQ(s.rollups.at(id).batches, 1u);
+
+    auto bad = batch;
+    bad.back() ^= 0x01;
+    auto badtx = Transaction::stark_tx(op.public_key, StarkOp::RollupBatch, bad, 1, 2, "tachyoncoin");
+    badtx.sign(op);
+    EXPECT_THROW(execute(s, {badtx}, "tachyoncoin", 1, op.public_key, true, true, 13, true), Error);
+
+    RollupWithdrawWitness ww;
+    ww.state_acc = hash_to_field(new_root);
+    ww.recipient_acc = hash_to_field(user.public_key);
+    ww.amount = 2 * kDecimals;
+    ww.secret = secret;
+    auto wproof = stark_prove_rollup_withdraw(ww);
+    std::vector<uint8_t> wd;
+    wd.insert(wd.end(), id.begin(), id.end());
+    put_u64_le(wd, 2 * kDecimals);
+    put_u32_le(wd, static_cast<uint32_t>(wproof.bytes.size()));
+    wd.insert(wd.end(), wproof.bytes.begin(), wproof.bytes.end());
+    auto wtx = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, wd, 1, 2, "tachyoncoin", user.public_key);
+    wtx.sign(op);
+    uint64_t before = s.account(user.public_key).balance;
+    s = execute(s, {wtx}, "tachyoncoin", 1, op.public_key, true, true, 14, true).state;
+    EXPECT_EQ(s.account(user.public_key).balance, before + 2 * kDecimals);
+    EXPECT_EQ(s.rollups.at(id).escrow, 3 * kDecimals);
+    EXPECT_EQ(s.tch_minted, minted);
+
+    std::vector<uint8_t> over = wd;
+    // amount is after the 20-byte id
+    over[20] = 0xff;
+    auto otx = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, over, 1, 3, "tachyoncoin", user.public_key);
+    otx.sign(op);
+    EXPECT_THROW(execute(s, {otx}, "tachyoncoin", 1, op.public_key, true, true, 15, true), Error);
+    EXPECT_LE(s.tch_minted, kMaxSupplyBase);
+}
+
+TEST(Phase3, ShieldedPoolLifecycleDoubleSpendAndRestart) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase3-e2e";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.consensus.stark_activation_height = 2;
+    auto h = start(c);
+
+    auto head0 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_FALSE(head0["stark_active"].get<bool>());
+    const std::string cid = head0["chain_id"].get<std::string>();
+    const uint64_t fee = std::stoull(head0["min_fee"].get<std::string>());
+
+    uint64_t sk = 1234567;
+    uint64_t amount = 3 * kDecimals;
+    uint64_t blinding = 42;
+    uint64_t commitment = note_commitment(owner_from_sk(sk), amount, blinding);
+    std::vector<uint8_t> shield;
+    put_u64_le(shield, amount);
+    put_u64_le(shield, commitment);
+    auto early = Transaction::stark_tx(seq.public_key, StarkOp::Shield, shield, fee, 0, cid);
+    early.sign(seq);
+    auto raw_early = early.to_bytes();
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction",
+                         {{"tx", hex_encode(raw_early.data(), raw_early.size())}}),
+                 std::exception);
+
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    auto head2 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_TRUE(head2["stark_active"].get<bool>());
+    auto status = l2_call(h.rpc_url(), "tachyoncoin_getStarkStatus", nlohmann::json::object());
+    EXPECT_TRUE(status["stark_active"].get<bool>());
+
+    auto submit = [&](const Transaction& tx) {
+        auto raw = tx.to_bytes();
+        return l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction", {{"tx", hex_encode(raw.data(), raw.size())}});
+    };
+
+    uint64_t nonce = h.account(seq.public_key).nonce;
+    auto stx = Transaction::stark_tx(seq.public_key, StarkOp::Shield, shield, fee, nonce, cid);
+    stx.sign(seq);
+    submit(stx);
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto pool = l2_call(h.rpc_url(), "tachyoncoin_getShieldedPool", nlohmann::json::object());
+    EXPECT_EQ(pool["escrow"].get<std::string>(), std::to_string(amount));
+    EXPECT_EQ(pool["notes"].get<uint64_t>(), 1u);
+
+    State st = h.state();
+    ShieldedSpendWitness sw;
+    sw.sk = sk;
+    sw.amount_in = amount;
+    sw.blinding_in = blinding;
+    sw.leaf_index = 0;
+    sw.siblings = st.shielded_tree.path(0);
+    sw.amount_out0 = amount;
+    sw.blinding_out0 = 7;
+    sw.owner_out0 = owner_from_sk(sk);
+    sw.amount_out1 = 0;
+    sw.blinding_out1 = 8;
+    sw.owner_out1 = owner_from_sk(1);
+    auto sproof = stark_prove_shielded_spend(sw, st.shielded_tree.root());
+    std::vector<uint8_t> xfer;
+    put_u64_le(xfer, sproof.public_inputs[0]);
+    put_u64_le(xfer, sproof.public_inputs[1]);
+    put_u64_le(xfer, sproof.public_inputs[2]);
+    put_u64_le(xfer, sproof.public_inputs[3]);
+    put_u32_le(xfer, static_cast<uint32_t>(sproof.bytes.size()));
+    xfer.insert(xfer.end(), sproof.bytes.begin(), sproof.bytes.end());
+    nonce = h.account(seq.public_key).nonce;
+    auto ttx = Transaction::stark_tx(seq.public_key, StarkOp::ShieldedTransfer, xfer, fee, nonce, cid);
+    ttx.sign(seq);
+    submit(ttx);
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto spent = l2_call(h.rpc_url(), "tachyoncoin_checkNullifier", {{"nullifier", sproof.public_inputs[1]}});
+    EXPECT_TRUE(spent["spent"].get<bool>());
+
+    nonce = h.account(seq.public_key).nonce;
+    auto dup = Transaction::stark_tx(seq.public_key, StarkOp::ShieldedTransfer, xfer, fee, nonce, cid);
+    dup.sign(seq);
+    EXPECT_THROW(execute(h.state(), {dup}, cid, fee, seq.public_key, true, true, h.head().height + 1, true), Error);
+
+    // Unshield the replacement note at leaf 1 (transfer appended two notes).
+    st = h.state();
+    ShieldedSpendWitness uw = sw;
+    uw.amount_in = amount;
+    uw.blinding_in = 7;
+    uw.leaf_index = 1;
+    uw.siblings = st.shielded_tree.path(1);
+    uw.amount_out0 = 0;
+    uw.amount_out1 = 0;
+    uw.withdraw_amount = amount;
+    uw.fee = 0;
+    auto uproof = stark_prove_shielded_spend(uw, st.shielded_tree.root());
+    std::vector<uint8_t> unshield;
+    put_u64_le(unshield, uproof.public_inputs[0]);
+    put_u64_le(unshield, uproof.public_inputs[1]);
+    put_u64_le(unshield, amount);
+    put_u32_le(unshield, static_cast<uint32_t>(uproof.bytes.size()));
+    unshield.insert(unshield.end(), uproof.bytes.begin(), uproof.bytes.end());
+    nonce = h.account(seq.public_key).nonce;
+    auto utx = Transaction::stark_tx(seq.public_key, StarkOp::Unshield, unshield, fee, nonce, cid, bob.public_key);
+    utx.sign(seq);
+    submit(utx);
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    EXPECT_EQ(h.account(bob.public_key).balance, amount);
+    auto pool2 = l2_call(h.rpc_url(), "tachyoncoin_getShieldedPool", nlohmann::json::object());
+    EXPECT_EQ(pool2["escrow"].get<std::string>(), "0");
+
+    auto supply = l2_call(h.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_EQ(supply["max"].get<std::string>(), std::to_string(kMaxSupplyBase));
+    Hash root_before = h.head().state_root;
+    h.stop();
+
+    auto h2 = start(c);
+    EXPECT_EQ(h2.head().state_root, root_before);
+    auto pool3 = l2_call(h2.rpc_url(), "tachyoncoin_getShieldedPool", nlohmann::json::object());
+    EXPECT_EQ(pool3["escrow"].get<std::string>(), "0");
+    EXPECT_TRUE(l2_call(h2.rpc_url(), "tachyoncoin_checkNullifier", {{"nullifier", sproof.public_inputs[1]}})["spent"].get<bool>());
+    h2.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase3, InvalidConservationProofRejected) {
+    ShieldedTree tree;
+    uint64_t sk = 5, amt = 100, blind = 9;
+    tree.append(note_commitment(owner_from_sk(sk), amt, blind));
+    ShieldedSpendWitness sw;
+    sw.sk = sk;
+    sw.amount_in = amt;
+    sw.blinding_in = blind;
+    sw.leaf_index = 0;
+    sw.siblings = tree.path(0);
+    sw.amount_out0 = 60;
+    sw.amount_out1 = 50;
+    sw.fee = 0;
+    sw.owner_out0 = 1;
+    sw.owner_out1 = 2;
+    EXPECT_THROW(stark_prove_shielded_spend(sw, tree.root()), Error);
+}

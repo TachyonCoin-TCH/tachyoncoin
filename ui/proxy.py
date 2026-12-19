@@ -60,6 +60,10 @@ BANNED = (
     ("Bitcoin", "settlement"),
     ("BITCOIN", "SETTLEMENT"),
 )
+# Phase 4 GHOSTDAG: 1-second blue blocks mint subsidy/600 from this height.
+DAG_ACTIVATION_HEIGHT = 14_700
+DAG_EMISSION_SCALE = 600
+BLOCK_MAGICS = (b"TACH.block.v2", b"TACH.block.v3", b"TACH.block.v4")
 
 
 def scrub(value):
@@ -141,14 +145,73 @@ def rpc_call(url: str, method: str, params=None, timeout: float = 3.0):
     return data["result"]
 
 
+def read_dag_activation_height(source, default: int = DAG_ACTIVATION_HEIGHT) -> int:
+    """Use the node's dag_activation_height when present; otherwise 14,700."""
+    if isinstance(source, dict) and source.get("dag_activation_height") not in (None, ""):
+        value = as_int(source.get("dag_activation_height"), default)
+        if value > 0:
+            return value
+    return default
+
+
+def dag_mapped_height(height: int, activation: int = DAG_ACTIVATION_HEIGHT) -> int:
+    if height < activation:
+        return height
+    return activation + (height - activation) // DAG_EMISSION_SCALE
+
+
+def block_reward_base(
+    height: int,
+    *,
+    dag_activation_height: int = DAG_ACTIVATION_HEIGHT,
+    initial: int = INITIAL_SUBSIDY,
+    interval: int = HALVING_INTERVAL,
+    is_blue: bool = True,
+) -> int:
+    """Subsidy in base units. Pre-DAG blocks pay the era subsidy (50 TCH at launch).
+
+    From dag_activation_height, each blue block pays subsidy/600 (8,333,333 =
+    0.08333333 TCH while the era subsidy is 50 TCH). Red blocks pay 0.
+    """
+    if height < 0:
+        return 0
+    if height < dag_activation_height:
+        return subsidy_at(height, initial, interval)
+    if not is_blue:
+        return 0
+    mapped = dag_mapped_height(height, dag_activation_height)
+    return subsidy_at(mapped, initial, interval) // DAG_EMISSION_SCALE
+
+
+def recent_block_reward_base(
+    raw,
+    parsed,
+    height: int,
+    *,
+    dag_activation_height: int = DAG_ACTIVATION_HEIGHT,
+    initial: int = INITIAL_SUBSIDY,
+    interval: int = HALVING_INTERVAL,
+) -> int:
+    """Prefer the node's coinbase (blue scaled payout, red 0); fall back to the schedule."""
+    if isinstance(raw, dict) and raw.get("coinbase") not in (None, ""):
+        return as_int(raw.get("coinbase"))
+    if isinstance(parsed, dict) and parsed.get("coinbase") is not None:
+        return as_int(parsed.get("coinbase"))
+    return block_reward_base(
+        height,
+        dag_activation_height=dag_activation_height,
+        initial=initial,
+        interval=interval,
+    )
+
+
 def parse_block_header(hex_text: str):
     try:
         raw = bytes.fromhex(hex_text)
     except ValueError:
         return None
-    magic_v2 = b"TACH.block.v2"
-    magic_v3 = b"TACH.block.v3"
-    if len(raw) < 15 or not (raw.startswith(magic_v2) or raw.startswith(magic_v3)):
+    magic = next((item for item in BLOCK_MAGICS if raw.startswith(item)), None)
+    if magic is None or len(raw) < 15:
         return None
     i = 13
 
@@ -160,30 +223,68 @@ def parse_block_header(hex_text: str):
         i += n
         return chunk
 
-    try:
+    def need_str():
         n = int.from_bytes(need(2), "little")
-        need(n)
+        return need(n)
+
+    try:
+        chain_id = need_str().decode("utf-8", "replace")
         height = int.from_bytes(need(8), "little")
-        need(32)
-        need(8)
+        parent = need(32)
+        slot = int.from_bytes(need(8), "little")
         timestamp_ms = int.from_bytes(need(8), "little")
-        need(32)
-        need(32)
-        need(4)
+        state_root = need(32)
+        tx_root = need(32)
+        waves = int.from_bytes(need(4), "little")
         coinbase = int.from_bytes(need(8), "little")
         bits = int.from_bytes(need(4), "little")
         nonce = int.from_bytes(need(4), "little")
         miner = need(32)
     except ValueError:
         return None
-    return {
+    parsed = {
+        "version": magic.decode(),
+        "chain_id": chain_id,
         "height": height,
+        "parent": parent.hex(),
+        "slot": slot,
         "timestamp_ms": timestamp_ms,
+        "state_root": state_root.hex(),
+        "tx_root": tx_root.hex(),
+        "waves": waves,
         "coinbase": coinbase,
         "bits": bits,
         "nonce": nonce,
         "miner": encode_address(miner),
+        "coinbase_message": "",
+        "parent_hashes": [],
+        "tx_count": 0,
     }
+    # Header-only slices still yield miner/coinbase. Full bodies fill v3/v4 extras.
+    try:
+        if i + 4 > len(raw):
+            return parsed
+        ntx = int.from_bytes(need(4), "little")
+        if ntx > 10000:
+            return parsed
+        for _ in range(ntx):
+            ln = int.from_bytes(need(4), "little")
+            if ln > 1_000_000:
+                raise ValueError("tx too large")
+            need(ln)
+        parsed["tx_count"] = ntx
+        if magic in (b"TACH.block.v3", b"TACH.block.v4"):
+            parsed["coinbase_message"] = need_str().decode("utf-8", "replace")
+        if magic == b"TACH.block.v4":
+            np = int.from_bytes(need(4), "little")
+            if np == 0 or np > 10:
+                raise ValueError("DAG parent count")
+            parsed["parent_hashes"] = [need(32).hex() for _ in range(np)]
+        if i + 64 <= len(raw):
+            parsed["signature"] = need(64).hex()
+    except ValueError:
+        pass
+    return parsed
 
 
 def tx_view(tx: dict, height: int, wallet: str) -> dict:
@@ -441,9 +542,12 @@ class Bridge:
             h = f.get("hash") or ""
             if not h:
                 continue
+            coinbase = None
             try:
                 blk = rpc_call(url, "tachyoncoin_getBlockByHash", {"hash": h}, timeout=1.5)
                 active, height = True, as_int(blk.get("height"))
+                if isinstance(blk, dict) and blk.get("coinbase") not in (None, ""):
+                    coinbase = as_int(blk.get("coinbase"))
             except RuntimeError as exc:
                 if "main chain" in str(exc) or "no block" in str(exc):
                     active, height = False, f.get("height") or 0
@@ -451,10 +555,13 @@ class Bridge:
                     continue  # node busy or older node: leave as is
             except Exception:
                 continue
-            if f.get("active") != active or (height and f.get("height") != height):
+            reward_changed = coinbase is not None and str(coinbase) != str(f.get("reward_base"))
+            if f.get("active") != active or (height and f.get("height") != height) or reward_changed:
                 f["active"] = active
                 if height:
                     f["height"] = height
+                if coinbase is not None:
+                    f["reward_base"] = str(coinbase)
                 changed = True
         if changed:
             with self._mu:
@@ -466,6 +573,8 @@ class Bridge:
                         cur = dict(cur)
                         cur["active"] = upd.get("active", True)
                         cur["height"] = upd.get("height", cur.get("height", 0))
+                        if upd.get("reward_base") is not None:
+                            cur["reward_base"] = upd.get("reward_base")
                     new.append(cur)
                 self.found = new
                 self.session_earn = sum(as_int(f.get("reward_base")) for f in new if f.get("active", True))
@@ -888,7 +997,19 @@ class Bridge:
         height = as_int(head.get("height"))
         bits = bits_int(info.get("bits") or "207fffff")
         interval = as_int(supply.get("halving_interval"), HALVING_INTERVAL)
-        reward = as_int(supply.get("next_block_reward"), subsidy_at(height + 1, INITIAL_SUBSIDY, interval))
+        initial = as_int(supply.get("initial_subsidy"), INITIAL_SUBSIDY)
+        dag_height = read_dag_activation_height(head if head.get("dag_activation_height") not in (None, "") else info)
+        next_height = height + 1
+        scheduled = block_reward_base(
+            next_height,
+            dag_activation_height=dag_height,
+            initial=initial,
+            interval=interval,
+        )
+        if next_height >= dag_height:
+            reward = scheduled
+        else:
+            reward = as_int(supply.get("next_block_reward"), scheduled)
         nxt = as_int(supply.get("next_halving_height"), next_halving_height(height, interval))
         blocks = []
         start = max(0, height - 7)
@@ -898,8 +1019,20 @@ class Bridge:
             except Exception:
                 continue
             parsed = parse_block_header(str(raw.get("hex") or ""))
-            reward_paid = parsed["coinbase"] if parsed else subsidy_at(block_height, as_int(supply.get("initial_subsidy"), INITIAL_SUBSIDY), interval)
-            miner = parsed["miner"] if parsed else str(head.get("sequencer") or "")
+            reward_paid = recent_block_reward_base(
+                raw,
+                parsed,
+                block_height,
+                dag_activation_height=dag_height,
+                initial=initial,
+                interval=interval,
+            )
+            if parsed and parsed.get("miner"):
+                miner = parsed["miner"]
+            elif raw.get("miner"):
+                miner = str(raw.get("miner"))
+            else:
+                miner = str(head.get("sequencer") or "")
             txs = [tx_view(tx, block_height, self.wallet.address) for tx in (raw.get("txs") or [])]
             blocks.append(
                 {
@@ -1003,11 +1136,33 @@ class Bridge:
                             gen_params["token"] = self.rpc_token
                         result = rpc_call(url, "tachyoncoin_generate", gen_params, timeout=120)
                         mined = result.get("blocks") if isinstance(result, dict) else []
+                        found_now = []
+                        if isinstance(mined, list):
+                            for block_hash in mined:
+                                found_reward, found_height = reward, 0
+                                try:
+                                    mined_block = rpc_call(
+                                        url, "tachyoncoin_getBlockByHash", {"hash": str(block_hash)}, timeout=2.0
+                                    )
+                                    if isinstance(mined_block, dict):
+                                        found_height = as_int(mined_block.get("height"))
+                                        if mined_block.get("coinbase") not in (None, ""):
+                                            found_reward = as_int(mined_block.get("coinbase"))
+                                except Exception:
+                                    pass
+                                found_now.append(
+                                    {
+                                        "height": found_height,
+                                        "reward_base": str(found_reward),
+                                        "hash": str(block_hash),
+                                        "active": True,
+                                    }
+                                )
                         with self._mu:
                             self.mine_error = None
-                            if self.mining_live and isinstance(mined, list):
-                                for block_hash in mined:
-                                    self.found.insert(0, {"height": 0, "reward_base": str(reward), "hash": str(block_hash), "active": True})
+                            if self.mining_live and found_now:
+                                for item in found_now:
+                                    self.found.insert(0, item)
                                 del self.found[50:]
                                 self.session_earn = sum(as_int(f.get("reward_base")) for f in self.found if f.get("active", True))
                 except Exception as exc:

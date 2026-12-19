@@ -33,8 +33,28 @@ const char* kind_str(TxKind k) {
             return "deposit";
         case TxKind::Defi:
             return "defi";
+        case TxKind::Stark:
+            return "stark";
     }
     return "unknown";
+}
+
+const char* stark_op_str(StarkOp op) {
+    switch (op) {
+        case StarkOp::None: return "none";
+        case StarkOp::RollupRegister: return "rollup_register";
+        case StarkOp::RollupBatch: return "rollup_batch";
+        case StarkOp::RollupDeposit: return "rollup_deposit";
+        case StarkOp::RollupWithdraw: return "rollup_withdraw";
+        case StarkOp::Shield: return "shield";
+        case StarkOp::ShieldedTransfer: return "shielded_transfer";
+        case StarkOp::Unshield: return "unshield";
+    }
+    return "unknown";
+}
+
+bool is_valid_stark_op(uint8_t op) {
+    return op >= 1 && op <= 7;
 }
 
 const char* defi_op_str(DefiOp op) {
@@ -356,8 +376,34 @@ Transaction Transaction::dex_swap(Pubkey trader, Id20 token_ca, uint8_t directio
     return make_defi_tx(trader, DefiOp::DexSwap, std::move(d), fee, nonce, std::move(chain_id));
 }
 
+Transaction Transaction::stark_tx(Pubkey sender, StarkOp op, std::vector<uint8_t> data, uint64_t fee, uint64_t nonce,
+                                 std::string chain_id, Pubkey receiver) {
+    Transaction tx;
+    tx.kind = TxKind::Stark;
+    tx.asset = kAssetTch;
+    tx.sender = sender;
+    tx.receiver = receiver == Pubkey{} ? sender : receiver;
+    tx.fee = fee;
+    tx.nonce = nonce;
+    tx.chain_id = std::move(chain_id);
+    tx.stark_op = op;
+    tx.stark_data = std::move(data);
+    tx.locks = {sender};
+    if (tx.receiver != sender) tx.locks.push_back(tx.receiver);
+    sort_unique(tx.locks);
+    return tx;
+}
+
 std::vector<Pubkey> Transaction::required_locks() const {
     if (kind == TxKind::Withdraw || kind == TxKind::Defi) return {sender};
+    if (kind == TxKind::Stark) {
+        if (receiver != sender) {
+            std::vector<Pubkey> v{sender, receiver};
+            sort_unique(v);
+            return v;
+        }
+        return {sender};
+    }
     std::vector<Pubkey> v{sender, receiver};
     sort_unique(v);
     return v;
@@ -398,6 +444,24 @@ bool Transaction::is_pq() const {
 }
 
 std::vector<uint8_t> Transaction::signing_preimage() const {
+    if (kind == TxKind::Stark) {
+        std::vector<uint8_t> out;
+        out.reserve(96 + chain_id.size() + locks.size() * 32 + stark_data.size());
+        out.insert(out.end(), {'T', 'A', 'C', 'H', '.', 't', 'x', '.', 'v', '5'});
+        out.push_back(static_cast<uint8_t>(sig_scheme));
+        append_str(out, chain_id);
+        out.push_back(static_cast<uint8_t>(kind));
+        out.insert(out.end(), sender.begin(), sender.end());
+        out.insert(out.end(), receiver.begin(), receiver.end());
+        append_u64(out, fee);
+        append_u64(out, nonce);
+        append_u16(out, static_cast<uint16_t>(locks.size()));
+        for (const auto& lock : locks) out.insert(out.end(), lock.begin(), lock.end());
+        out.push_back(static_cast<uint8_t>(stark_op));
+        append_u32(out, static_cast<uint32_t>(stark_data.size()));
+        out.insert(out.end(), stark_data.begin(), stark_data.end());
+        return out;
+    }
     if (kind == TxKind::Defi) {
         std::vector<uint8_t> out;
         out.reserve(96 + chain_id.size() + locks.size() * 32 + defi_data.size());
@@ -487,6 +551,45 @@ std::vector<uint8_t> Transaction::to_bytes() const {
     return out;
 }
 Transaction Transaction::from_bytes(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() >= 10 && std::memcmp(bytes.data(), "TACH.tx.v5", 10) == 0) {
+        Reader r(bytes);
+        r.expect("TACH.tx.v5");
+        Transaction tx;
+        uint8_t scheme = r.u8();
+        if (scheme == static_cast<uint8_t>(SigScheme::Ed25519)) tx.sig_scheme = SigScheme::Ed25519;
+        else if (scheme == static_cast<uint8_t>(SigScheme::MlDsa44)) tx.sig_scheme = SigScheme::MlDsa44;
+        else throw Error("malformed bytes: unsupported sig scheme");
+        tx.chain_id = r.str();
+        uint8_t kind = r.u8();
+        if (kind != static_cast<uint8_t>(TxKind::Stark)) throw Error("malformed bytes: v5 tx kind");
+        tx.kind = TxKind::Stark;
+        tx.asset = kAssetTch;
+        tx.sender = r.arr32();
+        tx.receiver = r.arr32();
+        tx.fee = r.u64();
+        tx.nonce = r.u64();
+        auto nlocks = r.u16();
+        if (nlocks > 16) throw Error("malformed bytes: too many locks");
+        for (int i = 0; i < nlocks; ++i) tx.locks.push_back(r.arr32());
+        uint8_t op = r.u8();
+        if (!is_valid_stark_op(op)) throw Error("malformed bytes: unknown stark op");
+        tx.stark_op = static_cast<StarkOp>(op);
+        uint32_t dlen = r.u32();
+        if (dlen > kMaxStarkDataBytes) throw Error("malformed bytes: stark payload too large");
+        tx.stark_data = r.bytes(dlen);
+        if (tx.sig_scheme == SigScheme::MlDsa44) {
+            uint16_t pk_len = r.u16();
+            if (pk_len != kPqPubkeyBytes) throw Error("malformed bytes: pq pubkey length");
+            tx.pq_pubkey = r.bytes(pk_len);
+            uint16_t sig_len = r.u16();
+            if (sig_len != kPqSigBytes) throw Error("malformed bytes: pq sig length");
+            tx.pq_signature = r.bytes(sig_len);
+        } else {
+            tx.signature = r.arr64();
+        }
+        if (!r.done()) throw Error("malformed bytes: trailing tx bytes");
+        return tx;
+    }
     if (bytes.size() >= 10 && std::memcmp(bytes.data(), "TACH.tx.v4", 10) == 0) {
         Reader r(bytes);
         r.expect("TACH.tx.v4");

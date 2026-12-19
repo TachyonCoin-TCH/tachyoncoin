@@ -582,6 +582,8 @@ std::string encode_token_ca(const Id20& id) { return encode_id20(kTokenCaPrefix,
 Id20 decode_token_ca(std::string_view s) { return decode_id20(kTokenCaPrefix, s); }
 std::string encode_pool_id(const Id20& id) { return encode_id20(kPoolIdPrefix, id); }
 Id20 decode_pool_id(std::string_view s) { return decode_id20(kPoolIdPrefix, s); }
+std::string encode_rollup_id(const Id20& id) { return encode_id20(kRollupIdPrefix, id); }
+Id20 decode_rollup_id(std::string_view s) { return decode_id20(kRollupIdPrefix, s); }
 
 uint64_t isqrt_u128(u128 x) {
     if (x == 0) return 0;

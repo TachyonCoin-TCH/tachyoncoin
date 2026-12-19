@@ -23,6 +23,7 @@ inline constexpr char kPqAddressPrefix[] = "tchq1";
 inline constexpr char kVaultIdPrefix[] = "tchv1";
 inline constexpr char kTokenCaPrefix[] = "tcht1";
 inline constexpr char kPoolIdPrefix[] = "tchp1";
+inline constexpr char kRollupIdPrefix[] = "tchr1";
 inline constexpr size_t kPqSeedBytes = 32;
 inline constexpr size_t kPqPubkeyBytes = 1312;
 inline constexpr size_t kPqSecretKeyBytes = 2560;
@@ -120,6 +121,8 @@ std::string encode_token_ca(const Id20& id);
 Id20 decode_token_ca(std::string_view s);
 std::string encode_pool_id(const Id20& id);
 Id20 decode_pool_id(std::string_view s);
+std::string encode_rollup_id(const Id20& id);
+Id20 decode_rollup_id(std::string_view s);
 uint64_t isqrt_u128(u128 x);
 
 uint64_t now_ms();

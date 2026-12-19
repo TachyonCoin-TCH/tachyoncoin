@@ -34,6 +34,7 @@ struct ConsensusConfig {
     uint64_t pq_activation_height = kPqActivationHeight;  // height where ML-DSA-44 (tchq1...) activates
     uint64_t defi_activation_height = kDefiActivationHeight;  // height where TACH.tx.v4 (covenants/tokens/DEX) activates
     uint64_t randomx_activation_height = kRandomXActivationHeight;  // Phase 2: RandomX PoW and fee market
+    uint64_t stark_activation_height = kStarkActivationHeight;  // Phase 3: native STARK verifier, rollups, shielded pool
     uint32_t randomx_start_bits = 0;  // 0 = network default (easy on regtest, calibrated on mainnet)
     uint32_t randomx_pow_limit_bits = 0;  // 0 = network default
     std::string randomx_mode = "light";  // light (~256 MB) or fast (~2 GB dataset)

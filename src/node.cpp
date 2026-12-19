@@ -536,11 +536,13 @@ public:
     std::tuple<State, uint32_t, uint64_t> execute_coinbase(const Block& block) const {
         const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
         const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
+        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
         if (!pq_active && is_pq_account(block.miner)) {
             throw Error("post-quantum miner payout address is not active yet");
         }
         const uint64_t need_fee = min_fee_for(block.height, block.parent);
-        auto exec = execute(state, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height);
+        auto exec = execute(state, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
+                            stark_active);
         uint64_t fees = 0;
         for (const auto& tx : block.txs) fees += tx.fee;
         State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
@@ -865,7 +867,8 @@ public:
             const uint64_t next_h = tip().height + 1;
             const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
             const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
-            static_check(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active);
+            const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
+            static_check(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active, stark_active);
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
@@ -920,10 +923,11 @@ public:
         const uint64_t next_h = tip().height + 1;
         const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
         const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
+        const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
         const bool phase2 = randomx_active(next_h);
         const uint64_t need_fee = current_min_fee();
         auto prepared = prepare_block(state, pool, cfg.chain_id, need_fee, parsed.federation, cfg.max_txs_per_slot, pq_active,
-                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2);
+                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -1538,6 +1542,7 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.defi_activation_height = getu("consensus", "defi_activation_height", kDefiActivationHeight);
     const uint64_t default_rx = cfg.network == NetworkKind::Regtest ? kRandomXNever : kRandomXActivationHeight;
     cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
+    cfg.consensus.stark_activation_height = getu("consensus", "stark_activation_height", kStarkActivationHeight);
     cfg.consensus.randomx_start_bits = static_cast<uint32_t>(getu("consensus", "randomx_start_bits", 0));
     cfg.consensus.randomx_pow_limit_bits = static_cast<uint32_t>(getu("consensus", "randomx_pow_limit_bits", 0));
     cfg.consensus.randomx_mode = get("consensus", "randomx_mode", "light");
@@ -1681,6 +1686,7 @@ nlohmann::json full_block_json(detail::Node& node, const Block& block) {
                        {"sig_scheme", sig_scheme_str(tx.sig_scheme)},
                        {"post_quantum", tx.is_pq()}};
         if (tx.is_defi()) tj["defi_op"] = defi_op_str(tx.defi_op);
+        if (tx.is_stark()) tj["stark_op"] = stark_op_str(tx.stark_op);
         txs.push_back(std::move(tj));
     }
     auto block_bytes = block.to_bytes();
@@ -1925,6 +1931,7 @@ nlohmann::json pending_tx_json(const detail::Node& node, const Transaction& tx) 
     st["sig_scheme"] = sig_scheme_str(tx.sig_scheme);
     st["post_quantum"] = tx.is_pq();
     if (tx.is_defi()) st["defi_op"] = defi_op_str(tx.defi_op);
+    if (tx.is_stark()) st["stark_op"] = stark_op_str(tx.stark_op);
     return st;
 }
 
@@ -1974,7 +1981,9 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"defi_activation_height", node.cfg.consensus.defi_activation_height},
                       {"defi_active", tip.height >= node.cfg.consensus.defi_activation_height},
                       {"randomx_activation_height", node.cfg.consensus.randomx_activation_height},
-                      {"randomx_active", node.randomx_active(tip.height + 1)}};
+                      {"randomx_active", node.randomx_active(tip.height + 1)},
+                      {"stark_activation_height", node.cfg.consensus.stark_activation_height},
+                      {"stark_active", tip.height >= node.cfg.consensus.stark_activation_height}};
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
@@ -2146,6 +2155,7 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                                        {"block_hash", hex_encode(b.hash())},
                                        {"timestamp_ms", b.timestamp_ms}};
                         if (tx.is_defi()) tj["defi_op"] = defi_op_str(tx.defi_op);
+        if (tx.is_stark()) tj["stark_op"] = stark_op_str(tx.stark_op);
                         arr.push_back(std::move(tj));
                         if (arr.size() >= limit) break;
                     }
@@ -2295,6 +2305,62 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"new_reserve_out", std::to_string(q.new_reserve_out)},
                       {"fee_bps", q.fee_bps},
                       {"price_impact_bps", q.price_impact_bps}};
+        } else if (method == "tachyoncoin_getStarkStatus") {
+            result = {{"stark_activation_height", node.cfg.consensus.stark_activation_height},
+                      {"stark_active", node.tip().height >= node.cfg.consensus.stark_activation_height},
+                      {"field", "goldilocks"},
+                      {"hash", "sha256"},
+                      {"fri_queries", kStarkFriQueries},
+                      {"security_bits", kStarkSecurityBits},
+                      {"rollup_count", node.state.rollups.size()},
+                      {"shielded_escrow", std::to_string(node.state.shielded_escrow)},
+                      {"shielded_root", std::to_string(node.state.shielded_tree.root())},
+                      {"shielded_notes", node.state.shielded_tree.next_index()}};
+        } else if (method == "tachyoncoin_getRollup") {
+            auto id = decode_rollup_id(arg(params, "id", 0).get<std::string>());
+            auto it = node.state.rollups.find(id);
+            if (it == node.state.rollups.end()) throw Error("rollup not found");
+            const auto& r = it->second;
+            result = {{"id", encode_rollup_id(r.id)},
+                      {"operator", encode_address(r.operator_pk)},
+                      {"state_root", hex_encode(r.state_root)},
+                      {"vk", hex_encode(r.vk)},
+                      {"da_commitment", hex_encode(r.da_commitment)},
+                      {"authority", std::to_string(r.authority)},
+                      {"escrow", std::to_string(r.escrow)},
+                      {"batches", r.batches},
+                      {"tx_count", r.last_tx_count}};
+        } else if (method == "tachyoncoin_listRollups") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [id, r] : node.state.rollups) {
+                arr.push_back({{"id", encode_rollup_id(id)},
+                               {"state_root", hex_encode(r.state_root)},
+                               {"escrow", std::to_string(r.escrow)},
+                               {"batches", r.batches}});
+            }
+            result = arr;
+        } else if (method == "tachyoncoin_getShieldedPool") {
+            result = {{"escrow", std::to_string(node.state.shielded_escrow)},
+                      {"root", std::to_string(node.state.shielded_tree.root())},
+                      {"notes", node.state.shielded_tree.next_index()},
+                      {"nullifiers", node.state.shielded_nullifiers.size()},
+                      {"roots", node.state.shielded_roots.size()}};
+        } else if (method == "tachyoncoin_checkNullifier") {
+            uint64_t nul = uint_arg(arg(params, "nullifier", 0), 0);
+            result = {{"nullifier", std::to_string(nul)}, {"spent", node.state.shielded_nullifiers.count(nul) != 0}};
+        } else if (method == "tachyoncoin_verifyStarkProof") {
+            std::string air_name = arg(params, "air", 0).get<std::string>();
+            AirKind air = AirKind::Fibonacci;
+            if (air_name == "rollup_batch") air = AirKind::RollupBatch;
+            else if (air_name == "rollup_withdraw") air = AirKind::RollupWithdraw;
+            else if (air_name == "shielded_spend") air = AirKind::ShieldedSpend;
+            else if (air_name != "fibonacci") throw Error("unknown stark air");
+            std::vector<uint64_t> pub;
+            for (const auto& v : arg(params, "public_inputs", 1)) pub.push_back(uint_arg(v, 0));
+            auto proof = hex_decode(arg(params, "proof", 2).get<std::string>());
+            std::string err;
+            bool ok = stark_verify(air, pub, proof, &err);
+            result = {{"ok", ok}, {"error", err}};
         } else if (method == "tachyoncoin_getAccount") {
             auto address = parse_account(arg(params, "address", 0).get<std::string>());
             auto account = node.state.account(address);

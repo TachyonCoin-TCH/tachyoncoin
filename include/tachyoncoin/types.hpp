@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tachyoncoin/common.hpp"
+#include "tachyoncoin/stark.hpp"
 
 #include <optional>
 
@@ -25,6 +26,9 @@ inline constexpr uint64_t kPqActivationHeight = 12300;
 inline constexpr uint64_t kDefiActivationHeight = 12300;
 // Phase 2 (RandomX PoW + dynamic fee market) lives in randomx.hpp / fees.hpp.
 // kRandomXActivationHeight defaults to 14700 on mainnet and testnet.
+// Phase 3 (native hash-based zk-STARK verifier, rollups, shielded pool) lives in stark.hpp.
+// kStarkActivationHeight defaults to 14700, the same mainnet fork block as Phase 2.
+// Nodes also honor consensus.stark_activation_height.
 inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
 inline constexpr uint64_t kDexMinLiquidity = 1000;
 inline constexpr uint64_t kDexFeeBps = 30;
@@ -67,7 +71,19 @@ Hash block_work(uint32_t bits);
 Hash add_work(const Hash& a, const Hash& b);
 std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits);
 
-enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3, Defi = 4 };
+enum class TxKind : uint8_t { Transfer = 1, Withdraw = 2, Deposit = 3, Defi = 4, Stark = 5 };
+enum class StarkOp : uint8_t {
+    None = 0,
+    RollupRegister = 1,
+    RollupBatch = 2,
+    RollupDeposit = 3,
+    RollupWithdraw = 4,
+    Shield = 5,
+    ShieldedTransfer = 6,
+    Unshield = 7,
+};
+const char* stark_op_str(StarkOp op);
+bool is_valid_stark_op(uint8_t op);
 enum class DefiOp : uint8_t {
     None = 0,
     CovInheritCreate = 1,
@@ -118,6 +134,8 @@ struct Transaction {
     std::vector<uint8_t> pq_signature;
     DefiOp defi_op = DefiOp::None;
     std::vector<uint8_t> defi_data;
+    StarkOp stark_op = StarkOp::None;
+    std::vector<uint8_t> stark_data;
 
     static Transaction transfer(Pubkey sender, Pubkey receiver, uint64_t amount, uint64_t fee, uint64_t nonce,
                                 std::string chain_id);
@@ -180,6 +198,9 @@ struct Transaction {
     Hash hash() const;
     bool is_pq() const;
     bool is_defi() const { return kind == TxKind::Defi; }
+    bool is_stark() const { return kind == TxKind::Stark; }
+    static Transaction stark_tx(Pubkey sender, StarkOp op, std::vector<uint8_t> data, uint64_t fee, uint64_t nonce,
+                                std::string chain_id, Pubkey receiver = {});
     void sign(const Keypair& key);
     void sign_pq(const PqKeypair& key);
     void verify_signature() const;

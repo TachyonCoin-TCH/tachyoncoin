@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <thread>
 
 using namespace tachyoncoin;
@@ -2559,4 +2560,328 @@ TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
 
     h2.stop();
     std::filesystem::remove_all(dir);
+}
+
+// ============================================================================
+// Phase 2: RandomX PoW + dynamic block-space fee market
+// ============================================================================
+
+TEST(Phase2, ConstantsAndSeedEpoch) {
+    EXPECT_EQ(kFork1Height, 6048u);
+    EXPECT_EQ(kPqActivationHeight, 12300u);
+    EXPECT_EQ(kDefiActivationHeight, 12300u);
+    EXPECT_EQ(kRandomXActivationHeight, 14700u);
+    EXPECT_EQ(7 * kRetargetInterval, 14112u);
+    EXPECT_EQ(8 * kRetargetInterval, 16128u);
+    EXPECT_GT(kRandomXActivationHeight, 14112u);
+    EXPECT_LT(kRandomXActivationHeight, 16128u);
+    EXPECT_NE(kRandomXActivationHeight % kRetargetInterval, 0u);
+    EXPECT_GT(kRandomXActivationHeight, 14600u);
+    EXPECT_EQ(kRandomXEpochBlocks, 2048u);
+    EXPECT_EQ(kRandomXSeedLag, 64u);
+    EXPECT_EQ(kMaxSupplyTch, 30'000'000u);
+    EXPECT_EQ(kBaseMinFee, 4u);
+
+    const uint64_t act = 100;
+    EXPECT_EQ(randomx_seed_height(99, act), 0u);
+    EXPECT_EQ(randomx_seed_height(100, act), 99u);
+    EXPECT_EQ(randomx_seed_height(100 + kRandomXSeedLag - 1, act), 99u);
+    // Lagged height 2048 is the first epoch boundary at or after activation.
+    EXPECT_EQ(randomx_seed_height(2048 + kRandomXSeedLag, act), 2048u);
+    EXPECT_EQ(randomx_seed_height(2048 + kRandomXSeedLag + 10, act), 2048u);
+    EXPECT_EQ(randomx_seed_height(4096 + kRandomXSeedLag, act), 4096u);
+
+    auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-rx-parse\"\n");
+    EXPECT_EQ(cfg.consensus.randomx_activation_height, 14700u);
+    auto reg = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"tachyoncoin-regtest\"\ndata_dir = \"/tmp/tch-rx-reg\"\n");
+    EXPECT_EQ(reg.consensus.randomx_activation_height, kRandomXNever);
+    auto over = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"x\"\ndata_dir = \"/tmp/tch-rx-over\"\n"
+                                      "[consensus]\nrandomx_activation_height = 2\nrandomx_mode = light\n");
+    EXPECT_EQ(over.consensus.randomx_activation_height, 2u);
+}
+
+TEST(Phase2, RandomXHashAndInvalidPow) {
+    Hash seed = sha256(std::string_view("tachyon-randomx-seed"));
+    std::vector<uint8_t> header(kHeaderLen, 7);
+    Hash a = randomx_hash(seed, header.data(), header.size());
+    Hash b = randomx_hash(seed, header.data(), header.size());
+    EXPECT_EQ(a, b);
+    header[0] ^= 1;
+    EXPECT_NE(randomx_hash(seed, header.data(), header.size()), a);
+    Hash other = seed;
+    other[0] ^= 1;
+    header[0] ^= 1;
+    EXPECT_NE(randomx_hash(other, header.data(), header.size()), a);
+
+    header.assign(kHeaderLen, 9);
+    auto nonce = mine_nonce_randomx(header.data(), header.size(), kRegtestPowLimitBits, seed);
+    ASSERT_TRUE(nonce);
+    EXPECT_TRUE(randomx_header_meets(seed, header.data(), header.size(), kRegtestPowLimitBits));
+    header[kNonceOffset] ^= 0xff;
+    EXPECT_FALSE(randomx_header_meets(seed, header.data(), header.size(), kMainnetPowLimitBits));
+}
+
+TEST(Phase2, FeeRateOrderRespectsNoncesAndWeight) {
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto carol = Keypair::generate();
+    State st = State::apply_genesis({{alice.public_key, 100 * kDecimals},
+                                     {bob.public_key, 100 * kDecimals},
+                                     {carol.public_key, 100 * kDecimals}});
+
+    auto cheap = Transaction::transfer(alice.public_key, carol.public_key, 1, 4, 0, "fee");
+    cheap.sign(alice);
+    auto rich = Transaction::transfer(bob.public_key, carol.public_key, 1, 40, 0, "fee");
+    rich.sign(bob);
+    auto selected = select_fee_rate_txs(st, {cheap, rich}, 1, kMaxBlockWeight);
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected[0].hash(), rich.hash());
+
+    auto a0 = Transaction::transfer(alice.public_key, carol.public_key, 1, 4, 0, "fee");
+    a0.sign(alice);
+    auto a1 = Transaction::transfer(alice.public_key, carol.public_key, 1, 400, 1, "fee");
+    a1.sign(alice);
+    auto ordered = select_fee_rate_txs(st, {a1, a0}, 2, kMaxBlockWeight);
+    ASSERT_EQ(ordered.size(), 2u);
+    EXPECT_EQ(ordered[0].nonce, 0u);
+    EXPECT_EQ(ordered[1].nonce, 1u);
+
+    auto pq = PqKeypair::generate();
+    auto pq_tx = Transaction::transfer(pq.account_id, carol.public_key, 1, 4, 0, "fee");
+    pq_tx.sign_pq(pq);
+    EXPECT_GT(tx_weight(pq_tx), tx_weight(cheap));
+    auto tight = select_fee_rate_txs(st, {cheap, rich}, 8, tx_weight(rich));
+    ASSERT_EQ(tight.size(), 1u);
+}
+
+TEST(Phase2, DynamicFeeFloorCongestionAndRelax) {
+    std::vector<uint64_t> empty_chain;
+    EXPECT_EQ(dynamic_min_fee(4, 1000, empty_chain), 4u);
+
+    std::vector<uint64_t> full(8, 950);
+    uint64_t raised = dynamic_min_fee(4, 1000, full);
+    EXPECT_GT(raised, 4u);
+
+    std::vector<uint64_t> mixed = full;
+    for (int i = 0; i < 16; ++i) mixed.push_back(100);
+    uint64_t relaxed = dynamic_min_fee(4, 1000, mixed);
+    EXPECT_LT(relaxed, raised);
+    EXPECT_GE(relaxed, 4u);
+
+    std::vector<uint64_t> quiet(24, 100);
+    EXPECT_EQ(dynamic_min_fee(4, 1000, quiet), 4u);
+}
+
+TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase2";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\nretarget_interval = 8\npow_limit_bits = 545259519\n"
+                          "randomx_activation_height = 3\nrandomx_start_bits = 545259504\n"
+                          "randomx_mode = light\nmax_block_weight = 1000000\n");
+    auto cfg = NodeConfig::from_toml(text);
+    EXPECT_EQ(cfg.consensus.randomx_activation_height, 3u);
+    auto genesis = build_genesis(cfg, seq);
+    EXPECT_TRUE(genesis.meets_pow());
+    text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed,
+                     hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()),
+                     "[consensus]\nhalving_interval = 300000\nretarget_interval = 8\npow_limit_bits = 545259519\n"
+                     "randomx_activation_height = 3\nrandomx_start_bits = 545259504\n"
+                     "randomx_mode = light\nmax_block_weight = 1000000\n");
+    cfg = NodeConfig::from_toml(text);
+    auto leader = start(cfg);
+
+    auto mine_info0 = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(mine_info0["pow_algorithm"], "sha256d");
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 1u);
+    EXPECT_TRUE(leader.tip().meets_pow());
+    EXPECT_EQ(leader.tip().bits, kRegtestPowLimitBits);
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 2u);
+    EXPECT_TRUE(leader.tip().meets_pow());
+
+    // Next block is the RandomX activation block: difficulty resets to start bits.
+    auto mining = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(mining["pow_algorithm"], "randomx");
+    EXPECT_EQ(mining["randomx_active"], true);
+    EXPECT_EQ(mining["randomx_mode"], "light");
+    EXPECT_EQ(mining["next_bits"], "207ffff0");
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 3u);
+    EXPECT_EQ(leader.tip().bits, 545259504u);
+    Hash seed = leader.block_summary(2)->hash;
+    EXPECT_EQ(randomx_seed_height(3, 3), 2u);
+    auto header = leader.tip().pow_header();
+    EXPECT_TRUE(randomx_header_meets(seed, header.data(), header.size(), leader.tip().bits));
+
+    // A new tip candidate with a bad RandomX nonce must be rejected.
+    Block bad = leader.tip();
+    bad.height = 4;
+    bad.parent = leader.tip().hash();
+    bad.slot = 4;
+    bad.timestamp_ms = leader.tip().timestamp_ms + 1000;
+    bad.txs.clear();
+    bad.tx_root = (bad.height >= cfg.consensus.fork1_height) ? fork1_tx_root(bad, {}) : merkle_root({});
+    State next = apply_coinbase(leader.state(), bad.miner, subsidy_coinbase(leader.state(), 0, 4, cfg.consensus.emission()),
+                                0, 4, cfg.consensus.emission());
+    bad.state_root = next.root();
+    bad.coinbase = subsidy_coinbase(leader.state(), 0, 4, cfg.consensus.emission());
+    bad.bits = 545259504u;
+    auto bad_header = bad.pow_header();
+    Hash seed4 = leader.block_summary(2)->hash;
+    EXPECT_EQ(randomx_seed_height(4, 3), 2u);
+    auto good_nonce = mine_nonce_randomx(bad_header.data(), bad_header.size(), bad.bits, seed4);
+    ASSERT_TRUE(good_nonce);
+    bad.nonce = *good_nonce ^ 0xffffffffu;
+    auto bad_header2 = bad.pow_header();
+    while (randomx_header_meets(seed4, bad_header2.data(), bad_header2.size(), bad.bits)) {
+        bad.nonce++;
+        bad_header2 = bad.pow_header();
+    }
+    auto err = leader.testing_accept(bad);
+    EXPECT_NE(err.find("proof of work"), std::string::npos) << err;
+
+    auto fees = l2_call(leader.rpc_url(), "tachyoncoin_estimatefee", nlohmann::json::object());
+    EXPECT_EQ(fees["min_fee"], "4");
+    EXPECT_EQ(fees["base_min_fee"], "4");
+    EXPECT_EQ(fees["fee_market_active"], true);
+    EXPECT_TRUE(fees.contains("recommended_fee"));
+    EXPECT_EQ(fees["max_block_weight"], 1000000);
+
+    auto supply = l2_call(leader.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_EQ(supply["max_tch"], "30000000.00000000");
+    EXPECT_EQ(std::stoull(supply["max"].get<std::string>()), kMaxSupplyBase);
+    EXPECT_LE(std::stoull(supply["circulating"].get<std::string>()), kMaxSupplyBase);
+
+    // Activation 3 is mid-window for retarget interval 8, matching 14700 inside 14112..16128.
+    // Bits stay at the reset value until the next boundary, then retarget on RandomX blocks only.
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+    ASSERT_EQ(leader.tip().height, 7u);
+    EXPECT_EQ(leader.tip().bits, 545259504u);
+    auto before_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(before_retarget["next_retarget_height"], 8);
+    const std::string expected_next = before_retarget["next_bits"].get<std::string>();
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 8u);
+    auto at_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(at_retarget["bits"].get<std::string>(), expected_next);
+    EXPECT_EQ(at_retarget["pow_algorithm"], "randomx");
+    // Height 16 is the next full RandomX window and must also mine and retarget.
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 7}});
+    ASSERT_EQ(leader.tip().height, 15u);
+    auto before_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(before_full["next_retarget_height"], 16);
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(leader.tip().height, 16u);
+    auto at_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(at_full["bits"].get<std::string>(), before_full["next_bits"].get<std::string>());
+    EXPECT_EQ(at_full["pow_algorithm"], "randomx");
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase2, BlockWeightLimitAndFeeRateMining) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase2-weight";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    const std::string consensus =
+        "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\nforce_pow_limit = true\n"
+        "randomx_activation_height = 1\nrandomx_mode = light\nmax_block_weight = 400\nmine = false\n";
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "", consensus);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed,
+                     hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), consensus);
+    auto leader = start(NodeConfig::from_toml(text));
+
+    auto user = Keypair::generate();
+    l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", user.address()}, {"amount", "5"}});
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_GE(leader.account(user.public_key).balance, 5 * kDecimals);
+
+    auto bob = Keypair::generate();
+    auto cheap = Transaction::transfer(user.public_key, bob.public_key, 1, 4, 0, leader.head().chain_id);
+    cheap.sign(user);
+    auto other = Keypair::generate();
+    l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", other.address()}, {"amount", "5"}});
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+
+    auto low = Transaction::transfer(user.public_key, bob.public_key, 1, 4, 0, leader.head().chain_id);
+    low.sign(user);
+    auto high = Transaction::transfer(other.public_key, bob.public_key, 1, 40, 0, leader.head().chain_id);
+    high.sign(other);
+    EXPECT_GT(tx_weight(low) + tx_weight(high), 400u);
+
+    // Admit both before the next template so fee-rate order, not arrival order, decides.
+    leader.admit(high);
+    leader.admit(low);
+    std::optional<uint64_t> high_height, low_height;
+    for (int i = 0; i < 8 && (!high_height || !low_height); ++i) {
+        leader.testing_force_mine(1'700'000'100'000 + static_cast<uint64_t>(i) * 1000);
+        for (uint64_t h = 1; h <= leader.tip().height; ++h) {
+            auto blk = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", h}});
+            uint64_t weight = 0;
+            for (const auto& tj : blk["txs"]) {
+                (void)tj;
+                weight += 250;
+            }
+            EXPECT_LE(weight, 400u);
+            for (const auto& tj : blk["txs"]) {
+                if (tj["hash"] == hex_encode(high.hash())) high_height = h;
+                if (tj["hash"] == hex_encode(low.hash())) low_height = h;
+            }
+        }
+    }
+    ASSERT_TRUE(high_height);
+    ASSERT_TRUE(low_height);
+    EXPECT_LE(*high_height, *low_height);
+    auto high_block = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", *high_height}});
+    bool high_with_low = false;
+    for (const auto& tj : high_block["txs"])
+        if (tj["hash"] == hex_encode(low.hash())) high_with_low = true;
+    EXPECT_FALSE(high_with_low);
+
+    Block overweight = leader.tip();
+    overweight.height = leader.tip().height + 1;
+    overweight.parent = leader.tip().hash();
+    overweight.txs = {low, high};
+    auto reject = leader.testing_accept(overweight);
+    EXPECT_NE(reject, "extended");
+
+    auto supply = l2_call(leader.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
+    EXPECT_LE(std::stoull(supply["circulating"].get<std::string>()), kMaxSupplyBase);
+    EXPECT_EQ(supply["max"], std::to_string(kMaxSupplyBase));
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase2, CapPreservedAcrossRandomXBlocks) {
+    auto params = EmissionParams::production();
+    EXPECT_EQ(params.scheduled_supply(), kScheduledSupplyBase);
+    EXPECT_LE(params.scheduled_supply(), static_cast<u128>(kMaxSupplyBase));
+    State st;
+    st.tch_minted = kMaxSupplyBase;
+    EXPECT_THROW(apply_coinbase(st, Keypair::generate().public_key, 1, 0, kRandomXActivationHeight, params), Error);
+    uint64_t fees = 12;
+    auto miner = Keypair::generate();
+    State funded;
+    funded.accounts[miner.public_key] = Account{0, 0, 0};
+    // Fees are recycled: coinbase may pay subsidy+fees, minted amount is coinbase-fees.
+    State after = apply_coinbase(State{}, miner.public_key, params.subsidy_at(kRandomXActivationHeight) + fees, fees,
+                                 kRandomXActivationHeight, params);
+    EXPECT_EQ(after.tch_minted, params.subsidy_at(kRandomXActivationHeight));
+    EXPECT_LE(after.tch_minted, kMaxSupplyBase);
 }

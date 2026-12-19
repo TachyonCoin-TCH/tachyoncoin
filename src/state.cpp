@@ -1,4 +1,5 @@
 #include "tachyoncoin/state.hpp"
+#include "tachyoncoin/fees.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -1421,15 +1422,25 @@ uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, co
 
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active,
-                            bool defi_active, uint64_t block_height) {
+                            bool defi_active, uint64_t block_height, uint64_t max_weight, bool fee_rate_order) {
     PreparedBlock prepared;
+    if (fee_rate_order) {
+        const uint64_t weight_cap = max_weight == 0 ? kMaxBlockWeight : max_weight;
+        pool = select_fee_rate_txs(state, std::move(pool), max_txs, weight_cap);
+    }
     while (true) {
         auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active);
         for (auto& [tx, reason] : sched.rejected) prepared.rejected.emplace_back(tx.hash(), reason);
         std::vector<Transaction> flat;
+        uint64_t used_weight = 0;
         for (const auto& wave : sched.waves) {
             for (const auto& tx : wave) {
                 if (flat.size() == max_txs) break;
+                if (max_weight > 0) {
+                    const uint64_t w = tx_weight(tx);
+                    if (w > max_weight || used_weight + w > max_weight) break;
+                    used_weight += w;
+                }
                 flat.push_back(tx);
             }
             if (flat.size() == max_txs) break;

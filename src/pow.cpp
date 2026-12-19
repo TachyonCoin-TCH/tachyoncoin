@@ -231,6 +231,7 @@ std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits) {
 }
 
 uint64_t hashes_tried_total() { return g_hashes_tried.load(std::memory_order_relaxed); }
+void hashes_tried_add(uint64_t n) { g_hashes_tried.fetch_add(n, std::memory_order_relaxed); }
 
 uint64_t EmissionParams::subsidy_at(uint64_t height) const {
     if (halving_interval == 0 || initial_subsidy == 0) return 0;

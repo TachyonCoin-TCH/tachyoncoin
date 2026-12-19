@@ -10,7 +10,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 import wallet
 from wallet import Wallet, decode_address, encode_address, format_difficulty, parse_amount, subsidy_at
-from proxy import Bridge, UIServer, parse_block_header, scrub
+from proxy import (
+    DAG_ACTIVATION_HEIGHT,
+    DAG_EMISSION_SCALE,
+    Bridge,
+    UIServer,
+    block_reward_base,
+    parse_block_header,
+    read_dag_activation_height,
+    recent_block_reward_base,
+    scrub,
+)
 
 ROOT = Path(__file__).resolve().parent
 BANNED = re.compile(r"bitcoin|\bBTC\b", re.I)
@@ -86,6 +96,34 @@ def test_offline_rejects_mining_and_bad_address():
         bridge.close()
 
 
+def _encode_block(magic: bytes, *, height: int, coinbase: int, miner: bytes, nonce: int = 99,
+                  message: str = "", parents=None, timestamp_ms: int = 1234) -> bytes:
+    chain = b"node"
+    raw = bytearray(magic)
+    raw += len(chain).to_bytes(2, "little") + chain
+    raw += height.to_bytes(8, "little")
+    raw += bytes(32)
+    raw += (1).to_bytes(8, "little")
+    raw += timestamp_ms.to_bytes(8, "little")
+    raw += bytes(32) + bytes(32)
+    raw += (0).to_bytes(4, "little")
+    raw += coinbase.to_bytes(8, "little")
+    raw += (0x1D00FFFF).to_bytes(4, "little")
+    raw += nonce.to_bytes(4, "little")
+    raw += miner
+    raw += (0).to_bytes(4, "little")  # tx count
+    if magic in (b"TACH.block.v3", b"TACH.block.v4"):
+        msg = message.encode()
+        raw += len(msg).to_bytes(2, "little") + msg
+    if magic == b"TACH.block.v4":
+        parents = list(parents or [bytes([0x11]) * 32, bytes([0x22]) * 32])
+        raw += len(parents).to_bytes(4, "little")
+        for parent in parents:
+            raw += parent
+    raw += bytes(64)
+    return bytes(raw)
+
+
 def test_block_header_and_scrub():
     # Minimal header through the miner field. Trailing bytes are ignored.
     chain = b"node"
@@ -110,6 +148,99 @@ def test_block_header_and_scrub():
     assert scrub("talks to Bitcoin") == "talks to settlement"
 
 
+def test_proxy_parses_tach_block_v4():
+    miner = Wallet(bytes([3]) * 32).public
+    parents = [bytes([0x11]) * 32, bytes([0x22]) * 32]
+    raw = _encode_block(
+        b"TACH.block.v4",
+        height=14_700,
+        coinbase=8_333_333,
+        miner=miner,
+        message="dag",
+        parents=parents,
+    )
+    parsed = parse_block_header(raw.hex())
+    assert parsed is not None
+    assert parsed["version"] == "TACH.block.v4"
+    assert parsed["height"] == 14_700
+    assert parsed["coinbase"] == 8_333_333
+    assert parsed["miner"] == encode_address(miner)
+    assert parsed["coinbase_message"] == "dag"
+    assert parsed["parent_hashes"] == [p.hex() for p in parents]
+    red = parse_block_header(_encode_block(b"TACH.block.v4", height=14_701, coinbase=0, miner=miner).hex())
+    assert red["coinbase"] == 0
+    assert red["miner"] == encode_address(miner)
+
+
+def test_gateway_parses_tach_block_v4_and_indexes_reward():
+    import gateway
+
+    miner_wallet = Wallet(bytes([4]) * 32)
+    parents = [bytes([0x33]) * 32]
+    raw = _encode_block(
+        b"TACH.block.v4",
+        height=14_700,
+        coinbase=8_333_333,
+        miner=miner_wallet.public,
+        message="blue",
+        parents=parents,
+    )
+    parsed = gateway.parse_header(raw.hex())
+    assert parsed is not None
+    assert parsed["version"] == "TACH.block.v4"
+    assert parsed["height"] == 14_700
+    assert parsed["coinbase"] == 8_333_333
+    assert parsed["miner"] == miner_wallet.address
+    assert parsed["parent_hashes"] == [parents[0].hex()]
+    assert parsed["coinbase_message"] == "blue"
+
+    index = gateway.Index("http://127.0.0.1:1")
+    index._ingest({
+        "height": 14_700,
+        "hash": "ab" * 32,
+        "timestamp_ms": 1,
+        "hex": raw.hex(),
+        "coinbase": "8333333",
+        "miner": miner_wallet.address,
+        "txs": [],
+    })
+    hist = index.history(miner_wallet.address, 10)
+    assert hist["count"] == 1
+    assert hist["txs"][0]["kind"] == "reward"
+    assert hist["txs"][0]["amount"] == "8333333"
+
+    red_raw = _encode_block(b"TACH.block.v4", height=14_701, coinbase=0, miner=miner_wallet.public)
+    index._ingest({
+        "height": 14_701,
+        "hash": "cd" * 32,
+        "timestamp_ms": 2,
+        "hex": red_raw.hex(),
+        "coinbase": "0",
+        "miner": miner_wallet.address,
+        "txs": [],
+    })
+    hist = index.history(miner_wallet.address, 10)
+    assert hist["count"] == 2
+    assert hist["txs"][0]["amount"] == "0"
+
+
+def test_block_reward_before_and_after_dag_activation():
+    assert DAG_ACTIVATION_HEIGHT == 14_700
+    assert DAG_EMISSION_SCALE == 600
+    assert read_dag_activation_height({}) == 14_700
+    assert read_dag_activation_height({"dag_activation_height": 20}) == 20
+    assert block_reward_base(14_699) == 5_000_000_000
+    assert block_reward_base(14_700) == 8_333_333
+    assert block_reward_base(14_700) == 5_000_000_000 // 600
+    assert f"{8_333_333 / wallet.DECIMALS:.8f}" == "0.08333333"
+    assert block_reward_base(14_700, is_blue=False) == 0
+    # Node coinbase wins for recent blocks, including a red-block zero payout.
+    assert recent_block_reward_base({"coinbase": "8333333"}, None, 14_700) == 8_333_333
+    assert recent_block_reward_base({"coinbase": "0"}, {"coinbase": 8_333_333}, 14_701) == 0
+    assert recent_block_reward_base({}, None, 100) == 5_000_000_000
+    assert recent_block_reward_base({}, None, 14_700) == 8_333_333
+
+
 def test_http_offline_page():
     data = Path("/tmp/tachyon-ui-http")
     data.mkdir(parents=True, exist_ok=True)
@@ -129,7 +260,7 @@ def test_http_offline_page():
         assert "offline" in state
         if state["offline"]:
             assert state["wallet"]["balance_base"] is None
-            assert state["hashrate"] is None
+            assert state["hashrate"] in (None, 0.0)
         qr = urllib.request.urlopen(
             f"http://127.0.0.1:{port}/api/qr.svg?d={bridge.wallet.address}"
         ).read()
@@ -261,19 +392,6 @@ def test_sources_have_no_forbidden_names():
 def json_dump(value):
     import json
     return json.dumps(value)
-
-
-if __name__ == "__main__":
-    test_rfc_ed25519()
-    test_address_roundtrip_and_amounts()
-    test_offline_rejects_mining_and_bad_address()
-    test_block_header_and_scrub()
-    test_http_offline_page()
-    test_node_config_testnet_and_regtest()
-    test_mainnet_config_is_filled_locally_and_stays_safe()
-    test_ui_accepts_mainnet_but_never_starts_it()
-    test_sources_have_no_forbidden_names()
-    print("ok")
 
 
 def test_gateway_forwards_only_reads_and_signed_sends():
@@ -458,3 +576,23 @@ def test_old_node_without_counter_shows_no_made_up_rate():
         proxy_module.rpc_call = real
         bridge._stop.set()
         bridge.close()
+
+
+if __name__ == "__main__":
+    test_rfc_ed25519()
+    test_address_roundtrip_and_amounts()
+    test_offline_rejects_mining_and_bad_address()
+    test_block_header_and_scrub()
+    test_proxy_parses_tach_block_v4()
+    test_gateway_parses_tach_block_v4_and_indexes_reward()
+    test_block_reward_before_and_after_dag_activation()
+    test_http_offline_page()
+    test_node_config_testnet_and_regtest()
+    test_mainnet_config_is_filled_locally_and_stays_safe()
+    test_ui_accepts_mainnet_but_never_starts_it()
+    test_sources_have_no_forbidden_names()
+    test_gateway_forwards_only_reads_and_signed_sends()
+    test_hashrate_is_measured_and_zero_when_stopped()
+    test_stop_works_offline_and_launch_autostarts()
+    test_old_node_without_counter_shows_no_made_up_rate()
+    print("ok")

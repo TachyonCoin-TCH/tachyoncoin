@@ -39,6 +39,8 @@ MAX_BODY = 32 * 1024
 MAX_TX_HEX = 16384
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 HEXANY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
+DAG_ACTIVATION_HEIGHT = 14_700
+BLOCK_MAGICS = (b"TACH.block.v2", b"TACH.block.v3", b"TACH.block.v4")
 
 # Methods passed straight to the node. Anything else is refused.
 FORWARD = {
@@ -85,12 +87,13 @@ def rpc_call(url: str, method: str, params=None, timeout: float = 5.0):
 
 
 def parse_header(hex_text: str):
-    """Height, time, coinbase and miner from a serialized block (TACH.block.v2/v3)."""
+    """Decode a serialized block (TACH.block.v2/v3/v4), including BlockDAG parent_hashes."""
     try:
         raw = bytes.fromhex(hex_text)
     except ValueError:
         return None
-    if len(raw) < 15 or not (raw.startswith(b"TACH.block.v2") or raw.startswith(b"TACH.block.v3")):
+    magic = next((item for item in BLOCK_MAGICS if raw.startswith(item)), None)
+    if magic is None or len(raw) < 15:
         return None
     i = 13
 
@@ -102,23 +105,80 @@ def parse_header(hex_text: str):
         i += n
         return chunk
 
-    try:
+    def need_str():
         n = int.from_bytes(need(2), "little")
-        need(n)
+        return need(n)
+
+    try:
+        chain_id = need_str().decode("utf-8", "replace")
         height = int.from_bytes(need(8), "little")
-        need(32)
-        need(8)
+        parent = need(32)
+        slot = int.from_bytes(need(8), "little")
         timestamp_ms = int.from_bytes(need(8), "little")
-        need(32)
-        need(32)
-        need(4)
+        state_root = need(32)
+        tx_root = need(32)
+        waves = int.from_bytes(need(4), "little")
         coinbase = int.from_bytes(need(8), "little")
-        need(4)
-        need(4)
+        bits = int.from_bytes(need(4), "little")
+        nonce = int.from_bytes(need(4), "little")
         miner = need(32)
     except ValueError:
         return None
-    return {"height": height, "timestamp_ms": timestamp_ms, "coinbase": coinbase, "miner": encode_address(miner)}
+    parsed = {
+        "version": magic.decode(),
+        "chain_id": chain_id,
+        "height": height,
+        "parent": parent.hex(),
+        "slot": slot,
+        "timestamp_ms": timestamp_ms,
+        "state_root": state_root.hex(),
+        "tx_root": tx_root.hex(),
+        "waves": waves,
+        "coinbase": coinbase,
+        "bits": bits,
+        "nonce": nonce,
+        "miner": encode_address(miner),
+        "coinbase_message": "",
+        "parent_hashes": [],
+        "tx_count": 0,
+    }
+    try:
+        if i + 4 > len(raw):
+            return parsed
+        ntx = int.from_bytes(need(4), "little")
+        if ntx > 10000:
+            return parsed
+        for _ in range(ntx):
+            ln = int.from_bytes(need(4), "little")
+            if ln > 1_000_000:
+                raise ValueError("tx too large")
+            need(ln)
+        parsed["tx_count"] = ntx
+        if magic in (b"TACH.block.v3", b"TACH.block.v4"):
+            parsed["coinbase_message"] = need_str().decode("utf-8", "replace")
+        if magic == b"TACH.block.v4":
+            np = int.from_bytes(need(4), "little")
+            if np == 0 or np > 10:
+                raise ValueError("DAG parent count")
+            parsed["parent_hashes"] = [need(32).hex() for _ in range(np)]
+        if i + 64 <= len(raw):
+            parsed["signature"] = need(64).hex()
+    except ValueError:
+        pass
+    return parsed
+
+
+def block_coinbase_and_miner(block: dict, header: dict | None = None):
+    """Coinbase and miner from a parsed header, falling back to the node's JSON fields."""
+    header = header or {}
+    miner = str(header.get("miner") or block.get("miner") or "")
+    coinbase = header.get("coinbase")
+    if coinbase is None and block.get("coinbase") not in (None, ""):
+        try:
+            coinbase = int(block.get("coinbase"))
+        except (TypeError, ValueError):
+            coinbase = None
+    return coinbase, miner
 
 
 def canonical(address: str) -> str:
@@ -152,20 +212,28 @@ class Index:
         height = int(block.get("height", 0))
         header = parse_header(str(block.get("hex") or "")) or {}
         ts = int(block.get("timestamp_ms") or header.get("timestamp_ms") or 0)
-        if header.get("coinbase") and header.get("miner"):
-            self._add(
-                canonical(header["miner"]),
-                {
-                    "hash": str(block.get("hash") or ""),
-                    "kind": "reward",
-                    "sender": "",
-                    "receiver": header["miner"],
-                    "amount": str(header["coinbase"]),
-                    "fee": "0",
-                    "height": height,
-                    "timestamp_ms": ts,
-                },
-            )
+        coinbase, miner = block_coinbase_and_miner(block, header)
+        # Index paid coinbase, including 0 for BlockDAG red blocks. Skip genesis-style
+        # zero coinbase before DAG activation so empty rewards stay out of history.
+        if miner and coinbase is not None and (int(coinbase) > 0 or height >= DAG_ACTIVATION_HEIGHT):
+            try:
+                key = canonical(miner)
+            except Exception:
+                key = ""
+            if key:
+                self._add(
+                    key,
+                    {
+                        "hash": str(block.get("hash") or ""),
+                        "kind": "reward",
+                        "sender": "",
+                        "receiver": miner,
+                        "amount": str(int(coinbase)),
+                        "fee": "0",
+                        "height": height,
+                        "timestamp_ms": ts,
+                    },
+                )
         for tx in block.get("txs") or []:
             entry = {
                 "hash": str(tx.get("hash") or ""),

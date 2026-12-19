@@ -130,8 +130,9 @@ Run `./start-miner.sh` again any time to resume. Your chain data and node keys l
 
 ## What to expect, honestly
 
-- At the start difficulty a block takes about a million hash attempts, so a normal CPU finds blocks quickly. Difficulty is adjusted every 2,016 blocks, by at most 4 times each time, toward one block per ten minutes for the whole network.
-- Each block pays 50 TCH until block 300,000. Rewards are not guaranteed: if two miners find a block at the same time, only one branch survives, and blocks on the losing branch are discarded together with their rewards.
+- Before block 14,700, a block takes about a million hash attempts at the start difficulty, so a normal CPU finds blocks quickly. Difficulty is adjusted every 2,016 blocks, by at most 4 times each time, toward one block per ten minutes for the whole network. Each of those blocks pays 50 TCH until the first halving.
+- Starting at block **14,700**, Tachyon Coin switches to RandomX CPU mining, a dynamic fee market, native zk-STARK proofs and the optional shielded pool, and a 1-second GHOSTDAG BlockDAG. Blue blocks pay **about 0.0833 TCH** (`50 / 600`) each. Six hundred blue blocks in about ten minutes still mint about 50 TCH, which keeps the 30,000,000 TCH hard cap and the 300,000-block halving schedule. Red BlockDAG blocks pay 0. After 14,700, difficulty retargets every block toward a 1-second target.
+- Rewards are not guaranteed: if two miners find a block at the same time, only the blocks that stay on the selected chain keep their rewards.
 - Transactions are not yet passed between nodes; payments made in the wallet are included only by the node the wallet talks to. Relay between nodes is on the roadmap.
 - There is no price, exchange or promise of value for TCH.
 

@@ -38,6 +38,11 @@ retarget_interval = 2016
 target_spacing_secs = 600
 pow_limit_bits = 545259519
 mine = false
+# Phase 2. Mainnet/testnet default to 22176. Regtest stays on SHA-256d unless this is set.
+# randomx_activation_height = 22176
+randomx_mode = light
+max_block_weight = 1000000
+max_block_bytes = 1048576
 
 [genesis]
 sequencer = "tch1..."

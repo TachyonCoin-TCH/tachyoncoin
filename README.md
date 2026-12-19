@@ -92,13 +92,17 @@ Cumulative supply in the table is the total after that era has produced 300,000 
 
 ## Mining
 
-The proof-of-work header is 184 bytes: version, chain id hash, parent, transaction root, state root, miner, coinbase, time, compact bits, and nonce. The block id is `SHA256(SHA256(header))`. The digest is compared to the target as a little-endian integer. The canonical chain is the one with the most cumulative work. A heavier side chain replaces the tip, and the node replays state from genesis along that chain.
+The proof-of-work header is 184 bytes: version, chain id hash, parent, transaction root, state root, miner, coinbase, time, compact bits, and nonce. The block id is `SHA256(SHA256(header))` at every height. Before Phase 2 that digest is also the proof of work. From `kRandomXActivationHeight` (mainnet 22176) the proof of work is RandomX of the same header. The digest is compared to the target as a little-endian integer. The canonical chain is the one with the most cumulative work. A heavier side chain replaces the tip, and the node replays state from genesis along that chain.
+
+RandomX keys rotate every 2048 blocks with a 64-block lag. The key is the ancestor block id at that seed height. Validation defaults to light mode (~256 MB cache). Mining can set `consensus.randomx_mode = fast` to build the ~2 GB dataset. At the activation height, difficulty resets to `0x1e0165e9` on mainnet so CPU RandomX hash rates can keep a 10-minute spacing after the SHA-256 era. A retarget window that still contains SHA-256 blocks does not retarget.
 
 Every 2016 blocks the target is retargeted toward a 10-minute spacing. The timespan is clamped to between one quarter and four times the target timespan, then the target is clamped to the proof-of-work limit.
 
 `pow_limit_bits` defaults to `0x207fffff` (545259519), the easy regtest limit, so tests and the demo mine immediately. Mainnet uses `0x1e0ffff0`, easier than `0x1d00ffff`, so a few CPUs can mine the first 2016 blocks before retarget. The demo sets `halving_interval` to 10. Production stays 300,000 blocks, a 2016-block retarget, a 600-second spacing, a 50 TCH subsidy, and the 30,000,000 TCH cap. How to run a mainnet node is in `docs/MAINNET_DEPLOY.md`.
 
-The leader mines the blocks it produces. `consensus.mine = true`, or `tachyoncoin-node --mine`, also mines an empty coinbase block every slot. `tachyon-miner` asks the leader to mine through `tachyoncoin_generate`. `tachyoncoin_getmininginfo` reports the tip bits, the next target, and the chain work. Genesis must carry the sequencer signature. Later blocks are valid on proof of work, the retarget, and the coinbase rules alone.
+The leader mines the blocks it produces. `consensus.mine = true`, or `tachyoncoin-node --mine`, also mines an empty coinbase block every slot. `tachyon-miner` asks the leader to mine through `tachyoncoin_generate`. `tachyoncoin_getmininginfo` reports the tip bits, the next target, the chain work, the active PoW algorithm, and RandomX mode/seed. Genesis must carry the sequencer signature. Later blocks are valid on proof of work, the retarget, and the coinbase rules alone.
+
+After Phase 2, blocks are capped at 1,000,000 weight units (serialized transaction bytes; ML-DSA-44 keys and signatures count in full). The miner fills the template by fee rate while respecting per-account nonces. The minimum fee starts at 4 base units and rises after sustained full blocks, then relaxes toward 4 when blocks are not full. 100% of fees go to the miner. Issuance is unchanged: 30,000,000 TCH hard cap, no tail emission. `tachyoncoin_estimatefee` returns the current floor and a recommended fee.
 
 ## Fee model
 

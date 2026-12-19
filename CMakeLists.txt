@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tachyoncoin LANGUAGES C CXX)
+project(tachyoncoin LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,12 +40,74 @@ target_compile_definitions(tachyoncoin_mldsa44 PRIVATE DILITHIUM_MODE=2)
 target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44 ${SODIUM_INCLUDE_DIRS})
 target_link_libraries(tachyoncoin_mldsa44 PUBLIC ${SODIUM_LIBRARIES})
 
+# RandomX v1.2.1, vendored like third_party/mldsa44. Portable interpreter plus
+# x86-64 JIT when the host is amd64. Light mode uses the 256 MB cache; fast mode
+# builds the ~2 GB dataset.
+set(TACHYON_RANDOMX_DIR ${CMAKE_SOURCE_DIR}/third_party/randomx)
+set(TACHYON_RANDOMX_SOURCES
+    ${TACHYON_RANDOMX_DIR}/src/aes_hash.cpp
+    ${TACHYON_RANDOMX_DIR}/src/argon2_ref.c
+    ${TACHYON_RANDOMX_DIR}/src/argon2_ssse3.c
+    ${TACHYON_RANDOMX_DIR}/src/argon2_avx2.c
+    ${TACHYON_RANDOMX_DIR}/src/bytecode_machine.cpp
+    ${TACHYON_RANDOMX_DIR}/src/cpu.cpp
+    ${TACHYON_RANDOMX_DIR}/src/dataset.cpp
+    ${TACHYON_RANDOMX_DIR}/src/soft_aes.cpp
+    ${TACHYON_RANDOMX_DIR}/src/virtual_memory.c
+    ${TACHYON_RANDOMX_DIR}/src/vm_interpreted.cpp
+    ${TACHYON_RANDOMX_DIR}/src/allocator.cpp
+    ${TACHYON_RANDOMX_DIR}/src/assembly_generator_x86.cpp
+    ${TACHYON_RANDOMX_DIR}/src/instruction.cpp
+    ${TACHYON_RANDOMX_DIR}/src/randomx.cpp
+    ${TACHYON_RANDOMX_DIR}/src/superscalar.cpp
+    ${TACHYON_RANDOMX_DIR}/src/vm_compiled.cpp
+    ${TACHYON_RANDOMX_DIR}/src/vm_interpreted_light.cpp
+    ${TACHYON_RANDOMX_DIR}/src/argon2_core.c
+    ${TACHYON_RANDOMX_DIR}/src/blake2_generator.cpp
+    ${TACHYON_RANDOMX_DIR}/src/instructions_portable.cpp
+    ${TACHYON_RANDOMX_DIR}/src/reciprocal.c
+    ${TACHYON_RANDOMX_DIR}/src/virtual_machine.cpp
+    ${TACHYON_RANDOMX_DIR}/src/vm_compiled_light.cpp
+    ${TACHYON_RANDOMX_DIR}/src/blake2/blake2b.c
+)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" TACHYON_ARCH)
+if(TACHYON_ARCH STREQUAL "x86_64" OR TACHYON_ARCH STREQUAL "amd64")
+    list(APPEND TACHYON_RANDOMX_SOURCES
+        ${TACHYON_RANDOMX_DIR}/src/jit_compiler_x86.cpp
+        ${TACHYON_RANDOMX_DIR}/src/jit_compiler_x86_static.S
+    )
+    set_property(SOURCE ${TACHYON_RANDOMX_DIR}/src/jit_compiler_x86_static.S PROPERTY LANGUAGE ASM)
+    set_property(SOURCE ${TACHYON_RANDOMX_DIR}/src/jit_compiler_x86_static.S PROPERTY COMPILE_FLAGS "-I${TACHYON_RANDOMX_DIR}/src -Wa,--noexecstack")
+    set_source_files_properties(${TACHYON_RANDOMX_DIR}/src/argon2_ssse3.c PROPERTIES COMPILE_FLAGS -mssse3)
+    set_source_files_properties(${TACHYON_RANDOMX_DIR}/src/argon2_avx2.c PROPERTIES COMPILE_FLAGS -mavx2)
+endif()
+add_library(tachyoncoin_randomx STATIC ${TACHYON_RANDOMX_SOURCES})
+target_include_directories(tachyoncoin_randomx PUBLIC ${TACHYON_RANDOMX_DIR}/src)
+set_property(TARGET tachyoncoin_randomx PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET tachyoncoin_randomx PROPERTY CXX_STANDARD 11)
+target_compile_options(tachyoncoin_randomx PRIVATE -O2)
+if(TACHYON_ARCH STREQUAL "x86_64" OR TACHYON_ARCH STREQUAL "amd64")
+    target_compile_options(tachyoncoin_randomx PRIVATE -maes)
+endif()
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+#include <stdlib.h>
+int main() {
+    void* p;
+    return posix_memalign(&p, 64, 64);
+}" TACHYON_HAVE_POSIX_MEMALIGN)
+if(TACHYON_HAVE_POSIX_MEMALIGN)
+    target_compile_definitions(tachyoncoin_randomx PRIVATE HAVE_POSIX_MEMALIGN)
+endif()
+
 add_library(tachyoncoin
     src/crypto.cpp
     src/sha256_ni.cpp
     src/network.cpp
     src/p2p.cpp
     src/pow.cpp
+    src/randomx.cpp
+    src/fees.cpp
     src/types.cpp
     src/state.cpp
     src/anchor.cpp
@@ -55,7 +117,7 @@ add_library(tachyoncoin
     src/demo.cpp
 )
 target_include_directories(tachyoncoin PUBLIC include ${SODIUM_INCLUDE_DIRS} ${SECP256K1_INCLUDE_DIRS} ${LEVELDB_INCLUDE})
-target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
+target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 tachyoncoin_randomx OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
     nlohmann_json::nlohmann_json CURL::libcurl ${LEVELDB_LIB} pthread)
 
 add_executable(tachyoncoin-node src/main_node.cpp)

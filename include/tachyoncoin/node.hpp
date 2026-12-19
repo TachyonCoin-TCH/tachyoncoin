@@ -1,7 +1,9 @@
 #pragma once
 
 #include "tachyoncoin/btc.hpp"
+#include "tachyoncoin/fees.hpp"
 #include "tachyoncoin/network.hpp"
+#include "tachyoncoin/randomx.hpp"
 #include "tachyoncoin/state.hpp"
 #include "tachyoncoin/store.hpp"
 
@@ -9,6 +11,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace tachyoncoin {
@@ -30,6 +33,12 @@ struct ConsensusConfig {
     uint64_t fork1_height = kFork1Height;  // per-network: height where H-2/L-3/C-2 rules activate
     uint64_t pq_activation_height = kPqActivationHeight;  // height where ML-DSA-44 (tchq1...) activates
     uint64_t defi_activation_height = kDefiActivationHeight;  // height where TACH.tx.v4 (covenants/tokens/DEX) activates
+    uint64_t randomx_activation_height = kRandomXActivationHeight;  // Phase 2: RandomX PoW and fee market
+    uint32_t randomx_start_bits = 0;  // 0 = network default (easy on regtest, calibrated on mainnet)
+    uint32_t randomx_pow_limit_bits = 0;  // 0 = network default
+    std::string randomx_mode = "light";  // light (~256 MB) or fast (~2 GB dataset)
+    uint64_t max_block_weight = kMaxBlockWeight;
+    uint64_t max_block_bytes = kMaxBlockBytes;
     uint32_t pow_limit_bits = kRegtestPowLimitBits;
     bool mine = false;
     bool force_pow_limit = false;

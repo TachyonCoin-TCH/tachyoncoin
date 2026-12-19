@@ -1,6 +1,8 @@
 #include "tachyoncoin/node.hpp"
+#include "tachyoncoin/fees.hpp"
 #include "tachyoncoin/hashstats.hpp"
 #include "tachyoncoin/p2p.hpp"
+#include "tachyoncoin/randomx.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -190,6 +192,15 @@ void mine_block(Block& block) {
     if (!block.meets_pow()) throw Error("mined header does not meet the target");
 }
 
+void mine_block_randomx(Block& block, const Hash& seed) {
+    auto header = block.pow_header();
+    auto nonce = mine_nonce_randomx(header.data(), header.size(), block.bits, seed);
+    if (!nonce) throw Error("no nonce satisfied the RandomX proof-of-work target");
+    block.nonce = *nonce;
+    if (!randomx_header_meets(seed, header.data(), header.size(), block.bits))
+        throw Error("mined RandomX header does not meet the target");
+}
+
 std::pair<State, uint64_t> genesis_state(const ParsedGenesis& parsed, const Pubkey& miner, const EmissionParams& emission) {
     State state = State::apply_genesis(parsed.allocations);
     uint64_t coinbase = subsidy_coinbase(state, 0, 0, emission);
@@ -251,6 +262,7 @@ public:
         if (cfg.is_leader() && !prover_key) throw Error("leader requires keys.prover_secret");
         min_fee = quote_fee(cfg.fees.schedule(), cfg.display_btc_price_usd).total_sats;
         if (min_fee == 0) throw Error("fee schedule quoted a zero minimum fee");
+        randomx_set_mode(randomx_mode_from_name(cfg.consensus.randomx_mode));
         Block genesis = load_genesis();
         verify_genesis(genesis);
         bootstrap(std::move(genesis));
@@ -369,6 +381,43 @@ public:
         blocks[height] = std::move(block);
     }
 
+    bool randomx_active(uint64_t height) const {
+        return cfg.consensus.randomx_activation_height != kRandomXNever &&
+               height >= cfg.consensus.randomx_activation_height;
+    }
+
+    uint32_t randomx_start_bits() const {
+        if (cfg.consensus.randomx_start_bits != 0) return cfg.consensus.randomx_start_bits;
+        if (cfg.network == NetworkKind::Regtest) return cfg.consensus.pow_limit_bits;
+        return kRandomXMainnetStartBits;
+    }
+
+    uint32_t randomx_limit_bits() const {
+        if (cfg.consensus.randomx_pow_limit_bits != 0) return cfg.consensus.randomx_pow_limit_bits;
+        if (cfg.network == NetworkKind::Regtest) return cfg.consensus.pow_limit_bits;
+        return kRandomXMainnetPowLimitBits;
+    }
+
+    Hash ancestor_hash(Hash start, uint64_t height) const {
+        auto it = all_blocks.find(start);
+        if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
+        const Block* cursor = &it->second;
+        while (cursor->height > height) {
+            auto p = all_blocks.find(cursor->parent);
+            if (p == all_blocks.end()) throw Error("missing ancestor");
+            cursor = &p->second;
+        }
+        if (cursor->height != height) throw Error("chain does not contain height");
+        return cursor->hash();
+    }
+
+    Hash randomx_seed_for(uint64_t height, const Hash& parent) const {
+        const uint64_t seed_h = randomx_seed_height(height, cfg.consensus.randomx_activation_height);
+        if (seed_h == 0 && height < cfg.consensus.randomx_activation_height) return Hash{};
+        if (parent == Hash{}) return genesis_hash;
+        return ancestor_hash(parent, seed_h);
+    }
+
     uint32_t expected_bits(uint64_t height, const Hash& parent) const {
         auto params = cfg.consensus.pow();
         if (cfg.consensus.force_pow_limit) return params.pow_limit_bits;
@@ -378,6 +427,27 @@ public:
         uint32_t parent_bits = it->second.bits;
         uint64_t parent_time = it->second.timestamp_ms;
         Hash parent_hash = it->second.hash();
+        const uint64_t activation = cfg.consensus.randomx_activation_height;
+        if (activation != kRandomXNever && height == activation) return randomx_start_bits();
+        if (activation != kRandomXNever && height > activation) {
+            params.pow_limit_bits = randomx_limit_bits();
+            if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
+            uint64_t window = height - params.retarget_interval;
+            // 14700 is mid-window (14112..16128). The first RandomX retarget at 16128
+            // must ignore the SHA-256 prefix and measure only blocks 14700..16127.
+            if (window < activation && activation > 0) {
+                uint64_t rx_blocks = height - activation;
+                if (rx_blocks == 0) return parent_bits;
+                uint64_t first_time = ancestor_time(parent_hash, activation - 1);
+                int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+                PowParams partial = params;
+                partial.retarget_interval = rx_blocks;
+                return retarget_bits(parent_bits, span, partial);
+            }
+            uint64_t first_time = ancestor_time(parent_hash, window);
+            int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+            return retarget_bits(parent_bits, span, params);
+        }
         if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
         uint64_t window = height - params.retarget_interval;
         uint64_t first_time = ancestor_time(parent_hash, window);
@@ -414,11 +484,53 @@ public:
         return times[times.size() / 2];
     }
 
+    void check_phase2_limits(const Block& block) const {
+        if (!randomx_active(block.height)) return;
+        const uint64_t weight = block_weight(block);
+        if (weight > cfg.consensus.max_block_weight)
+            throw Error("block weight exceeds the consensus limit");
+        if (block.to_bytes().size() > cfg.consensus.max_block_bytes)
+            throw Error("block size exceeds the consensus limit");
+        for (const auto& tx : block.txs) {
+            if (tx_weight(tx) > cfg.consensus.max_block_weight)
+                throw Error("transaction weight exceeds the block limit");
+        }
+    }
+
+    uint64_t min_fee_for(uint64_t height, const Hash& parent) const {
+        if (!randomx_active(height)) return min_fee;
+        std::vector<uint64_t> weights;
+        if (parent != Hash{}) {
+            auto it = all_blocks.find(parent);
+            if (it == all_blocks.end()) throw Error("unknown parent while computing the fee floor");
+            const Block* cursor = &it->second;
+            std::vector<uint64_t> rev;
+            while (cursor->height >= cfg.consensus.randomx_activation_height) {
+                rev.push_back(block_weight(*cursor));
+                if (cursor->parent == Hash{}) break;
+                auto p = all_blocks.find(cursor->parent);
+                if (p == all_blocks.end()) throw Error("missing ancestor while computing the fee floor");
+                cursor = &p->second;
+            }
+            weights.assign(rev.rbegin(), rev.rend());
+        }
+        return std::max(min_fee, dynamic_min_fee(kBaseMinFee, cfg.consensus.max_block_weight, weights));
+    }
+
+    uint64_t current_min_fee() const { return min_fee_for(tip().height + 1, tip().hash()); }
+
     void check_pow(const Block& block) const {
         uint32_t expected = expected_bits(block.height, block.parent);
         if (block.bits != expected) throw Error("proof-of-work bits do not match the retarget");
         auto header = block.pow_header();
-        if (!header_meets(header.data(), header.size(), block.bits)) throw Error("proof of work is not valid");
+        if (randomx_active(block.height)) {
+            Hash seed = randomx_seed_for(block.height, block.parent);
+            if (!randomx_header_meets(seed, header.data(), header.size(), block.bits))
+                throw Error("proof of work is not valid");
+        } else if (!header_meets(header.data(), header.size(), block.bits)) {
+            throw Error("proof of work is not valid");
+        }
+        check_phase2_limits(block);
     }
 
     std::tuple<State, uint32_t, uint64_t> execute_coinbase(const Block& block) const {
@@ -427,7 +539,8 @@ public:
         if (!pq_active && is_pq_account(block.miner)) {
             throw Error("post-quantum miner payout address is not active yet");
         }
-        auto exec = execute(state, block.txs, cfg.chain_id, min_fee, parsed.federation, pq_active, defi_active, block.height);
+        const uint64_t need_fee = min_fee_for(block.height, block.parent);
+        auto exec = execute(state, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height);
         uint64_t fees = 0;
         for (const auto& tx : block.txs) fees += tx.fee;
         State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
@@ -752,7 +865,7 @@ public:
             const uint64_t next_h = tip().height + 1;
             const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
             const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
-            static_check(tx, cfg.chain_id, min_fee, parsed.federation, pq_active, defi_active);
+            static_check(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active);
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
@@ -782,11 +895,12 @@ public:
         if (!cfg.is_leader() || !cfg.enable_faucet) throw Error("faucet is disabled on this node");
         if (!sequencer) throw Error("sequencer key is not configured");
         uint64_t available = state.account(sequencer->public_key).balance;
-        if (available < amount + min_fee) throw Error("miner TCH balance cannot cover the faucet plus the fee");
+        const uint64_t fee_now = current_min_fee();
+        if (available < amount + fee_now) throw Error("miner TCH balance cannot cover the faucet plus the fee");
         uint64_t nonce = state.account(sequencer->public_key).nonce;
         for (const auto& m : mempool)
             if (m.tx.sender == sequencer->public_key) nonce = std::max(nonce, m.tx.nonce + 1);
-        auto tx = Transaction::transfer(sequencer->public_key, to, amount, min_fee, nonce, cfg.chain_id);
+        auto tx = Transaction::transfer(sequencer->public_key, to, amount, fee_now, nonce, cfg.chain_id);
         tx.sign(*sequencer);
         return admit(std::move(tx), true);
     }
@@ -806,7 +920,10 @@ public:
         const uint64_t next_h = tip().height + 1;
         const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
         const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
-        auto prepared = prepare_block(state, pool, cfg.chain_id, min_fee, parsed.federation, cfg.max_txs_per_slot, pq_active, defi_active, next_h);
+        const bool phase2 = randomx_active(next_h);
+        const uint64_t need_fee = current_min_fee();
+        auto prepared = prepare_block(state, pool, cfg.chain_id, need_fee, parsed.federation, cfg.max_txs_per_slot, pq_active,
+                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -849,18 +966,19 @@ public:
         block.bits = expected_bits(height, parent);
         block.miner = cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer;
         block.txs = prepared.txs;
-        mine_block(block);
+        if (phase2) mine_block_randomx(block, randomx_seed_for(height, parent));
+        else mine_block(block);
         if (!sequencer) throw Error("leader is missing the sequencer key");
         block.sign(*sequencer);
         std::set<Hash> included_now;
         for (const auto& tx : block.txs) included_now.insert(tx.hash());
         check_and_apply(block, received, true);
         std::vector<MempoolTx> next_pool;
-        for (auto& tx : prepared.deferred) {
-            if (!included_now.count(tx.hash()) && std::find(remove.begin(), remove.end(), tx.hash()) == remove.end()) {
-                uint64_t rec = received.count(tx.hash()) ? received[tx.hash()] : now;
-                next_pool.push_back({std::move(tx), rec});
-            }
+        for (auto& m : mempool) {
+            Hash h = m.tx.hash();
+            if (included_now.count(h)) continue;
+            if (std::find(remove.begin(), remove.end(), h) != remove.end()) continue;
+            next_pool.push_back(std::move(m));
         }
         mempool = std::move(next_pool);
         for (const auto& h : remove)
@@ -1418,6 +1536,15 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.fork1_height = getu("consensus", "fork1_height", kFork1Height);
     cfg.consensus.pq_activation_height = getu("consensus", "pq_activation_height", kPqActivationHeight);
     cfg.consensus.defi_activation_height = getu("consensus", "defi_activation_height", kDefiActivationHeight);
+    const uint64_t default_rx = cfg.network == NetworkKind::Regtest ? kRandomXNever : kRandomXActivationHeight;
+    cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
+    cfg.consensus.randomx_start_bits = static_cast<uint32_t>(getu("consensus", "randomx_start_bits", 0));
+    cfg.consensus.randomx_pow_limit_bits = static_cast<uint32_t>(getu("consensus", "randomx_pow_limit_bits", 0));
+    cfg.consensus.randomx_mode = get("consensus", "randomx_mode", "light");
+    if (cfg.consensus.randomx_mode != "light" && cfg.consensus.randomx_mode != "fast")
+        throw Error("consensus.randomx_mode must be light or fast");
+    cfg.consensus.max_block_weight = getu("consensus", "max_block_weight", kMaxBlockWeight);
+    cfg.consensus.max_block_bytes = getu("consensus", "max_block_bytes", kMaxBlockBytes);
     cfg.consensus.target_spacing_secs = getu("consensus", "target_spacing_secs", kTargetSpacingSecs);
     cfg.consensus.pow_limit_bits = static_cast<uint32_t>(getu("consensus", "pow_limit_bits", params.pow_limit_bits));
     if (!pow_set) cfg.consensus.pow_limit_bits = params.pow_limit_bits;
@@ -1841,11 +1968,13 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"sequencer", encode_address(node.parsed.sequencer)},
                       {"slot_ms", node.cfg.slot_ms},
                       {"finality_confirmations", node.cfg.finality_confirmations},
-                      {"min_fee", std::to_string(node.min_fee)},
+                      {"min_fee", std::to_string(node.current_min_fee())},
                       {"pq_activation_height", node.cfg.consensus.pq_activation_height},
                       {"pq_active", tip.height >= node.cfg.consensus.pq_activation_height},
                       {"defi_activation_height", node.cfg.consensus.defi_activation_height},
-                      {"defi_active", tip.height >= node.cfg.consensus.defi_activation_height}};
+                      {"defi_active", tip.height >= node.cfg.consensus.defi_activation_height},
+                      {"randomx_activation_height", node.cfg.consensus.randomx_activation_height},
+                      {"randomx_active", node.randomx_active(tip.height + 1)}};
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
@@ -1891,7 +2020,20 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                            os << std::hex << std::setw(8) << std::setfill('0') << pow.pow_limit_bits;
                            return os.str();
                        }()},
-                      {"mining", node.cfg.consensus.mine || node.cfg.is_leader()}};
+                      {"mining", node.cfg.consensus.mine || node.cfg.is_leader()},
+                      {"pow_algorithm", node.randomx_active(tip.height + 1) ? "randomx" : "sha256d"},
+                      {"randomx_activation_height", node.cfg.consensus.randomx_activation_height},
+                      {"randomx_active", node.randomx_active(tip.height + 1)},
+                      {"randomx_mode", randomx_mode_name(randomx_mode())},
+                      {"randomx_fast_ready", randomx_fast_ready()},
+                      {"randomx_epoch_blocks", kRandomXEpochBlocks},
+                      {"randomx_seed_lag", kRandomXSeedLag},
+                      {"randomx_seed_height", node.randomx_active(tip.height + 1)
+                                                  ? randomx_seed_height(tip.height + 1, node.cfg.consensus.randomx_activation_height)
+                                                  : 0},
+                      {"randomx_seed", node.randomx_active(tip.height + 1)
+                                           ? hex_encode(node.randomx_seed_for(tip.height + 1, tip.hash()))
+                                           : ""}};
         } else if (method == "tachyoncoin_generate") {
             require_admin_token(node, params);
             if (!node.cfg.is_leader()) throw Error("only the leader mines");
@@ -1901,12 +2043,43 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             nlohmann::json hashes = nlohmann::json::array();
             for (uint64_t i = 0; i < count; ++i) hashes.push_back(hex_encode(node.force_mine(now_ms() + i * 1000)));
             result = {{"blocks", hashes}};
+        } else if (method == "tachyoncoin_estimatefee" || method == "tachyoncoin_estimateFee") {
+            const uint64_t floor = node.current_min_fee();
+            std::vector<uint64_t> rates;
+            for (const auto& m : node.mempool) {
+                const uint64_t w = std::max<uint64_t>(tx_weight(m.tx), 1);
+                rates.push_back((m.tx.fee * 1000) / w);
+            }
+            uint64_t median_rate = 0;
+            if (!rates.empty()) {
+                std::sort(rates.begin(), rates.end());
+                median_rate = rates[rates.size() / 2];
+            }
+            uint64_t sample_weight = 200;
+            if (!node.mempool.empty()) sample_weight = tx_weight(node.mempool.front().tx);
+            const uint64_t rec = recommended_fee(floor, sample_weight, median_rate);
+            uint64_t tip_weight = block_weight(node.tip());
+            result = {{"min_fee", std::to_string(floor)},
+                      {"min_fee_tch", format_amount(floor)},
+                      {"base_min_fee", std::to_string(kBaseMinFee)},
+                      {"fee_market_active", node.randomx_active(node.tip().height + 1)},
+                      {"median_fee_rate_milli", std::to_string(median_rate)},
+                      {"recommended_fee", std::to_string(rec)},
+                      {"recommended_fee_rate_milli", std::to_string(median_rate == 0 ? (floor * 1000) / sample_weight : median_rate)},
+                      {"sample_tx_weight", sample_weight},
+                      {"tip_block_weight", tip_weight},
+                      {"max_block_weight", node.cfg.consensus.max_block_weight},
+                      {"max_block_bytes", node.cfg.consensus.max_block_bytes},
+                      {"mempool", node.mempool.size()},
+                      {"note", "Fees are TCH base units. 100% of fees go to the miner. The 30,000,000 TCH cap is unchanged."}};
         } else if (method == "tachyoncoin_getFeeSchedule") {
             auto q = quote_fee(node.cfg.fees.schedule(), node.cfg.display_btc_price_usd);
+            const uint64_t floor = node.current_min_fee();
             result = {{"execution_fee", std::to_string(q.execution_fee)},
                       {"anchor_share", std::to_string(q.anchor_share)},
-                      {"min_fee", std::to_string(q.total_sats)},
-                      {"min_fee_tch", format_amount(q.total_sats)},
+                      {"min_fee", std::to_string(floor)},
+                      {"min_fee_tch", format_amount(floor)},
+                      {"quoted_min_fee", std::to_string(q.total_sats)},
                       {"anchor_vbytes", q.anchor_vbytes},
                       {"sat_per_vb", q.sat_per_vb},
                       {"anchor_cost_sats", std::to_string(q.anchor_cost_sats)},
@@ -2794,7 +2967,7 @@ Account Handle::account(const Pubkey& address) const {
 }
 uint64_t Handle::min_fee() const {
     std::lock_guard lock(shared->mu);
-    return shared->node->min_fee;
+    return shared->node->current_min_fee();
 }
 FeeSchedule Handle::fee_schedule() const {
     std::lock_guard lock(shared->mu);

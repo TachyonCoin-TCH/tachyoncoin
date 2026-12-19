@@ -184,6 +184,7 @@ struct PreparedBlock {
 };
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true,
-                            bool defi_active = true, uint64_t block_height = 0);
+                            bool defi_active = true, uint64_t block_height = 0, uint64_t max_weight = 0,
+                            bool fee_rate_order = false);
 
 }  // namespace tachyoncoin

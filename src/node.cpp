@@ -5,6 +5,9 @@
 #include "tachyoncoin/randomx.hpp"
 #include "tachyoncoin/undo.hpp"
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -321,25 +324,91 @@ public:
             Block stored = loaded[0];
             if (stored.hash() != genesis.hash()) throw Error("database genesis does not match this config");
             install_genesis(std::move(stored), false);
+            // Capture persisted DAG tips before replay because accept_dag_block() updates store tips.
+            auto stored_tips = store.dag_tips();
+            std::map<Hash, Block> pending_dag;
+            std::set<Hash> main_dag_hashes;
             for (uint64_t h = 1; h <= *tip; ++h) {
-                if (dag_active(h)) accept_dag_block(std::move(loaded[h]));
-                else check_and_apply(std::move(loaded[h]), {}, false);
-            }
-            for (const auto& [hash, bytes] : store.dag_blocks()) {
-                if (all_blocks.count(hash)) continue;
-                Block side = Block::from_bytes(bytes);
-                if (!dag_active(side.height)) continue;
-                try {
-                    accept_dag_block(std::move(side));
-                } catch (...) {
+                if (dag_active(h)) {
+                    Hash bh = loaded[h].hash();
+                    main_dag_hashes.insert(bh);
+                    pending_dag.emplace(bh, std::move(loaded[h]));
+                } else {
+                    check_and_apply(std::move(loaded[h]), {}, false);
                 }
             }
-            auto stored_tips = store.dag_tips();
+            for (const auto& [hash, bytes] : store.dag_blocks()) {
+                if (all_blocks.count(hash) || pending_dag.count(hash)) continue;
+                Block side = Block::from_bytes(bytes);
+                if (!dag_active(side.height)) continue;
+                pending_dag.emplace(hash, std::move(side));
+            }
+            // Replay all DAG blocks (main + parallel side blocks) in topological parent-first order
+            // so a main-chain block referencing a parallel DAG parent never fails with "block parent is not known".
+            std::map<Hash, std::vector<Hash>> children;
+            std::map<Hash, size_t> indeg;
+            std::set<std::pair<uint64_t, Hash>> ready;
+            for (const auto& [bh, blk] : pending_dag) {
+                size_t missing = 0;
+                for (const auto& p : block_parents(blk)) {
+                    if (all_blocks.count(p)) continue;
+                    ++missing;
+                    if (pending_dag.count(p)) children[p].push_back(bh);
+                }
+                indeg[bh] = missing;
+                if (missing == 0) ready.insert({blk.height, bh});
+            }
+            size_t replay_accepted = 0, replay_rejected = 0;
+            const size_t pending_total = pending_dag.size();
+            while (!ready.empty()) {
+                auto [h_ord, bh] = *ready.begin();
+                ready.erase(ready.begin());
+                (void)h_ord;
+                if (all_blocks.count(bh)) continue;
+                auto it = pending_dag.find(bh);
+                if (it == pending_dag.end()) continue;
+                bool accepted = false;
+                if (main_dag_hashes.count(bh)) {
+                    accept_dag_block(std::move(it->second));
+                    accepted = true;
+                } else {
+                    try {
+                        accept_dag_block(std::move(it->second));
+                        accepted = true;
+                    } catch (const std::exception& e) {
+                        ++replay_rejected;
+                        if (replay_rejected <= 5) log_line("warn", std::string("bootstrap: side DAG block rejected: ") + e.what());
+                    } catch (...) {
+                        ++replay_rejected;
+                    }
+                }
+                if (accepted) {
+                    ++replay_accepted;
+                    if (auto cit = children.find(bh); cit != children.end()) {
+                        for (const auto& ch : cit->second) {
+                            auto iit = indeg.find(ch);
+                            if (iit != indeg.end() && iit->second > 0) {
+                                --iit->second;
+                                if (iit->second == 0) ready.insert({pending_dag.at(ch).height, ch});
+                            }
+                        }
+                    }
+                }
+            }
+            log_line("info", "bootstrap: store_tip=" + std::to_string(*tip) + " dag_blocks_pending=" + std::to_string(pending_total) +
+                                 " replayed=" + std::to_string(replay_accepted) + " rejected=" + std::to_string(replay_rejected) +
+                                 " never_ready=" + std::to_string(pending_total - replay_accepted - replay_rejected) +
+                                 " stored_tips=" + std::to_string(stored_tips.size()));
+            for (const auto& h : main_dag_hashes) {
+                if (!all_blocks.count(h)) throw Error("bootstrap could not replay a stored DAG block");
+            }
             if (!stored_tips.empty()) {
                 dag_tips.clear();
                 for (const auto& t : stored_tips)
                     if (all_blocks.count(t)) dag_tips.insert(t);
                 if (!dag_tips.empty()) install_selected_chain(pick_virtual_tip());
+                log_line("info", "bootstrap: restored dag_tips=" + std::to_string(dag_tips.size()) + " selected_height=" + std::to_string(this->tip().height) +
+                                     " max_known_height=" + std::to_string([&] { uint64_t m = 0; for (const auto& [hh, bb] : all_blocks) m = std::max(m, bb.height); return m; }()));
             }
         } else {
             install_genesis(std::move(genesis), true);
@@ -579,6 +648,78 @@ public:
         uint64_t subsidy = subsidy_for_block(block, gd, st.tch_minted, true);
         st = apply_coinbase_subsidy(std::move(st), block.miner, block.coinbase, fees, subsidy, cfg.consensus.max_supply);
         return st;
+    }
+
+    // Hand freed heap pages back to the OS (at most every 10 s) so the per-block allocation churn of the
+    // DAG bookkeeping cannot ratchet RSS upward through fragmentation.
+    void trim_heap_throttled() {
+#ifdef __GLIBC__
+        uint64_t now = now_ms();
+        if (now - last_trim_ms < 10000) return;
+        last_trim_ms = now;
+        malloc_trim(0);
+#endif
+    }
+#ifdef __GLIBC__
+    uint64_t last_trim_ms = 0;
+#endif
+
+    // Lightweight memory accounting for the leader log: container sizes plus glibc heap in-use vs mapped.
+    std::string mem_report() const {
+        uint64_t rss_kb = 0;
+#ifdef __linux__
+        {
+            std::ifstream f("/proc/self/statm");
+            uint64_t total = 0, res = 0;
+            if (f >> total >> res) rss_kb = res * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) / 1024;
+        }
+#endif
+        std::ostringstream os;
+        os << " mem rss_mb=" << rss_kb / 1024;
+#ifdef __GLIBC__
+        struct mallinfo2 mi = mallinfo2();
+        os << " heap_used_mb=" << mi.uordblks / (1024 * 1024)
+           << " heap_free_mb=" << mi.fordblks / (1024 * 1024) << " heap_mapped_mb=" << (mi.arena + mi.hblkhd) / (1024 * 1024);
+#endif
+        os << " all_blocks=" << all_blocks.size() << " dag_states=" << dag_states.size() << " snapshots=" << snapshots.size()
+           << " undos=" << undos.size() << " ghostdag=" << ghostdag.size() << " blocks=" << blocks.size()
+           << " included=" << included.size() << " receipts=" << receipts.size() << " accounts=" << state.accounts.size()
+           << " shielded_leaves=" << state.shielded_tree.leaves().size();
+        return os.str();
+    }
+
+    // Fast path for the common case where the new virtual selected chain simply extends the installed one:
+    // add only the new selected-chain blocks (and their mergesets) instead of re-copying every block and
+    // State snapshot of the whole chain (O(chain length) allocations per mined block). Returns false when the
+    // preconditions do not hold so the caller can fall back to install_selected_chain().
+    bool extend_selected_chain(const std::vector<Hash>& new_path, size_t from) {
+        if (blocks.empty() || from == 0 || from > new_path.size() || tip().hash() != new_path[from - 1]) return false;
+        for (size_t k = from; k < new_path.size(); ++k) {
+            if (!all_blocks.count(new_path[k]) || !ghostdag.count(new_path[k])) return false;
+        }
+        auto tip_state = dag_states.find(new_path.back());
+        if (tip_state == dag_states.end()) return false;
+        for (size_t k = from; k < new_path.size(); ++k) {
+            const Hash& h = new_path[k];
+            const Block& b = all_blocks.at(h);
+            const GhostdagData& gd = ghostdag.at(h);
+            by_hash[h] = b.height;
+            blocks[b.height] = b;
+            if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+            for (const auto& tx : b.txs) included.insert(tx.hash());
+            auto add_merged = [&](const Hash& mh) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                by_hash[mh] = it->second.height;
+                for (const auto& tx : it->second.txs) included.insert(tx.hash());
+            };
+            for (const auto& mh : gd.mergeset_blues)
+                if (mh != gd.selected_parent) add_merged(mh);
+            for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+        }
+        state = tip_state->second;
+        virtual_tip = new_path.back();
+        return true;
     }
 
     void install_selected_chain(const Hash& tip_hash) {
@@ -1080,7 +1221,7 @@ public:
         }
         if (i == old_path.size()) {
             // Simple extension of the current selected chain: no disconnect.
-            install_selected_chain(new_virtual);
+            if (!extend_selected_chain(new_path, i)) install_selected_chain(new_virtual);
             return;
         }
         bool can_undo = true;
@@ -1623,7 +1764,8 @@ public:
         mempool = std::move(next_pool);
         for (const auto& h : remove)
             if (!included_now.count(h)) store.delete_mempool(h);
-        log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()));
+        log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()) + mem_report());
+        trim_heap_throttled();
     }
 
     Hash force_mine(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr) {
@@ -3344,7 +3486,6 @@ void handle_rpc_connection(int fd, std::shared_ptr<Handle::Shared> shared) {
 }
 
 void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
-    std::vector<std::thread> workers;
     while (!shared->stop.load()) {
         fd_set fds;
         FD_ZERO(&fds);
@@ -3369,26 +3510,24 @@ void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
             ::close(fd);
             continue;
         }
-        if (workers.size() > static_cast<size_t>(kMaxRpcConnections) * 2) {
-            for (auto& w : workers) if (w.joinable()) w.join();
-            workers.clear();
-        }
+        // Detach each worker so the accept loop never stalls waiting to join a long-running
+        // RPC call (e.g. tachyoncoin_generate or wait_for). Shutdown waits for inflight == 0.
         shared->inflight.fetch_add(1);
         try {
-            workers.emplace_back([fd, shared] {
+            std::thread([fd, shared] {
                 try {
                     handle_rpc_connection(fd, shared);
                 } catch (...) {
                     ::close(fd);
                 }
                 shared->inflight.fetch_sub(1);
-            });
+            }).detach();
         } catch (const std::exception&) {
             shared->inflight.fetch_sub(1);
             ::close(fd);
         }
     }
-    for (auto& w : workers) if (w.joinable()) w.join();
+    while (shared->inflight.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
 void bitcoin_tick(Handle::Shared& shared, BitcoinRpc& rpc, const BitcoinConfig& cfg, bool& checked) {

@@ -3687,6 +3687,149 @@ TEST(Phase4, RestartPersistsDagTipsAndGhostdag) {
     std::filesystem::remove_all(dir);
 }
 
+TEST(Phase4, RestartReplaysParallelDagParentsTopologically) {
+    // A selected-chain block can name a parallel DAG parent that is stored only as a
+    // side block. Height-order replay used to throw "block parent is not known" on restart.
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-restart-parallel";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    Hash sibling_hash{};
+    {
+        auto leader = start(cfg);
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        ASSERT_EQ(leader.tip().height, 1u);
+        Block tip1 = leader.tip();
+        State after_genesis = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+        Block sibling = mine_manual_dag(cfg, genesis, {genesis.hash()}, tip1.timestamp_ms + 5, after_genesis, seq);
+        sibling_hash = sibling.hash();
+        auto stored = leader.testing_accept(sibling);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+        auto tips_before = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+        EXPECT_GE(tips_before["count"].get<uint64_t>(), 2u);
+
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        Block merged = leader.tip();
+        EXPECT_GE(merged.parent_hashes.size(), 2u);
+        bool named_sibling = false;
+        for (const auto& p : merged.parent_hashes)
+            if (p == sibling_hash) named_sibling = true;
+        EXPECT_TRUE(named_sibling);
+        tip_hash = merged.hash();
+        state_root = leader.head().state_root;
+        height = leader.head().height;
+        leader.stop();
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, height);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    auto tips = l2_call(restarted.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 1u);
+    auto side = l2_call(restarted.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(sibling_hash)}});
+    EXPECT_EQ(side["selected_parent"], hex_encode(genesis.hash()));
+    l2_call(restarted.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    EXPECT_EQ(restarted.tip().height, height + 1);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase4, SelectedChainExtensionMatchesFullReplay) {
+    // Mining extends the selected chain through extend_selected_chain(). After a merge
+    // and several more blocks, tip/state must match a restart that rebuilds via
+    // install_selected_chain().
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-extend-eq";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    {
+        auto leader = start(cfg);
+        auto alice = Keypair::generate();
+        auto bob = Keypair::generate();
+        l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", alice.address()}, {"amount", "5"}});
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        ASSERT_GE(leader.account(alice.public_key).balance, 5 * kDecimals);
+
+        Block parent = leader.tip();
+        State pre = leader.state();
+        auto tx = Transaction::transfer(alice.public_key, bob.public_key, 1 * kDecimals, 4,
+                                        leader.account(alice.public_key).nonce, cfg.chain_id);
+        tx.sign(alice);
+        Block side;
+        side.chain_id = cfg.chain_id;
+        side.height = parent.height + 1;
+        side.parent = parent.hash();
+        side.parent_hashes = {parent.hash()};
+        side.timestamp_ms = parent.timestamp_ms + 11;
+        side.miner = seq.public_key;
+        side.txs = {tx};
+        side.bits = parent.bits;
+        auto exec = execute(pre, {tx}, cfg.chain_id, 4, fed.public_key, true, true, side.height, true);
+        side.waves = exec.waves;
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(parent.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>() + 1;
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, pre.tch_minted, true);
+        side.coinbase = subsidy + tx.fee;
+        State next = apply_coinbase_subsidy(exec.state, side.miner, side.coinbase, tx.fee, subsidy, cfg.consensus.max_supply);
+        side.state_root = next.root();
+        side.tx_root = dag_tx_root(side, {tx.hash()});
+        auto preimage = side.pow_preimage();
+        auto nonce = mine_nonce(preimage.data(), preimage.size(), side.bits);
+        ASSERT_TRUE(nonce);
+        side.nonce = *nonce;
+        side.sign(seq);
+        auto stored = leader.testing_accept(side);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+
+        for (int i = 0; i < 6; ++i) {
+            l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+            EXPECT_EQ(leader.head().state_root, leader.tip().state_root);
+            EXPECT_EQ(leader.head().block_hash, leader.tip().hash());
+            auto by_height = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", leader.tip().height}});
+            EXPECT_EQ(by_height["hash"].get<std::string>(), hex_encode(leader.tip().hash()));
+        }
+        EXPECT_EQ(leader.account(bob.public_key).balance, 1 * kDecimals);
+        EXPECT_EQ(leader.account(alice.public_key).nonce, tx.nonce + 1);
+        tip_hash = leader.tip().hash();
+        state_root = leader.head().state_root;
+        height = leader.head().height;
+        leader.stop();
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, height);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
 // ============================================================================
 // Phase 1: incremental undo-log reorgs and persistent compact-block P2P
 // ============================================================================

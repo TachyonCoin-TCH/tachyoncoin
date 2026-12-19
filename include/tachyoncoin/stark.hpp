@@ -11,10 +11,9 @@ namespace tachyoncoin {
 // Phase 3 native hash-based zk-STARK. Goldilocks field, SHA-256 Merkle
 // commitments, Fiat-Shamir, AIR, DEEP, and FRI. No trusted setup.
 //
-// Mainnet/testnet activation is a retarget boundary after Phase 2. The creator
-// can move kStarkActivationHeight before merge; nodes also honor
-// consensus.stark_activation_height.
-inline constexpr uint64_t kStarkActivationHeight = 20160;  // 10 * 2016
+// Mainnet/testnet activation is the same fork block as Phase 2 RandomX and the
+// dynamic fee market. Nodes also honor consensus.stark_activation_height.
+inline constexpr uint64_t kStarkActivationHeight = 14700;
 inline constexpr uint64_t kStarkNever = ~uint64_t{0};
 
 inline constexpr uint64_t kGoldilocksModulus = 0xFFFFFFFF00000001ULL;  // 2^64 - 2^32 + 1

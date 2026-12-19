@@ -2905,16 +2905,33 @@ Hash root_from_acc(uint64_t acc) {
 }  // namespace
 
 TEST(Phase3, ConstantsAndActivationDefaults) {
-    EXPECT_EQ(kStarkActivationHeight, 20160u);
-    EXPECT_EQ(kStarkActivationHeight % kRetargetInterval, 0u);
-    EXPECT_GT(kStarkActivationHeight, kRandomXActivationHeight);
+    EXPECT_EQ(kStarkActivationHeight, 14700u);
+    EXPECT_EQ(kStarkActivationHeight, kRandomXActivationHeight);
     EXPECT_EQ(kMaxSupplyTch, 30'000'000u);
     EXPECT_EQ(kGoldilocksModulus, 0xFFFFFFFF00000001ULL);
     auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-stark-parse\"\n");
-    EXPECT_EQ(cfg.consensus.stark_activation_height, 20160u);
+    EXPECT_EQ(cfg.consensus.stark_activation_height, 14700u);
+    auto testnet = NodeConfig::from_toml("network = \"testnet\"\nchain_id = \"tachyoncoin-testnet\"\ndata_dir = \"/tmp/tch-stark-testnet\"\n");
+    EXPECT_EQ(testnet.consensus.stark_activation_height, 14700u);
     auto over = NodeConfig::from_toml("network = \"regtest\"\nchain_id = \"x\"\ndata_dir = \"/tmp/tch-stark-over\"\n"
                                       "[consensus]\nstark_activation_height = 3\n");
     EXPECT_EQ(over.consensus.stark_activation_height, 3u);
+
+    auto alice = Keypair::generate();
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
+    std::vector<uint8_t> data;
+    put_u64_le(data, 10);
+    put_u64_le(data, 12345);
+    auto tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, data, 1, 0, "tachyoncoin");
+    tx.sign(alice);
+    const bool pre = 14699 >= kStarkActivationHeight;
+    const bool post = 14700 >= kStarkActivationHeight;
+    EXPECT_FALSE(pre);
+    EXPECT_TRUE(post);
+    EXPECT_THROW(execute(s, {tx}, "tachyoncoin", 1, alice.public_key, true, true, 14699, pre), Error);
+    auto after = execute(s, {tx}, "tachyoncoin", 1, alice.public_key, true, true, 14700, post).state;
+    EXPECT_EQ(after.shielded_escrow, 10u);
+    EXPECT_EQ(after.tch_minted, s.tch_minted);
 }
 
 TEST(Phase3, StarkProverVerifierAndTamperRejection) {

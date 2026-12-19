@@ -27,9 +27,8 @@ inline constexpr uint64_t kDefiActivationHeight = 12300;
 // Phase 2 (RandomX PoW + dynamic fee market) lives in randomx.hpp / fees.hpp.
 // kRandomXActivationHeight defaults to 14700 on mainnet and testnet.
 // Phase 3 (native hash-based zk-STARK verifier, rollups, shielded pool) lives in stark.hpp.
-// kStarkActivationHeight defaults to 20160, a retarget boundary after Phase 2.
-// The creator can change that constant before merge. Nodes also honor
-// consensus.stark_activation_height.
+// kStarkActivationHeight defaults to 14700, the same mainnet fork block as Phase 2.
+// Nodes also honor consensus.stark_activation_height.
 inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
 inline constexpr uint64_t kDexMinLiquidity = 1000;
 inline constexpr uint64_t kDexFeeBps = 30;

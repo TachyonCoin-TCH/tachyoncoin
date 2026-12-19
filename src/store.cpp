@@ -3,8 +3,10 @@
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 
 namespace tachyoncoin {
 namespace {
@@ -22,6 +24,9 @@ std::string key_batch(uint64_t n) {
 }
 std::string key_payout(const Hash& h) { return std::string("p:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
 std::string key_pool(const Hash& h) { return std::string("o:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
+std::string key_dag(const Hash& h) { return std::string("d:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
+std::string key_gdag(const Hash& h) { return std::string("g:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
+std::string key_tips() { return "m:tips"; }
 
 uint64_t be64(std::string_view s) {
     uint64_t v = 0;
@@ -98,6 +103,62 @@ std::vector<std::pair<Hash, std::string>> Store::payouts() const {
         if (k.size() >= 34) std::memcpy(h.data(), k.data() + 2, 32);
         out.emplace_back(h, it->value().ToString());
     }
+    return out;
+}
+void Store::put_dag_block(const Hash& hash, const std::vector<uint8_t>& bytes) {
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_dag(hash),
+                            leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<std::vector<uint8_t>> Store::get_dag_block(const Hash& hash) const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_dag(hash), &v);
+    if (s.IsNotFound()) return std::nullopt;
+    if (!s.ok()) throw Error(s.ToString());
+    return std::vector<uint8_t>(v.begin(), v.end());
+}
+std::vector<std::pair<Hash, std::vector<uint8_t>>> Store::dag_blocks() const {
+    std::vector<std::pair<Hash, std::vector<uint8_t>>> out;
+    std::unique_ptr<leveldb::Iterator> it(impl_->db->NewIterator(leveldb::ReadOptions()));
+    for (it->Seek("d:"); it->Valid() && it->key().ToString().rfind("d:", 0) == 0; it->Next()) {
+        auto k = it->key().ToString();
+        if (k.size() < 34) continue;
+        Hash h{};
+        std::memcpy(h.data(), k.data() + 2, 32);
+        auto v = it->value();
+        out.emplace_back(h, std::vector<uint8_t>(v.data(), v.data() + v.size()));
+    }
+    return out;
+}
+void Store::put_ghostdag(const Hash& hash, const std::vector<uint8_t>& bytes) {
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_gdag(hash),
+                            leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<std::vector<uint8_t>> Store::get_ghostdag(const Hash& hash) const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_gdag(hash), &v);
+    if (s.IsNotFound()) return std::nullopt;
+    if (!s.ok()) throw Error(s.ToString());
+    return std::vector<uint8_t>(v.begin(), v.end());
+}
+void Store::put_dag_tips(const std::vector<Hash>& tips) {
+    std::vector<uint8_t> raw;
+    append_u32(raw, static_cast<uint32_t>(tips.size()));
+    for (const auto& h : tips) raw.insert(raw.end(), h.begin(), h.end());
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_tips(),
+                            leveldb::Slice(reinterpret_cast<const char*>(raw.data()), raw.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::vector<Hash> Store::dag_tips() const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_tips(), &v);
+    if (s.IsNotFound() || v.size() < 4) return {};
+    Reader r(reinterpret_cast<const uint8_t*>(v.data()), v.size());
+    auto n = r.u32();
+    if (n > 1024) throw Error("malformed dag tips");
+    std::vector<Hash> out;
+    for (uint32_t i = 0; i < n; ++i) out.push_back(r.arr32());
     return out;
 }
 void Store::put_mempool(const Hash& hash, const std::vector<uint8_t>& bytes) {

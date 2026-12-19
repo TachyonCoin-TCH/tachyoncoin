@@ -67,6 +67,7 @@ uint32_t target_to_compact(const Hash& target);
 bool hash_meets_target(const Hash& hash_raw, const Hash& target);
 bool header_meets(const uint8_t* header, size_t n, uint32_t bits);
 uint32_t retarget_bits(uint32_t previous_bits, int64_t actual_timespan, const PowParams& params);
+uint32_t scale_bits(uint32_t bits, uint64_t mul, uint64_t div, uint32_t pow_limit_bits);
 Hash block_work(uint32_t bits);
 Hash add_work(const Hash& a, const Hash& b);
 std::optional<uint32_t> mine_nonce(uint8_t* header, size_t n, uint32_t bits);
@@ -224,10 +225,13 @@ struct Block {
     std::vector<Transaction> txs;
     std::string coinbase_message;
     Sig signature{};
+    // Post-DAG parents. Empty before dag_activation_height so historical hashes stay unchanged.
+    std::vector<Hash> parent_hashes;
 
     std::vector<uint8_t> signing_preimage() const;
     Hash content_hash() const;
     std::array<uint8_t, kHeaderLen> pow_header() const;
+    std::vector<uint8_t> pow_preimage() const;
     Hash hash() const;
     bool meets_pow() const;
     void sign(const Keypair& key);
@@ -245,6 +249,8 @@ Hash merkle_root(const std::vector<Hash>& hashes, bool* mutated = nullptr);
 // Fork1 (C-2): binds all non-PoW-committed header fields into tx_root, which is inside the
 // PoW header, so post-fork blocks commit height/slot/waves/timestamp/coinbase_message in the hash.
 Hash fork1_tx_root(const Block& b, const std::vector<Hash>& tx_hashes, bool* mutated = nullptr);
+Hash dag_tx_root(const Block& b, const std::vector<Hash>& tx_hashes, bool* mutated = nullptr);
+Hash dag_parents_commitment(const std::vector<Hash>& parents);
 
 // The block body (txs) does not match what the header commits to. 'mutated' is true for the
 // duplicate-sibling shape, false for a plain tx_root mismatch. Either way the block HASH may still
@@ -258,7 +264,8 @@ struct BlockBodyError : Error {
 // the root with block.tx_root using the rule for the block's height (fork1 binds header fields).
 // Throws BlockBodyError. It needs no chain state, so it also runs on side-branch blocks before they
 // are stored.
-void check_block_body(const Block& b, uint64_t fork1_height, std::vector<Hash>* tx_hashes = nullptr);
+void check_block_body(const Block& b, uint64_t fork1_height, std::vector<Hash>* tx_hashes = nullptr,
+                      uint64_t dag_activation_height = ~uint64_t{0});
 
 struct BatchHeader {
     std::string chain_id;

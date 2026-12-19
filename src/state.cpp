@@ -1654,9 +1654,8 @@ ExecResult execute_sequential(const State& input, const std::vector<Transaction>
     return {std::move(state), applied};
 }
 
-State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
-                     const EmissionParams& emission) {
-    uint64_t subsidy = emission.allowed_subsidy(height, state.tch_minted);
+State apply_coinbase_subsidy(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t subsidy,
+                             uint64_t max_supply) {
     if (fees > UINT64_MAX - subsidy) throw Error("balance overflow");
     uint64_t max_coinbase = subsidy + fees;
     if (coinbase > max_coinbase) {
@@ -1664,7 +1663,7 @@ State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64
                     " plus fees " + std::to_string(fees));
     }
     uint64_t minted = minted_amount(coinbase, fees);
-    if (state.tch_minted > UINT64_MAX - minted || state.tch_minted + minted > emission.max_supply) {
+    if (state.tch_minted > UINT64_MAX - minted || state.tch_minted + minted > max_supply) {
         throw Error("coinbase would push TCH supply past the cap");
     }
     if (coinbase > 0) {
@@ -1675,6 +1674,36 @@ State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64
     }
     state.tch_minted += minted;
     return state;
+}
+
+State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
+                     const EmissionParams& emission) {
+    return apply_coinbase_subsidy(std::move(state), miner, coinbase, fees, emission.allowed_subsidy(height, state.tch_minted),
+                                  emission.max_supply);
+}
+
+bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_id, uint64_t min_fee,
+                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active) {
+    try {
+        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+        if (tx.is_defi()) {
+            apply_defi_inplace(state, tx, block_height);
+            return true;
+        }
+        if (tx.is_stark()) {
+            apply_stark_inplace(state, tx, block_height);
+            return true;
+        }
+        auto up = apply_one(state, tx);
+        for (auto& [addr, acct] : up.accounts) {
+            if (acct.empty()) state.accounts.erase(addr);
+            else state.accounts[addr] = acct;
+        }
+        if (up.deposit && !state.deposits.insert(*up.deposit).second) return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, const EmissionParams& emission) {

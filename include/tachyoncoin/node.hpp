@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tachyoncoin/btc.hpp"
+#include "tachyoncoin/dag.hpp"
 #include "tachyoncoin/fees.hpp"
 #include "tachyoncoin/network.hpp"
 #include "tachyoncoin/randomx.hpp"
@@ -35,6 +36,8 @@ struct ConsensusConfig {
     uint64_t defi_activation_height = kDefiActivationHeight;  // height where TACH.tx.v4 (covenants/tokens/DEX) activates
     uint64_t randomx_activation_height = kRandomXActivationHeight;  // Phase 2: RandomX PoW and fee market
     uint64_t stark_activation_height = kStarkActivationHeight;  // Phase 3: native STARK verifier, rollups, shielded pool
+    uint64_t dag_activation_height = kDagActivationHeight;  // Phase 4: GHOSTDAG BlockDAG
+    uint32_t ghostdag_k = kGhostdagK;
     uint32_t randomx_start_bits = 0;  // 0 = network default (easy on regtest, calibrated on mainnet)
     uint32_t randomx_pow_limit_bits = 0;  // 0 = network default
     std::string randomx_mode = "light";  // light (~256 MB) or fast (~2 GB dataset)

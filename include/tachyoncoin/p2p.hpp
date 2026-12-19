@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tachyoncoin/network.hpp"
+#include "tachyoncoin/types.hpp"
 
 #include <functional>
 #include <memory>
@@ -14,9 +15,10 @@ namespace tachyoncoin {
 // P2P protocol versions (relay layer only; consensus never depends on these).
 //   1 = original: version/verack, getblocks/inv/getdata/block, getaddr/addr, raw "tx" push.
 //   2 = adds "hello2" (node nonce + listening port), "txinv"/"gettx" announcements.
-// Old nodes ignore commands they do not know, so a v2 node talks to a v1 node using only
-// v1 messages (it pushes raw "tx" to v1 peers instead of announcing with "txinv").
-inline constexpr uint32_t kP2pProtocolVersion = 2;
+//   3 = persistent sessions with ping/pong, compact blocks (cmpctblock/getblocktxn/blocktxn),
+//       and DAG-tip inventory. Old nodes ignore commands they do not know, so a v3 node talks
+//       to a v1/v2 node using only the messages that peer understands.
+inline constexpr uint32_t kP2pProtocolVersion = 3;
 
 enum class TxVerdict {
     Accepted,     // new valid tx, added to the mempool: relay it
@@ -50,6 +52,11 @@ struct P2pStats {
     int outbound = 0;
     size_t tx_requests_in_flight = 0;
     std::vector<std::string> seeds;
+    size_t persistent_peers = 0;
+    uint64_t compact_blocks_sent = 0;
+    uint64_t compact_blocks_received = 0;
+    uint64_t mempool_hit_count = 0;
+    uint64_t missing_tx_recoveries = 0;
 };
 
 struct P2pConfig {
@@ -78,6 +85,8 @@ struct P2pConfig {
     std::function<std::vector<std::pair<Hash, bool>>()> relay_candidates;
     std::function<Hash()> tip_hash;
     std::function<std::optional<uint64_t>(const Hash&)> block_height;  // height of a block on our best chain
+    std::function<std::vector<Hash>()> dag_tips;
+    std::function<std::vector<Transaction>()> mempool_txs;
 };
 
 class P2pNode {
@@ -91,6 +100,7 @@ public:
     // Queue an accepted tx for announcement to every peer except from_peer (0 = local).
     // Never blocks on the network, so it is safe to call while holding the node lock.
     void announce_tx(const Hash& hash, uint64_t from_peer = 0);
+    void announce_block(const Hash& hash);
     std::vector<PeerInfo> peers() const;
     P2pStats stats() const;
     std::string bound() const;

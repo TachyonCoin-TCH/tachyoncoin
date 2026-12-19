@@ -1449,12 +1449,12 @@ public:
         return admit(std::move(tx), true);
     }
 
-    void produce(uint64_t now) {
+    void produce(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr, bool force = false) {
         if (!cfg.is_leader()) return;
         uint64_t slot = cfg.slot_ms == 0 ? now : now / cfg.slot_ms;
         if (last_slot && *last_slot == slot) return;
         last_slot = slot;
-        if (mempool.empty() && !cfg.consensus.mine) return;
+        if (mempool.empty() && !cfg.consensus.mine && !force) return;
         std::map<Hash, uint64_t> received;
         std::vector<Transaction> pool;
         for (const auto& m : mempool) {
@@ -1476,7 +1476,7 @@ public:
                 remove.push_back(hash);
             }
         }
-        if (prepared.txs.empty() && !cfg.consensus.mine) {
+        if (prepared.txs.empty() && !cfg.consensus.mine && !force) {
             mempool.erase(std::remove_if(mempool.begin(), mempool.end(),
                                          [&](const MempoolTx& m) {
                                              return std::find(remove.begin(), remove.end(), m.tx.hash()) != remove.end();
@@ -1587,8 +1587,26 @@ public:
             block.tx_root = (height >= cfg.consensus.fork1_height) ? fork1_tx_root(block, tx_hashes)
                                                                   : merkle_root(tx_hashes);
         }
-        if (phase2) mine_block_randomx(block, randomx_seed_for(height, parent));
-        else mine_block(block);
+        const Hash rx_seed = phase2 ? randomx_seed_for(height, parent) : Hash{};
+        const Hash expected_tip = tip().hash();
+        {
+            struct UnlockGuard {
+                std::unique_lock<std::mutex>* mu_lock;
+                explicit UnlockGuard(std::unique_lock<std::mutex>* l) : mu_lock(l) {
+                    if (mu_lock && mu_lock->owns_lock()) mu_lock->unlock();
+                }
+                ~UnlockGuard() {
+                    if (mu_lock && !mu_lock->owns_lock()) mu_lock->lock();
+                }
+            } unlock_guard(lock);
+            if (phase2) mine_block_randomx(block, rx_seed);
+            else mine_block(block);
+        }
+        if (!dag_active(height) && tip().hash() != expected_tip) {
+            log_line("info", "discarded stale mined block at height " + std::to_string(height));
+            return;
+        }
+        if (all_blocks.count(block.hash())) return;
         if (!sequencer) throw Error("leader is missing the sequencer key");
         block.sign(*sequencer);
         std::set<Hash> included_now;
@@ -1608,18 +1626,10 @@ public:
         log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()));
     }
 
-    Hash force_mine(uint64_t now) {
+    Hash force_mine(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr) {
         uint64_t before = tip().height;
         last_slot.reset();
-        bool previous = cfg.consensus.mine;
-        cfg.consensus.mine = true;
-        try {
-            produce(now);
-        } catch (...) {
-            cfg.consensus.mine = previous;  // a failed nonce search must not leave the node mining on its own
-            throw;
-        }
-        cfg.consensus.mine = previous;
+        produce(now, lock, true);
         if (tip().height == before) throw Error("the miner did not extend the chain");
         return tip().hash();
     }
@@ -2584,7 +2594,7 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             result = {{"hashes_total", std::to_string(hashes_tried_total())}, {"server_ms", std::to_string(ms)}};
             return {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}, {"__id_keep", true}};
         }
-        std::lock_guard lock(shared.mu);
+        std::unique_lock lock(shared.mu);
         detail::Node& node = *shared.node;
         if (method == "tachyoncoin_getChainHead") {
             auto& tip = node.tip();
@@ -2683,7 +2693,7 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             auto v = arg(params, "blocks", 0);
             if (v.is_number()) count = std::min<uint64_t>(v.get<uint64_t>(), 50);
             nlohmann::json hashes = nlohmann::json::array();
-            for (uint64_t i = 0; i < count; ++i) hashes.push_back(hex_encode(node.force_mine(now_ms() + i * 1000)));
+            for (uint64_t i = 0; i < count; ++i) hashes.push_back(hex_encode(node.force_mine(now_ms() + i * 1000, &lock)));
             result = {{"blocks", hashes}};
         } else if (method == "tachyoncoin_estimatefee" || method == "tachyoncoin_estimateFee") {
             const uint64_t floor = node.current_min_fee();
@@ -3577,10 +3587,10 @@ void slot_loop(std::shared_ptr<Handle::Shared> shared) {
     bool chain_checked = false;
     while (!shared->stop.load()) {
         {
-            std::lock_guard lock(shared->mu);
+            std::unique_lock lock(shared->mu);
             try {
                 shared->node->maybe_prune(now_ms());
-                shared->node->produce(now_ms());
+                shared->node->produce(now_ms(), &lock);
                 shared->node->maybe_seal(now_ms());
             } catch (const std::exception& e) {
                 log_line("error", e.what());
@@ -3799,8 +3809,8 @@ Block Handle::genesis() const {
     return shared->node->blocks.at(0);
 }
 void Handle::testing_force_mine(uint64_t now) {
-    std::lock_guard lock(shared->mu);
-    shared->node->force_mine(now);
+    std::unique_lock lock(shared->mu);
+    shared->node->force_mine(now, &lock);
 }
 std::string Handle::testing_accept(Block block) {
     std::lock_guard lock(shared->mu);

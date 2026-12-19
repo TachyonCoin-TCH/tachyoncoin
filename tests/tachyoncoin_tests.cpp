@@ -3997,3 +3997,30 @@ TEST(Phase1, PersistentGossipAndCompactBlocks) {
     std::filesystem::remove_all(dc);
 }
 
+
+
+TEST(TachyonCoin, RandomXMainnetDifficultyCalibrationAndBoundedSearch) {
+    // Verify mainnet RandomX difficulty floor and start bits round-trip cleanly.
+    EXPECT_EQ(kRandomXMainnetPowLimitBits, 0x200fffffu);
+    EXPECT_EQ(kRandomXMainnetStartBits, 0x1f035555u);
+    EXPECT_EQ(target_to_compact(compact_to_target(kRandomXMainnetPowLimitBits)), kRandomXMainnetPowLimitBits);
+    EXPECT_EQ(target_to_compact(compact_to_target(kRandomXMainnetStartBits)), kRandomXMainnetStartBits);
+
+    // At block 14700, 600x BlockDAG easing yields 0x2007cfff (~32.8 expected RandomX hashes),
+    // strictly below (harder than) the 0x200fffff (~16 hashes) floor.
+    uint32_t fork_bits = scale_bits(kRandomXMainnetStartBits, kDagEmissionScale, 1, kRandomXMainnetPowLimitBits);
+    EXPECT_EQ(fork_bits, 0x2007cfffu);
+    EXPECT_LT(compact_to_target(fork_bits), compact_to_target(kRandomXMainnetPowLimitBits));
+
+    // Bounded RandomX search must return quickly (not hang for 4,000,000 nonces) on an impossible target.
+    std::vector<uint8_t> header(kHeaderLen, 0x42);
+    Hash seed{};
+    seed[0] = 0x7a;
+    auto t0 = std::chrono::steady_clock::now();
+    auto none = mine_nonce_randomx(header.data(), header.size(), 0x18000001u, seed);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    EXPECT_FALSE(none.has_value());
+    EXPECT_LT(elapsed_ms, 20000);
+}

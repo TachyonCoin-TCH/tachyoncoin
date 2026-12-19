@@ -109,6 +109,7 @@ add_library(tachyoncoin
     src/randomx.cpp
     src/fees.cpp
     src/stark.cpp
+    src/dag.cpp
     src/types.cpp
     src/state.cpp
     src/anchor.cpp

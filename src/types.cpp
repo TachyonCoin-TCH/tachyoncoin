@@ -1,4 +1,5 @@
 #include "tachyoncoin/types.hpp"
+#include "tachyoncoin/dag.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -677,7 +678,8 @@ Transaction Transaction::from_bytes(const std::vector<uint8_t>& bytes) {
 }
 
 std::vector<uint8_t> Block::signing_preimage() const {
-    const char* magic = coinbase_message.empty() ? "TACH.block.v2" : "TACH.block.v3";
+    const bool dag = !parent_hashes.empty();
+    const char* magic = dag ? "TACH.block.v4" : (coinbase_message.empty() ? "TACH.block.v2" : "TACH.block.v3");
     std::vector<uint8_t> out(magic, magic + 13);
     append_str(out, chain_id);
     append_u64(out, height);
@@ -697,7 +699,12 @@ std::vector<uint8_t> Block::signing_preimage() const {
         append_u32(out, static_cast<uint32_t>(raw.size()));
         out.insert(out.end(), raw.begin(), raw.end());
     }
-    if (!coinbase_message.empty()) append_str(out, coinbase_message);
+    if (dag || !coinbase_message.empty()) append_str(out, coinbase_message);
+    if (dag) {
+        if (parent_hashes.size() > 10) throw Error("too many DAG parents");
+        append_u32(out, static_cast<uint32_t>(parent_hashes.size()));
+        for (const auto& p : parent_hashes) out.insert(out.end(), p.begin(), p.end());
+    }
     return out;
 }
 Hash Block::content_hash() const { return sha256(signing_preimage()); }
@@ -725,13 +732,22 @@ std::array<uint8_t, kHeaderLen> Block::pow_header() const {
     put32(180, nonce);
     return out;
 }
+std::vector<uint8_t> Block::pow_preimage() const {
+    auto header = pow_header();
+    std::vector<uint8_t> out(header.begin(), header.end());
+    if (!parent_hashes.empty()) {
+        Hash commit = dag_parents_commitment(parent_hashes);
+        out.insert(out.end(), commit.begin(), commit.end());
+    }
+    return out;
+}
 Hash Block::hash() const {
-    auto h = pow_header();
-    return sha256d(h.data(), h.size());
+    auto pre = pow_preimage();
+    return sha256d(pre.data(), pre.size());
 }
 bool Block::meets_pow() const {
-    auto h = pow_header();
-    return header_meets(h.data(), h.size(), bits);
+    auto pre = pow_preimage();
+    return header_meets(pre.data(), pre.size(), bits);
 }
 void Block::sign(const Keypair& key) { signature = key.sign_hash(content_hash()); }
 void Block::verify_signature(const Pubkey& sequencer) const { verify_hash(sequencer, content_hash(), signature); }
@@ -741,9 +757,10 @@ std::vector<uint8_t> Block::to_bytes() const {
     return out;
 }
 Block Block::from_bytes(const std::vector<uint8_t>& bytes) {
+    bool v4 = bytes.size() >= 13 && std::memcmp(bytes.data(), "TACH.block.v4", 13) == 0;
     bool v3 = bytes.size() >= 13 && std::memcmp(bytes.data(), "TACH.block.v3", 13) == 0;
     Reader r(bytes);
-    r.expect(v3 ? "TACH.block.v3" : "TACH.block.v2");
+    r.expect(v4 ? "TACH.block.v4" : (v3 ? "TACH.block.v3" : "TACH.block.v2"));
     Block b;
     b.chain_id = r.str();
     b.height = r.u64();
@@ -764,7 +781,12 @@ Block Block::from_bytes(const std::vector<uint8_t>& bytes) {
         if (len > 1'000'000) throw Error("malformed bytes: tx too large");
         b.txs.push_back(Transaction::from_bytes(r.bytes(len)));
     }
-    if (v3) b.coinbase_message = r.str();
+    if (v3 || v4) b.coinbase_message = r.str();
+    if (v4) {
+        auto np = r.u32();
+        if (np == 0 || np > 10) throw Error("malformed bytes: DAG parent count");
+        for (uint32_t i = 0; i < np; ++i) b.parent_hashes.push_back(r.arr32());
+    }
     b.signature = r.arr64();
     if (!r.done()) throw Error("malformed bytes: trailing block bytes");
     return b;
@@ -805,12 +827,16 @@ Hash fork1_tx_root(const Block& b, const std::vector<Hash>& tx_hashes, bool* mut
     return sha256(buf);
 }
 
-void check_block_body(const Block& b, uint64_t fork1_height, std::vector<Hash>* tx_hashes) {
+void check_block_body(const Block& b, uint64_t fork1_height, std::vector<Hash>* tx_hashes,
+                      uint64_t dag_activation_height) {
     std::vector<Hash> hashes;
     hashes.reserve(b.txs.size());
     for (const auto& tx : b.txs) hashes.push_back(tx.hash());
     bool mutated = false;
-    Hash expected = b.height >= fork1_height ? fork1_tx_root(b, hashes, &mutated) : merkle_root(hashes, &mutated);
+    Hash expected;
+    if (b.height >= dag_activation_height) expected = dag_tx_root(b, hashes, &mutated);
+    else if (b.height >= fork1_height) expected = fork1_tx_root(b, hashes, &mutated);
+    else expected = merkle_root(hashes, &mutated);
     // Mutation first: a mutated body has the SAME root as the real block, so the root comparison
     // alone would pass it on to the later (state-dependent) checks.
     if (mutated) throw BlockBodyError("block has a mutated merkle tree (duplicate transactions)", true);

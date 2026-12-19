@@ -185,19 +185,19 @@ std::optional<Keypair> optional_key(const std::string& hex) {
 }
 
 void mine_block(Block& block) {
-    auto header = block.pow_header();
-    auto nonce = mine_nonce(header.data(), header.size(), block.bits);
+    auto pre = block.pow_preimage();
+    auto nonce = mine_nonce(pre.data(), pre.size(), block.bits);
     if (!nonce) throw Error("no nonce satisfied the proof-of-work target");
     block.nonce = *nonce;
     if (!block.meets_pow()) throw Error("mined header does not meet the target");
 }
 
 void mine_block_randomx(Block& block, const Hash& seed) {
-    auto header = block.pow_header();
-    auto nonce = mine_nonce_randomx(header.data(), header.size(), block.bits, seed);
+    auto pre = block.pow_preimage();
+    auto nonce = mine_nonce_randomx(pre.data(), pre.size(), block.bits, seed);
     if (!nonce) throw Error("no nonce satisfied the RandomX proof-of-work target");
     block.nonce = *nonce;
-    if (!randomx_header_meets(seed, header.data(), header.size(), block.bits))
+    if (!randomx_header_meets(seed, pre.data(), pre.size(), block.bits))
         throw Error("mined RandomX header does not meet the target");
 }
 
@@ -221,6 +221,10 @@ public:
     std::map<Hash, uint64_t> by_hash;
     std::map<Hash, Block> all_blocks;
     std::map<Hash, Hash> work;
+    std::map<Hash, GhostdagData> ghostdag;
+    std::map<Hash, State> dag_states;
+    std::set<Hash> dag_tips;
+    Hash virtual_tip{};
     Hash genesis_hash{};
     std::vector<MempoolTx> mempool;
     std::set<Hash> included;
@@ -313,7 +317,26 @@ public:
             Block stored = loaded[0];
             if (stored.hash() != genesis.hash()) throw Error("database genesis does not match this config");
             install_genesis(std::move(stored), false);
-            for (uint64_t h = 1; h <= *tip; ++h) check_and_apply(std::move(loaded[h]), {}, false);
+            for (uint64_t h = 1; h <= *tip; ++h) {
+                if (dag_active(h)) accept_dag_block(std::move(loaded[h]));
+                else check_and_apply(std::move(loaded[h]), {}, false);
+            }
+            for (const auto& [hash, bytes] : store.dag_blocks()) {
+                if (all_blocks.count(hash)) continue;
+                Block side = Block::from_bytes(bytes);
+                if (!dag_active(side.height)) continue;
+                try {
+                    accept_dag_block(std::move(side));
+                } catch (...) {
+                }
+            }
+            auto stored_tips = store.dag_tips();
+            if (!stored_tips.empty()) {
+                dag_tips.clear();
+                for (const auto& t : stored_tips)
+                    if (all_blocks.count(t)) dag_tips.insert(t);
+                if (!dag_tips.empty()) install_selected_chain(pick_virtual_tip());
+            }
         } else {
             install_genesis(std::move(genesis), true);
         }
@@ -357,6 +380,15 @@ public:
         snapshots[0] = state;
         genesis_hash = block.hash();
         remember(std::move(block));
+        GhostdagData gd;
+        gd.blue_score = 0;
+        gd.blue_work = Hash{};
+        gd.is_blue = true;
+        ghostdag[genesis_hash] = gd;
+        dag_states[genesis_hash] = state;
+        dag_tips = {genesis_hash};
+        virtual_tip = genesis_hash;
+        if (persist) persist_dag_meta(genesis_hash);
     }
 
     const Block& tip() const { return blocks.rbegin()->second; }
@@ -381,6 +413,207 @@ public:
         blocks[height] = std::move(block);
     }
 
+    bool dag_active(uint64_t height) const {
+        return cfg.consensus.dag_activation_height != kDagNever && height >= cfg.consensus.dag_activation_height;
+    }
+
+    DagView dag_view() const {
+        DagView view;
+        view.block = [this](const Hash& h) -> std::optional<DagBlockRef> {
+            auto it = all_blocks.find(h);
+            if (it == all_blocks.end()) return std::nullopt;
+            DagBlockRef ref;
+            ref.hash = h;
+            ref.bits = it->second.bits;
+            ref.timestamp_ms = it->second.timestamp_ms;
+            ref.height = it->second.height;
+            if (!it->second.parent_hashes.empty()) ref.parents = it->second.parent_hashes;
+            else if (it->second.parent != Hash{}) ref.parents = {it->second.parent};
+            return ref;
+        };
+        view.ghostdag = [this](const Hash& h) -> std::optional<GhostdagData> {
+            auto it = ghostdag.find(h);
+            if (it == ghostdag.end()) return std::nullopt;
+            return it->second;
+        };
+        return view;
+    }
+
+    std::vector<Hash> block_parents(const Block& block) const {
+        if (!block.parent_hashes.empty()) return block.parent_hashes;
+        if (block.parent != Hash{}) return {block.parent};
+        return {};
+    }
+
+    void persist_dag_meta(const Hash& hash) {
+        auto bit = all_blocks.find(hash);
+        if (bit != all_blocks.end()) store.put_dag_block(hash, bit->second.to_bytes());
+        auto git = ghostdag.find(hash);
+        if (git != ghostdag.end()) store.put_ghostdag(hash, git->second.to_bytes());
+        store.put_dag_tips(std::vector<Hash>(dag_tips.begin(), dag_tips.end()));
+    }
+
+    GhostdagData compute_ghostdag(const Block& block) const {
+        auto parents = block_parents(block);
+        if (parents.empty()) throw Error("block parent is not known");
+        for (const auto& p : parents)
+            if (!all_blocks.count(p)) throw Error("block parent is not known");
+        return ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+    }
+
+    Hash pick_virtual_tip() const {
+        if (dag_tips.empty()) return virtual_tip;
+        Hash best{};
+        Hash best_work{};
+        bool have = false;
+        for (const auto& t : dag_tips) {
+            auto it = ghostdag.find(t);
+            Hash w = it == ghostdag.end() ? Hash{} : it->second.blue_work;
+            // Tip work includes the tip's own work so a child always beats its parent.
+            auto bit = all_blocks.find(t);
+            if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+            if (!have || w > best_work || (w == best_work && t < best)) {
+                best = t;
+                best_work = w;
+                have = true;
+            }
+        }
+        return best;
+    }
+
+    void note_tip(const Hash& hash, const std::vector<Hash>& parents) {
+        for (const auto& p : parents) dag_tips.erase(p);
+        dag_tips.insert(hash);
+    }
+
+    std::set<Hash> past_tx_hashes(const Hash& start) const {
+        std::set<Hash> out;
+        auto past = dag_past(dag_view(), start, true);
+        for (const auto& h : past) {
+            auto it = all_blocks.find(h);
+            if (it == all_blocks.end()) continue;
+            for (const auto& tx : it->second.txs) out.insert(tx.hash());
+        }
+        return out;
+    }
+
+    bool block_is_blue_in(const Hash& block, const Hash& tip) const {
+        if (block == tip) return true;
+        auto order_tip = ghostdag.find(tip);
+        if (order_tip == ghostdag.end()) return true;
+        Hash cursor = tip;
+        std::set<Hash> seen;
+        while (cursor != Hash{} && seen.insert(cursor).second) {
+            if (cursor == block) return true;
+            auto gd = ghostdag.find(cursor);
+            if (gd == ghostdag.end()) break;
+            for (const auto& b : gd->second.mergeset_blues)
+                if (b == block) return true;
+            cursor = gd->second.selected_parent;
+        }
+        return false;
+    }
+
+    uint64_t subsidy_for_block(const Block& block, const GhostdagData& gd, uint64_t already_minted, bool blue) const {
+        if (!dag_active(block.height)) return cfg.consensus.emission().allowed_subsidy(block.height, already_minted);
+        return dag_blue_subsidy(cfg.consensus.emission(), gd.blue_score, cfg.consensus.dag_activation_height, already_minted,
+                                blue);
+    }
+
+    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs) const {
+        auto spit = dag_states.find(gd.selected_parent);
+        if (spit == dag_states.end()) throw Error("missing selected-parent state");
+        State st = spit->second;
+        auto seen = past_tx_hashes(gd.selected_parent);
+        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
+        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
+        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
+        auto apply_merged = [&](const Hash& mh, bool blue) {
+            auto it = all_blocks.find(mh);
+            if (it == all_blocks.end()) throw Error("missing mergeset block");
+            const Block& mb = it->second;
+            uint64_t fees = 0;
+            for (const auto& tx : mb.txs) {
+                Hash th = tx.hash();
+                if (!seen.insert(th).second) continue;
+                const uint64_t need_fee = min_fee_for(mb.height, mb.parent);
+                if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, mb.height,
+                                 stark_active))
+                    fees += tx.fee;
+            }
+            auto git = ghostdag.find(mh);
+            uint64_t score = git == ghostdag.end() ? mb.height : git->second.blue_score;
+            uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, cfg.consensus.dag_activation_height,
+                                                st.tch_minted, blue);
+            // Credit only what the merged block actually claimed, clamped to the blue/red rule.
+            uint64_t coinbase = mb.coinbase;
+            if (coinbase > subsidy + fees) coinbase = subsidy + fees;
+            st = apply_coinbase_subsidy(std::move(st), mb.miner, coinbase, fees, subsidy, cfg.consensus.max_supply);
+        };
+        for (const auto& b : gd.mergeset_blues) {
+            if (b == gd.selected_parent) continue;
+            apply_merged(b, true);
+        }
+        for (const auto& r : gd.mergeset_reds) apply_merged(r, false);
+
+        const uint64_t need_fee = min_fee_for(block.height, gd.selected_parent);
+        uint64_t fees = 0;
+        if (strict_own_txs) {
+            auto exec = execute(st, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
+                                stark_active);
+            st = std::move(exec.state);
+            for (const auto& tx : block.txs) fees += tx.fee;
+        } else {
+            for (const auto& tx : block.txs) {
+                Hash th = tx.hash();
+                if (!seen.insert(th).second) continue;
+                if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
+                                 stark_active))
+                    fees += tx.fee;
+            }
+        }
+        uint64_t subsidy = subsidy_for_block(block, gd, st.tch_minted, true);
+        st = apply_coinbase_subsidy(std::move(st), block.miner, block.coinbase, fees, subsidy, cfg.consensus.max_supply);
+        return st;
+    }
+
+    void install_selected_chain(const Hash& tip_hash) {
+        std::vector<Block> path;
+        Hash cursor = tip_hash;
+        std::set<Hash> seen;
+        while (cursor != Hash{} && seen.insert(cursor).second) {
+            auto it = all_blocks.find(cursor);
+            if (it == all_blocks.end()) throw Error("selected chain is missing a block");
+            path.push_back(it->second);
+            auto gd = ghostdag.find(cursor);
+            if (gd == ghostdag.end() || gd->second.selected_parent == Hash{}) break;
+            cursor = gd->second.selected_parent;
+        }
+        std::reverse(path.begin(), path.end());
+        blocks.clear();
+        by_hash.clear();
+        included.clear();
+        snapshots.clear();
+        for (const auto& b : path) {
+            Hash h = b.hash();
+            by_hash[h] = b.height;
+            blocks[b.height] = b;
+            auto sit = dag_states.find(h);
+            if (sit != dag_states.end()) snapshots[b.height] = sit->second;
+            for (const auto& tx : b.txs) included.insert(tx.hash());
+        }
+        // Mergeset transactions confirmed by the virtual also count as included.
+        for (const auto& h : ghostdag_order(dag_view(), tip_hash)) {
+            auto it = all_blocks.find(h);
+            if (it == all_blocks.end()) continue;
+            by_hash[h] = it->second.height;
+            for (const auto& tx : it->second.txs) included.insert(tx.hash());
+        }
+        auto st = dag_states.find(tip_hash);
+        if (st != dag_states.end()) state = st->second;
+        virtual_tip = tip_hash;
+    }
+
     bool randomx_active(uint64_t height) const {
         return cfg.consensus.randomx_activation_height != kRandomXNever &&
                height >= cfg.consensus.randomx_activation_height;
@@ -403,7 +636,10 @@ public:
         if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
         const Block* cursor = &it->second;
         while (cursor->height > height) {
-            auto p = all_blocks.find(cursor->parent);
+            Hash next = cursor->parent;
+            auto gd = ghostdag.find(cursor->hash());
+            if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) next = gd->second.selected_parent;
+            auto p = all_blocks.find(next);
             if (p == all_blocks.end()) throw Error("missing ancestor");
             cursor = &p->second;
         }
@@ -428,31 +664,41 @@ public:
         uint64_t parent_time = it->second.timestamp_ms;
         Hash parent_hash = it->second.hash();
         const uint64_t activation = cfg.consensus.randomx_activation_height;
-        if (activation != kRandomXNever && height == activation) return randomx_start_bits();
-        if (activation != kRandomXNever && height > activation) {
+        uint32_t bits = parent_bits;
+        if (activation != kRandomXNever && height == activation) bits = randomx_start_bits();
+        else if (activation != kRandomXNever && height > activation) {
             params.pow_limit_bits = randomx_limit_bits();
-            if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
-            uint64_t window = height - params.retarget_interval;
-            // 14700 is mid-window (14112..16128). The first RandomX retarget at 16128
-            // must ignore the SHA-256 prefix and measure only blocks 14700..16127.
-            if (window < activation && activation > 0) {
-                uint64_t rx_blocks = height - activation;
-                if (rx_blocks == 0) return parent_bits;
-                uint64_t first_time = ancestor_time(parent_hash, activation - 1);
-                int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
-                PowParams partial = params;
-                partial.retarget_interval = rx_blocks;
-                return retarget_bits(parent_bits, span, partial);
+            if (!(params.retarget_interval == 0 || height % params.retarget_interval != 0)) {
+                uint64_t window = height - params.retarget_interval;
+                // 14700 is mid-window (14112..16128). The first RandomX retarget at 16128
+                // must ignore the SHA-256 prefix and measure only blocks 14700..16127.
+                if (window < activation && activation > 0) {
+                    uint64_t rx_blocks = height - activation;
+                    if (rx_blocks != 0) {
+                        uint64_t first_time = ancestor_time(parent_hash, activation - 1);
+                        int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+                        PowParams partial = params;
+                        partial.retarget_interval = rx_blocks;
+                        bits = retarget_bits(parent_bits, span, partial);
+                    }
+                } else {
+                    uint64_t first_time = ancestor_time(parent_hash, window);
+                    int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
+                    bits = retarget_bits(parent_bits, span, params);
+                }
             }
+        } else if (!(params.retarget_interval == 0 || height % params.retarget_interval != 0)) {
+            uint64_t window = height - params.retarget_interval;
             uint64_t first_time = ancestor_time(parent_hash, window);
             int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
-            return retarget_bits(parent_bits, span, params);
+            bits = retarget_bits(parent_bits, span, params);
         }
-        if (params.retarget_interval == 0 || height % params.retarget_interval != 0) return parent_bits;
-        uint64_t window = height - params.retarget_interval;
-        uint64_t first_time = ancestor_time(parent_hash, window);
-        int64_t span = static_cast<int64_t>(parent_time / 1000) - static_cast<int64_t>(first_time / 1000);
-        return retarget_bits(parent_bits, span, params);
+        if (dag_active(height)) {
+            uint32_t limit = randomx_active(height) ? randomx_limit_bits() : params.pow_limit_bits;
+            if (height == cfg.consensus.dag_activation_height) return scale_bits(bits, kDagEmissionScale, 1, limit);
+            return dag_next_bits(dag_view(), parent, parent_bits, limit);
+        }
+        return bits;
     }
 
     uint64_t ancestor_time(Hash start, uint64_t height) const {
@@ -460,7 +706,10 @@ public:
         if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
         const Block* cursor = &it->second;
         while (cursor->height > height) {
-            auto p = all_blocks.find(cursor->parent);
+            Hash next = cursor->parent;
+            auto gd = ghostdag.find(cursor->hash());
+            if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) next = gd->second.selected_parent;
+            auto p = all_blocks.find(next);
             if (p == all_blocks.end()) throw Error("missing ancestor");
             cursor = &p->second;
         }
@@ -476,8 +725,11 @@ public:
             auto it = all_blocks.find(cursor);
             if (it == all_blocks.end()) break;
             times.push_back(it->second.timestamp_ms / 1000);
-            if (it->second.parent == Hash{}) break;
-            cursor = it->second.parent;
+            Hash next = it->second.parent;
+            auto gd = ghostdag.find(cursor);
+            if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) next = gd->second.selected_parent;
+            if (next == Hash{}) break;
+            cursor = next;
         }
         if (times.empty()) return 0;
         std::sort(times.begin(), times.end());
@@ -507,8 +759,11 @@ public:
             std::vector<uint64_t> rev;
             while (cursor->height >= cfg.consensus.randomx_activation_height) {
                 rev.push_back(block_weight(*cursor));
-                if (cursor->parent == Hash{}) break;
-                auto p = all_blocks.find(cursor->parent);
+                Hash next = cursor->parent;
+                auto gd = ghostdag.find(cursor->hash());
+                if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) next = gd->second.selected_parent;
+                if (next == Hash{}) break;
+                auto p = all_blocks.find(next);
                 if (p == all_blocks.end()) throw Error("missing ancestor while computing the fee floor");
                 cursor = &p->second;
             }
@@ -522,7 +777,7 @@ public:
     void check_pow(const Block& block) const {
         uint32_t expected = expected_bits(block.height, block.parent);
         if (block.bits != expected) throw Error("proof-of-work bits do not match the retarget");
-        auto header = block.pow_header();
+        auto header = block.pow_preimage();
         if (randomx_active(block.height)) {
             Hash seed = randomx_seed_for(block.height, block.parent);
             if (!randomx_header_meets(seed, header.data(), header.size(), block.bits))
@@ -553,7 +808,9 @@ public:
         // Body first (CVE-2012-2459): a mutated or mismatched body has the same hash as the real
         // block, so it must fail here, before anything else looks at it and before it can be stored.
         std::vector<Hash> hashes;
-        check_block_body(block, cfg.consensus.fork1_height, &hashes);
+        check_block_body(block, cfg.consensus.fork1_height, &hashes, cfg.consensus.dag_activation_height);
+        if (!dag_active(block.height) && block.parent_hashes.size() > 1)
+            throw Error("multi-parent blocks are not active yet");
         const Block& tipb = tip();
         if (block.height != tipb.height + 1) throw Error("block height does not follow tip");
         if (block.parent != tipb.hash()) throw Error("parent hash mismatch");
@@ -604,12 +861,137 @@ public:
             receipts[tx.hash()] = r;
             rejections.erase(tx.hash());
         }
+        Hash remembered = block.hash();
+        auto parents = block_parents(block);
         remember(std::move(block));
+        if (!parents.empty()) {
+            ghostdag[remembered] = compute_ghostdag(all_blocks.at(remembered));
+            dag_states[remembered] = state;
+            note_tip(remembered, parents);
+            virtual_tip = remembered;
+            if (persist) persist_dag_meta(remembered);
+        }
     }
 
     Hash tip_work() const {
         auto it = work.find(tip().hash());
         return it == work.end() ? Hash{} : it->second;
+    }
+
+    bool accept_dag_block(Block block) {
+        Hash hash = block.hash();
+        if (block.parent_hashes.empty()) throw Error("DAG block is missing parent_hashes");
+        if (block.parent_hashes.size() > kMaxDagParents) throw Error("too many DAG parents");
+        if (block.chain_id != cfg.chain_id) throw Error("block chain id mismatch");
+        auto parents = block_parents(block);
+        for (const auto& p : parents)
+            if (!all_blocks.count(p)) throw Error("block parent is not known");
+        GhostdagData gd = compute_ghostdag(block);
+        if (block.parent != gd.selected_parent) throw Error("parent hash mismatch");
+        auto spit = all_blocks.find(gd.selected_parent);
+        if (spit == all_blocks.end()) throw Error("block parent is not known");
+        if (block.height != spit->second.height + 1) throw Error("block height does not follow tip");
+        if (auto expect = checkpoint_hash(cfg.network, block.height)) {
+            if (hash != *expect) throw Error("block does not match the checkpoint");
+        }
+        if (block.height >= cfg.consensus.fork1_height) {
+            uint64_t ts = block.timestamp_ms;
+            // 1-second blocks share unix seconds, so the DAG median is in milliseconds.
+            std::vector<uint64_t> times;
+            Hash cursor = gd.selected_parent;
+            for (int i = 0; i < 11; ++i) {
+                auto it = all_blocks.find(cursor);
+                if (it == all_blocks.end()) break;
+                times.push_back(it->second.timestamp_ms);
+                auto g = ghostdag.find(cursor);
+                if (g == ghostdag.end() || g->second.selected_parent == Hash{}) break;
+                cursor = g->second.selected_parent;
+            }
+            if (!times.empty()) {
+                std::sort(times.begin(), times.end());
+                if (ts <= times[times.size() / 2]) throw Error("block time must be after the median of the last 11 blocks");
+            }
+            if (ts > now_ms() + 7200 * 1000) throw Error("block time is more than 2 hours in the future");
+            std::set<Hash> seen;
+            for (const auto& tx : block.txs)
+                if (!seen.insert(tx.hash()).second) throw Error("duplicate transaction in block");
+        }
+        check_pow(block);
+        if (!cfg.consensus.pq_activation_height || block.height >= cfg.consensus.pq_activation_height) {
+        } else if (is_pq_account(block.miner)) {
+            throw Error("post-quantum miner payout address is not active yet");
+        }
+        State next = execute_dag_block(block, gd, true);
+        // Wave count is recomputed from the selected-parent state plus this block's own txs.
+        auto sched_state = dag_states.at(gd.selected_parent);
+        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
+        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
+        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
+        // Mergeset execution can change the state the waves run on; recompute waves on the
+        // post-mergeset state by executing the mergeset first without this block's coinbase.
+        {
+            State pre = dag_states.at(gd.selected_parent);
+            auto seen = past_tx_hashes(gd.selected_parent);
+            auto apply_merged_preview = [&](const Hash& mh) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                for (const auto& tx : it->second.txs) {
+                    if (!seen.insert(tx.hash()).second) continue;
+                    try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent), parsed.federation,
+                                 pq_active, defi_active, it->second.height, stark_active);
+                }
+                uint64_t fees = 0;
+                for (const auto& tx : it->second.txs) fees += tx.fee;
+                auto git = ghostdag.find(mh);
+                bool blue = std::find(gd.mergeset_blues.begin(), gd.mergeset_blues.end(), mh) != gd.mergeset_blues.end();
+                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
+                uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, cfg.consensus.dag_activation_height,
+                                                    pre.tch_minted, blue);
+                uint64_t coinbase = it->second.coinbase;
+                if (coinbase > subsidy + fees) coinbase = subsidy + fees;
+                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, coinbase, fees, subsidy, cfg.consensus.max_supply);
+            };
+            for (const auto& b : gd.mergeset_blues)
+                if (b != gd.selected_parent) apply_merged_preview(b);
+            for (const auto& r : gd.mergeset_reds) apply_merged_preview(r);
+            sched_state = std::move(pre);
+        }
+        auto exec = execute(sched_state, block.txs, cfg.chain_id, min_fee_for(block.height, gd.selected_parent),
+                            parsed.federation, pq_active, defi_active, block.height, stark_active);
+        if (exec.waves != block.waves) throw Error("wave count mismatch");
+        if (next.root() != block.state_root) throw Error("state root mismatch");
+
+        all_blocks[hash] = block;
+        ghostdag[hash] = gd;
+        dag_states[hash] = next;
+        by_hash[hash] = block.height;
+        Hash parent_work{};
+        auto wit = ghostdag.find(gd.selected_parent);
+        if (wit != ghostdag.end()) parent_work = wit->second.blue_work;
+        work[hash] = add_work(gd.blue_work, block_work(block.bits));
+        (void)parent_work;
+        note_tip(hash, parents);
+        persist_dag_meta(hash);
+        for (const auto& tx : block.txs) {
+            Receipt r;
+            r.tx_hash = tx.hash();
+            r.block_height = block.height;
+            r.block_hash = hash;
+            r.state_root = block.state_root;
+            r.latency_ms = 0;
+            if (sequencer) r.preconf = Preconfirmation::sign(*sequencer, tx.hash(), hash, block.state_root, block.height).signature;
+            receipts[tx.hash()] = r;
+            rejections.erase(tx.hash());
+        }
+
+        Hash new_virtual = pick_virtual_tip();
+        bool extended = new_virtual != virtual_tip;
+        if (extended) {
+            install_selected_chain(new_virtual);
+            store.commit_block(tip().height, tip().to_bytes(), {});
+            prune_mempool(now_ms());
+        }
+        return extended;
     }
 
     bool accept_block(Block block) {
@@ -619,7 +1001,10 @@ public:
         // matches its hash. A mutated twin therefore never shadows the real block (the old code stored
         // side blocks after the PoW check only, so one could poison a branch and make a later reorg fail).
         // Nothing is remembered about a rejected body: the real block has the same hash.
-        check_block_body(block, cfg.consensus.fork1_height);
+        check_block_body(block, cfg.consensus.fork1_height, nullptr, cfg.consensus.dag_activation_height);
+        if (!dag_active(block.height) && (block.parent_hashes.size() > 1 || !block.parent_hashes.empty()))
+            throw Error("multi-parent blocks are not active yet");
+        if (dag_active(block.height)) return accept_dag_block(std::move(block));
         if (block.parent == tip().hash()) {
             check_and_apply(std::move(block), {}, true);
             prune_mempool(now_ms());
@@ -946,6 +1331,30 @@ public:
         }
         Hash parent = tip().hash();
         uint64_t height = tip().height + 1;
+        std::vector<Hash> parents;
+        if (dag_active(height)) {
+            std::vector<std::pair<Hash, Hash>> ranked;
+            for (const auto& t : dag_tips) {
+                Hash w{};
+                auto git = ghostdag.find(t);
+                if (git != ghostdag.end()) w = git->second.blue_work;
+                auto bit = all_blocks.find(t);
+                if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+                ranked.push_back({w, t});
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            for (const auto& [w, h] : ranked) {
+                (void)w;
+                parents.push_back(h);
+                if (parents.size() >= kMaxDagParents) break;
+            }
+            if (parents.empty()) parents.push_back(parent);
+            parent = selected_parent_hash(dag_view(), parents);
+            height = all_blocks.at(parent).height + 1;
+        }
         std::vector<Hash> tx_hashes;
         uint64_t fees = 0;
         for (const auto& tx : prepared.txs) {
@@ -953,30 +1362,83 @@ public:
             fees += tx.fee;
         }
         auto emission = cfg.consensus.emission();
-        uint64_t coinbase = subsidy_coinbase(state, fees, height, emission);
         Pubkey payer = cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer;
-        State mined = apply_coinbase(prepared.state, payer, coinbase, fees, height, emission);
         Block block;
         block.chain_id = cfg.chain_id;
         block.height = height;
         block.parent = parent;
+        block.parent_hashes = parents;
         block.slot = slot;
         block.timestamp_ms = now;
-        block.state_root = mined.root();
         block.waves = prepared.waves;
-        block.tx_root = (height >= cfg.consensus.fork1_height) ? fork1_tx_root(block, tx_hashes)
-                                                              : merkle_root(tx_hashes);
-        block.coinbase = coinbase;
-        block.bits = expected_bits(height, parent);
-        block.miner = cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer;
+        block.miner = payer;
         block.txs = prepared.txs;
+        block.bits = expected_bits(height, parent);
+        uint64_t coinbase = 0;
+        State mined;
+        if (dag_active(height)) {
+            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+            // Rebuild the template on the post-mergeset state so waves and fees match acceptance.
+            State pre = dag_states.at(preview.selected_parent);
+            auto seen = past_tx_hashes(preview.selected_parent);
+            auto preview_merge = [&](const Hash& mh, bool blue) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                uint64_t mfees = 0;
+                for (const auto& tx : it->second.txs) {
+                    if (!seen.insert(tx.hash()).second) continue;
+                    if (try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent),
+                                     parsed.federation, height >= cfg.consensus.pq_activation_height,
+                                     height >= cfg.consensus.defi_activation_height, it->second.height,
+                                     height >= cfg.consensus.stark_activation_height))
+                        mfees += tx.fee;
+                }
+                auto git = ghostdag.find(mh);
+                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
+                uint64_t sub = dag_blue_subsidy(emission, score, cfg.consensus.dag_activation_height, pre.tch_minted, blue);
+                uint64_t cb = it->second.coinbase;
+                if (cb > sub + mfees) cb = sub + mfees;
+                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, cb, mfees, sub, cfg.consensus.max_supply);
+            };
+            for (const auto& b : preview.mergeset_blues)
+                if (b != preview.selected_parent) preview_merge(b, true);
+            for (const auto& r : preview.mergeset_reds) preview_merge(r, false);
+            prepared = prepare_block(pre, pool, cfg.chain_id, min_fee_for(height, parent), parsed.federation,
+                                     cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
+                                     height >= cfg.consensus.defi_activation_height, height,
+                                     phase2 ? cfg.consensus.max_block_weight : 0, phase2,
+                                     height >= cfg.consensus.stark_activation_height);
+            tx_hashes.clear();
+            fees = 0;
+            for (const auto& tx : prepared.txs) {
+                tx_hashes.push_back(tx.hash());
+                fees += tx.fee;
+            }
+            block.txs = prepared.txs;
+            block.waves = prepared.waves;
+            uint64_t subsidy = dag_blue_subsidy(emission, preview.blue_score, cfg.consensus.dag_activation_height,
+                                                pre.tch_minted, true);
+            coinbase = subsidy + fees;
+            block.coinbase = coinbase;
+            block.tx_root = dag_tx_root(block, tx_hashes);
+            mined = execute_dag_block(block, preview, true);
+            block.state_root = mined.root();
+        } else {
+            coinbase = subsidy_coinbase(state, fees, height, emission);
+            mined = apply_coinbase(prepared.state, payer, coinbase, fees, height, emission);
+            block.coinbase = coinbase;
+            block.state_root = mined.root();
+            block.tx_root = (height >= cfg.consensus.fork1_height) ? fork1_tx_root(block, tx_hashes)
+                                                                  : merkle_root(tx_hashes);
+        }
         if (phase2) mine_block_randomx(block, randomx_seed_for(height, parent));
         else mine_block(block);
         if (!sequencer) throw Error("leader is missing the sequencer key");
         block.sign(*sequencer);
         std::set<Hash> included_now;
         for (const auto& tx : block.txs) included_now.insert(tx.hash());
-        check_and_apply(block, received, true);
+        if (dag_active(height)) accept_dag_block(block);
+        else check_and_apply(block, received, true);
         std::vector<MempoolTx> next_pool;
         for (auto& m : mempool) {
             Hash h = m.tx.hash();
@@ -1543,6 +2005,9 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     const uint64_t default_rx = cfg.network == NetworkKind::Regtest ? kRandomXNever : kRandomXActivationHeight;
     cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
     cfg.consensus.stark_activation_height = getu("consensus", "stark_activation_height", kStarkActivationHeight);
+    cfg.consensus.dag_activation_height = getu("consensus", "dag_activation_height", kDagActivationHeight);
+    cfg.consensus.ghostdag_k = static_cast<uint32_t>(getu("consensus", "ghostdag_k", kGhostdagK));
+    if (cfg.consensus.ghostdag_k == 0) throw Error("consensus.ghostdag_k must be > 0");
     cfg.consensus.randomx_start_bits = static_cast<uint32_t>(getu("consensus", "randomx_start_bits", 0));
     cfg.consensus.randomx_pow_limit_bits = static_cast<uint32_t>(getu("consensus", "randomx_pow_limit_bits", 0));
     cfg.consensus.randomx_mode = get("consensus", "randomx_mode", "light");
@@ -1983,7 +2448,11 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"randomx_activation_height", node.cfg.consensus.randomx_activation_height},
                       {"randomx_active", node.randomx_active(tip.height + 1)},
                       {"stark_activation_height", node.cfg.consensus.stark_activation_height},
-                      {"stark_active", tip.height >= node.cfg.consensus.stark_activation_height}};
+                      {"stark_active", tip.height >= node.cfg.consensus.stark_activation_height},
+                      {"dag_activation_height", node.cfg.consensus.dag_activation_height},
+                      {"dag_active", node.dag_active(tip.height)},
+                      {"blue_score", node.ghostdag.count(tip.hash()) ? node.ghostdag[tip.hash()].blue_score : tip.height},
+                      {"dag_tips_count", node.dag_tips.size()}};
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
@@ -2042,7 +2511,14 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                                                   : 0},
                       {"randomx_seed", node.randomx_active(tip.height + 1)
                                            ? hex_encode(node.randomx_seed_for(tip.height + 1, tip.hash()))
-                                           : ""}};
+                                           : ""},
+                      {"dag_activation_height", node.cfg.consensus.dag_activation_height},
+                      {"dag_active", node.dag_active(tip.height + 1)},
+                      {"blue_score", node.ghostdag.count(tip.hash()) ? node.ghostdag[tip.hash()].blue_score : tip.height},
+                      {"dag_tips_count", node.dag_tips.size()},
+                      {"ghostdag_k", node.cfg.consensus.ghostdag_k},
+                      {"target_block_time_ms", node.dag_active(tip.height + 1) ? kDagTargetBlockTimeMs
+                                                                              : node.cfg.consensus.target_spacing_secs * 1000}};
         } else if (method == "tachyoncoin_generate") {
             require_admin_token(node, params);
             if (!node.cfg.is_leader()) throw Error("only the leader mines");
@@ -2305,6 +2781,48 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"new_reserve_out", std::to_string(q.new_reserve_out)},
                       {"fee_bps", q.fee_bps},
                       {"price_impact_bps", q.price_impact_bps}};
+        } else if (method == "tachyoncoin_getDagInfo") {
+            auto& tip = node.tip();
+            auto git = node.ghostdag.find(tip.hash());
+            result = {{"dag_activation_height", node.cfg.consensus.dag_activation_height},
+                      {"dag_active", node.dag_active(tip.height) || node.dag_active(tip.height + 1)},
+                      {"k", node.cfg.consensus.ghostdag_k},
+                      {"max_parents", kMaxDagParents},
+                      {"target_block_time_ms", kDagTargetBlockTimeMs},
+                      {"daa_window", kDagDaaWindow},
+                      {"emission_scale", kDagEmissionScale},
+                      {"tip_count", node.dag_tips.size()},
+                      {"virtual_tip", hex_encode(tip.hash())},
+                      {"blue_score", git == node.ghostdag.end() ? tip.height : git->second.blue_score},
+                      {"blue_work", git == node.ghostdag.end() ? hex_encode(Hash{}) : hex_encode(git->second.blue_work)}};
+        } else if (method == "tachyoncoin_getDagTips") {
+            nlohmann::json tips = nlohmann::json::array();
+            for (const auto& h : node.dag_tips) {
+                auto git = node.ghostdag.find(h);
+                tips.push_back({{"hash", hex_encode(h)},
+                                {"blue_score", git == node.ghostdag.end() ? 0 : git->second.blue_score},
+                                {"blue_work", git == node.ghostdag.end() ? hex_encode(Hash{}) : hex_encode(git->second.blue_work)}});
+            }
+            result = {{"tips", tips}, {"count", node.dag_tips.size()}};
+        } else if (method == "tachyoncoin_getBlockGhostdag") {
+            auto hash_j = arg(params, "hash", 0);
+            if (hash_j.is_null()) hash_j = arg(params, "block_hash", 0);
+            Hash hash = parse_hash(hash_j.get<std::string>());
+            auto git = node.ghostdag.find(hash);
+            if (git == node.ghostdag.end()) throw Error("unknown block");
+            auto hexes = [](const std::vector<Hash>& hs) {
+                nlohmann::json a = nlohmann::json::array();
+                for (const auto& h : hs) a.push_back(hex_encode(h));
+                return a;
+            };
+            result = {{"hash", hex_encode(hash)},
+                      {"selected_parent", hex_encode(git->second.selected_parent)},
+                      {"blue_score", git->second.blue_score},
+                      {"blue_work", hex_encode(git->second.blue_work)},
+                      {"mergeset_blues", hexes(git->second.mergeset_blues)},
+                      {"mergeset_reds", hexes(git->second.mergeset_reds)},
+                      {"parent_hashes", hexes(git->second.parent_hashes)},
+                      {"is_blue", git->second.is_blue}};
         } else if (method == "tachyoncoin_getStarkStatus") {
             result = {{"stark_activation_height", node.cfg.consensus.stark_activation_height},
                       {"stark_active", node.tip().height >= node.cfg.consensus.stark_activation_height},
@@ -2833,7 +3351,7 @@ void sync_follower(Handle::Shared& shared, const std::string& peer, const std::o
             height = shared.node->tip().height;
             continue;
         }
-        shared.node->check_and_apply(std::move(block), {}, true);
+        shared.node->accept_block(std::move(block));
         height = shared.node->tip().height;
         shared.cv.notify_all();
     }
@@ -3190,10 +3708,8 @@ Handle start(NodeConfig cfg) {
         };
         pc.block_bytes = [shared](const Hash& hash) {
             std::lock_guard lock(shared->mu);
-            auto hit = shared->node->by_hash.find(hash);
-            if (hit == shared->node->by_hash.end()) return std::optional<std::vector<uint8_t>>{};
-            auto it = shared->node->blocks.find(hit->second);
-            if (it == shared->node->blocks.end()) return std::optional<std::vector<uint8_t>>{};
+            auto it = shared->node->all_blocks.find(hash);
+            if (it == shared->node->all_blocks.end()) return std::optional<std::vector<uint8_t>>{};
             return std::optional<std::vector<uint8_t>>{it->second.to_bytes()};
         };
         pc.on_block = [shared](const std::vector<uint8_t>& raw) {

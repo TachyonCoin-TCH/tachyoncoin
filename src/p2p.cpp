@@ -1,4 +1,5 @@
 #include "tachyoncoin/p2p.hpp"
+#include "tachyoncoin/types.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <thread>
@@ -136,6 +139,131 @@ std::vector<std::string> resolve_all(const std::string& host) {
     }
     freeaddrinfo(res);
     return out;
+}
+
+uint64_t rotl64(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
+void sip_round(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) {
+    v0 += v1;
+    v1 = rotl64(v1, 13);
+    v1 ^= v0;
+    v0 = rotl64(v0, 32);
+    v2 += v3;
+    v3 = rotl64(v3, 16);
+    v3 ^= v2;
+    v0 += v3;
+    v3 = rotl64(v3, 21);
+    v3 ^= v0;
+    v2 += v1;
+    v1 = rotl64(v1, 17);
+    v1 ^= v2;
+    v2 = rotl64(v2, 32);
+}
+uint64_t siphash24(uint64_t k0, uint64_t k1, const uint8_t* data, size_t n) {
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t m = 0;
+        for (int b = 0; b < 8; ++b) m |= static_cast<uint64_t>(data[i + b]) << (8 * b);
+        v3 ^= m;
+        sip_round(v0, v1, v2, v3);
+        sip_round(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+    uint64_t last = static_cast<uint64_t>(n) << 56;
+    for (size_t b = 0; i + b < n; ++b) last |= static_cast<uint64_t>(data[i + b]) << (8 * b);
+    v3 ^= last;
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    v0 ^= last;
+    v2 ^= 0xff;
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+std::pair<uint64_t, uint64_t> compact_keys(const Hash& block_hash) {
+    std::vector<uint8_t> buf{'T', 'A', 'C', 'H', '.', 'c', 'm', 'p', 'c', 't', '.', 'v', '1'};
+    buf.insert(buf.end(), block_hash.begin(), block_hash.end());
+    Hash h = sha256(buf);
+    uint64_t k0 = 0, k1 = 0;
+    for (int i = 0; i < 8; ++i) k0 |= static_cast<uint64_t>(h[i]) << (8 * i);
+    for (int i = 0; i < 8; ++i) k1 |= static_cast<uint64_t>(h[8 + i]) << (8 * i);
+    return {k0, k1};
+}
+std::array<uint8_t, 6> short_txid(uint64_t k0, uint64_t k1, const Hash& txid) {
+    uint64_t s = siphash24(k0, k1, txid.data(), txid.size());
+    std::array<uint8_t, 6> out{};
+    for (int i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>((s >> (8 * i)) & 0xff);
+    return out;
+}
+
+std::vector<uint8_t> encode_compact_block(const Block& block) {
+    Block header = block;
+    header.txs.clear();
+    auto header_bytes = header.to_bytes();
+    auto [k0, k1] = compact_keys(block.hash());
+    std::vector<uint8_t> out;
+    append_u32(out, static_cast<uint32_t>(header_bytes.size()));
+    out.insert(out.end(), header_bytes.begin(), header_bytes.end());
+    append_u64(out, k0);
+    append_u64(out, k1);
+    append_u32(out, static_cast<uint32_t>(block.txs.size()));
+    std::set<uint32_t> prefill;
+    for (uint32_t i = 0; i < block.txs.size(); ++i) {
+        if (prefill.count(i)) {
+            std::array<uint8_t, 6> z{};
+            out.insert(out.end(), z.begin(), z.end());
+        } else {
+            auto sid = short_txid(k0, k1, block.txs[i].hash());
+            out.insert(out.end(), sid.begin(), sid.end());
+        }
+    }
+    append_u32(out, static_cast<uint32_t>(prefill.size()));
+    for (uint32_t i : prefill) {
+        append_u32(out, i);
+        auto raw = block.txs[i].to_bytes();
+        append_u32(out, static_cast<uint32_t>(raw.size()));
+        out.insert(out.end(), raw.begin(), raw.end());
+    }
+    return out;
+}
+
+struct CompactView {
+    Block header;
+    uint64_t k0 = 0, k1 = 0;
+    std::vector<std::array<uint8_t, 6>> shorts;
+    std::map<uint32_t, Transaction> prefilled;
+};
+CompactView decode_compact_block(const std::vector<uint8_t>& payload) {
+    Reader r(payload);
+    auto hlen = r.u32();
+    if (hlen > 2'000'000) throw Error("compact header too large");
+    CompactView v;
+    v.header = Block::from_bytes(r.bytes(hlen));
+    v.k0 = r.u64();
+    v.k1 = r.u64();
+    auto n = r.u32();
+    if (n > 10000) throw Error("compact block has too many txs");
+    for (uint32_t i = 0; i < n; ++i) {
+        auto raw = r.bytes(6);
+        std::array<uint8_t, 6> sid{};
+        std::memcpy(sid.data(), raw.data(), 6);
+        v.shorts.push_back(sid);
+    }
+    auto np = r.u32();
+    if (np > n) throw Error("compact prefill overflow");
+    for (uint32_t i = 0; i < np; ++i) {
+        auto idx = r.u32();
+        auto len = r.u32();
+        if (idx >= n || len > 1'000'000) throw Error("bad compact prefill");
+        v.prefilled[idx] = Transaction::from_bytes(r.bytes(len));
+    }
+    if (!r.done()) throw Error("trailing compact block bytes");
+    return v;
 }
 
 std::string ip_of(const std::string& peer_name) {
@@ -287,6 +415,19 @@ struct P2pNode::Impl {
     std::map<Hash, Want> inflight;
     // Rebroadcast schedule with exponential backoff: hash -> (next due, current interval).
     std::map<Hash, std::pair<int64_t, int64_t>> rebroadcast_plan;
+    std::atomic<uint64_t> compact_sent{0};
+    std::atomic<uint64_t> compact_recv{0};
+    std::atomic<uint64_t> mempool_hits{0};
+    std::atomic<uint64_t> missing_recoveries{0};
+    struct PendingCompact {
+        CompactView view;
+        std::vector<std::optional<Transaction>> slots;
+        std::vector<uint32_t> missing;
+        int64_t asked_ms = 0;
+        uint64_t peer = 0;
+    };
+    std::map<Hash, PendingCompact> pending_compact;
+    std::deque<Hash> block_announce;
 
     Impl() {
         std::random_device rd;
@@ -355,6 +496,7 @@ struct P2pNode::Impl {
     }
     bool send(const std::shared_ptr<Peer>& p, const char* cmd, const std::vector<uint8_t>& payload) {
         auto bytes = frame(cfg.magic, cmd, payload);
+        if (bytes.size() > 8 * 1024 * 1024) return false;  // bounded send: refuse oversized frames
         std::lock_guard lock(p->wmu);
         if (p->fd < 0) return false;
         return write_all(p->fd, bytes.data(), bytes.size());
@@ -745,6 +887,162 @@ struct P2pNode::Impl {
         }
     }
 
+    bool finish_compact(const std::shared_ptr<Peer>& p, PendingCompact& pending) {
+        Block block = pending.view.header;
+        block.txs.clear();
+        for (auto& slot : pending.slots) {
+            if (!slot) return false;
+            block.txs.push_back(*slot);
+        }
+        if (!cfg.on_block) return false;
+        ++p->blocks;
+        BlockVerdict v = BlockVerdict::Invalid;
+        try {
+            v = cfg.on_block(block.to_bytes());
+        } catch (...) {
+        }
+        if (v == BlockVerdict::Invalid) misbehave(p, 10, "invalid compact block");
+        if (v == BlockVerdict::BadBody) misbehave(p, 10, "compact block body mismatch");
+        return v == BlockVerdict::Ok || v == BlockVerdict::Orphan;
+    }
+
+    void handle_cmpctblock(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        CompactView view;
+        try {
+            view = decode_compact_block(payload);
+        } catch (...) {
+            misbehave(p, 20, "bad cmpctblock");
+            return;
+        }
+        ++compact_recv;
+        Hash hash = view.header.hash();
+        p->remember(hash);
+        if (cfg.block_bytes && cfg.block_bytes(hash)) return;
+        std::map<std::array<uint8_t, 6>, std::vector<Transaction>> pool;
+        auto consider = [&](const Transaction& tx) {
+            pool[short_txid(view.k0, view.k1, tx.hash())].push_back(tx);
+        };
+        if (cfg.mempool_txs)
+            for (const auto& tx : cfg.mempool_txs()) consider(tx);
+        PendingCompact pending;
+        pending.view = view;
+        pending.slots.resize(view.shorts.size());
+        pending.peer = p->id;
+        pending.asked_ms = mono_ms();
+        for (uint32_t i = 0; i < view.shorts.size(); ++i) {
+            if (auto it = view.prefilled.find(i); it != view.prefilled.end()) {
+                pending.slots[i] = it->second;
+                continue;
+            }
+            auto hit = pool.find(view.shorts[i]);
+            if (hit != pool.end() && hit->second.size() == 1) pending.slots[i] = hit->second.front();
+            else pending.missing.push_back(i);
+        }
+        if (pending.missing.empty()) {
+            ++mempool_hits;
+            finish_compact(p, pending);
+            return;
+        }
+        std::vector<uint8_t> req;
+        req.insert(req.end(), hash.begin(), hash.end());
+        append_u32(req, static_cast<uint32_t>(pending.missing.size()));
+        for (auto idx : pending.missing) append_u32(req, idx);
+        {
+            std::lock_guard lock(rmu);
+            pending_compact[hash] = pending;
+        }
+        send(p, "getblocktxn", req);
+    }
+
+    void handle_getblocktxn(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        if (payload.size() < 36 || !cfg.block_bytes) return;
+        Hash hash{};
+        std::memcpy(hash.data(), payload.data(), 32);
+        uint32_t n = read_u32(payload.data() + 32);
+        if (n > 10000 || payload.size() != 36 + static_cast<size_t>(n) * 4) {
+            misbehave(p, 20, "bad getblocktxn");
+            return;
+        }
+        auto raw = cfg.block_bytes(hash);
+        if (!raw) return;
+        Block block;
+        try {
+            block = Block::from_bytes(*raw);
+        } catch (...) {
+            return;
+        }
+        std::vector<uint8_t> out;
+        out.insert(out.end(), hash.begin(), hash.end());
+        append_u32(out, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t idx = read_u32(payload.data() + 36 + i * 4);
+            if (idx >= block.txs.size()) {
+                misbehave(p, 20, "getblocktxn index");
+                return;
+            }
+            append_u32(out, idx);
+            auto tx = block.txs[idx].to_bytes();
+            append_u32(out, static_cast<uint32_t>(tx.size()));
+            out.insert(out.end(), tx.begin(), tx.end());
+        }
+        send(p, "blocktxn", out);
+    }
+
+    void handle_blocktxn(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        if (payload.size() < 36) return;
+        Hash hash{};
+        std::memcpy(hash.data(), payload.data(), 32);
+        PendingCompact pending;
+        {
+            std::lock_guard lock(rmu);
+            auto it = pending_compact.find(hash);
+            if (it == pending_compact.end()) return;
+            pending = std::move(it->second);
+            pending_compact.erase(it);
+        }
+        try {
+            Reader r(payload.data() + 32, payload.size() - 32);
+            auto n = r.u32();
+            if (n > 10000) throw Error("bad blocktxn");
+            for (uint32_t i = 0; i < n; ++i) {
+                auto idx = r.u32();
+                auto len = r.u32();
+                if (idx >= pending.slots.size() || len > 1'000'000) throw Error("bad blocktxn index");
+                pending.slots[idx] = Transaction::from_bytes(r.bytes(len));
+            }
+        } catch (...) {
+            misbehave(p, 20, "bad blocktxn");
+            return;
+        }
+        for (const auto& slot : pending.slots)
+            if (!slot) {
+                misbehave(p, 10, "incomplete blocktxn");
+                return;
+            }
+        ++missing_recoveries;
+        finish_compact(p, pending);
+    }
+
+    void send_compact_or_inv(const std::shared_ptr<Peer>& p, const Hash& hash) {
+        if (p->version.load() >= 3 && cfg.block_bytes) {
+            if (auto raw = cfg.block_bytes(hash)) {
+                try {
+                    Block block = Block::from_bytes(*raw);
+                    if (send(p, "cmpctblock", encode_compact_block(block))) {
+                        ++compact_sent;
+                        p->remember(hash);
+                        return;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        std::vector<uint8_t> inv;
+        append_u32(inv, 1);
+        inv.insert(inv.end(), hash.begin(), hash.end());
+        send(p, "inv", inv);
+    }
+
     void handle_addr(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
         int64_t now = mono_ms();
         if (p->last_addr && now - p->last_addr < 10000) return;  // one addr message per 10 s per peer
@@ -889,6 +1187,14 @@ struct P2pNode::Impl {
                 queue_sync(p->id);
             } else if (name == "ping" && payload.size() >= 8) {
                 send(p, "pong", payload);
+            } else if (name == "pong") {
+                // keepalive reply; sessions stay open across idle periods
+            } else if (name == "cmpctblock" && p->ready.load()) {
+                handle_cmpctblock(p, payload);
+            } else if (name == "getblocktxn" && p->ready.load()) {
+                handle_getblocktxn(p, payload);
+            } else if (name == "blocktxn" && p->ready.load()) {
+                handle_blocktxn(p, payload);
             } else if (name == "tx") {
                 handle_tx(p, payload);
             } else if (name == "txinv" && p->ready.load()) {
@@ -1184,16 +1490,21 @@ struct P2pNode::Impl {
         while (!stop.load()) {
             std::deque<std::pair<Hash, uint64_t>> items;
             std::deque<uint64_t> jobs;
+            std::deque<Hash> blocks_out;
             {
                 std::unique_lock lk(qmu);
-                qcv.wait_for(lk, std::chrono::milliseconds(250), [&] { return stop.load() || !queue.empty() || !sync_jobs.empty(); });
+                qcv.wait_for(lk, std::chrono::milliseconds(250),
+                             [&] { return stop.load() || !queue.empty() || !sync_jobs.empty() || !block_announce.empty(); });
                 items.swap(queue);
                 jobs.swap(sync_jobs);
+                blocks_out.swap(block_announce);
             }
             if (stop.load()) break;
             try {
                 if (!items.empty()) relay_items({items.begin(), items.end()}, false);
                 for (uint64_t id : jobs) sync_peer(id);
+                for (const auto& h : blocks_out)
+                    for (const auto& p : ready_peers()) send_compact_or_inv(p, h);
                 int64_t now = mono_ms();
                 // New tip (mined here or accepted from a peer): announce it with a one-hash "inv".
                 // Old nodes answer with getdata, so blocks spread without waiting for reconnects.
@@ -1206,8 +1517,20 @@ struct P2pNode::Impl {
                             inv.insert(inv.end(), tip.begin(), tip.end());
                             uint64_t th = cfg.height ? cfg.height() : 0;
                             for (const auto& p : ready_peers()) {
-                                if (p->version.load() >= 2) send(p, "inv", inv);
+                                if (p->version.load() >= 3) send_compact_or_inv(p, tip);
+                                else if (p->version.load() >= 2) send(p, "inv", inv);
                                 else catch_up_v1(p, th);
+                            }
+                            if (cfg.dag_tips) {
+                                auto tips = cfg.dag_tips();
+                                if (!tips.empty()) {
+                                    std::vector<uint8_t> dinv;
+                                    append_u32(dinv, static_cast<uint32_t>(std::min<size_t>(tips.size(), 64)));
+                                    for (size_t i = 0; i < tips.size() && i < 64; ++i)
+                                        dinv.insert(dinv.end(), tips[i].begin(), tips[i].end());
+                                    for (const auto& p : ready_peers())
+                                        if (p->version.load() >= 2) send(p, "inv", dinv);
+                                }
                             }
                         }
                         last_tip = tip;
@@ -1220,6 +1543,12 @@ struct P2pNode::Impl {
                     uint64_t mine = cfg.height ? cfg.height() : 0;
                     for (const auto& p : ready_peers()) {
                         if (p->version.load() < 2) catch_up_v1(p, mine);
+                        if (p->version.load() >= 3) {
+                            std::vector<uint8_t> ping(8);
+                            uint64_t nonce = static_cast<uint64_t>(now);
+                            for (int i = 0; i < 8; ++i) ping[i] = static_cast<uint8_t>((nonce >> (8 * i)) & 0xff);
+                            send(p, "ping", ping);
+                        }
                         if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
                         std::vector<uint8_t> ask;
                         append_u64(ask, mine > 32 ? mine - 32 : 0);
@@ -1303,6 +1632,15 @@ void P2pNode::announce_tx(const Hash& hash, uint64_t from_peer) {
     if (impl_ && !impl_->stop.load()) impl_->announce(hash, from_peer);
 }
 
+void P2pNode::announce_block(const Hash& hash) {
+    if (!impl_ || impl_->stop.load()) return;
+    {
+        std::lock_guard lock(impl_->qmu);
+        if (impl_->block_announce.size() < 1024) impl_->block_announce.push_back(hash);
+    }
+    impl_->qcv.notify_one();
+}
+
 void P2pNode::testing_rebroadcast_now() {
     if (!impl_) return;
     impl_->rebroadcast_now = true;
@@ -1341,6 +1679,13 @@ P2pStats P2pNode::stats() const {
         if (sc.banned_until > static_cast<int64_t>(now_ms())) ++s.banned;
     s.inbound = impl_->inbound.load();
     s.outbound = impl_->outbound.load();
+    s.persistent_peers = 0;
+    for (const auto& [id, p] : impl_->peers)
+        if (p->ready.load()) ++s.persistent_peers;
+    s.compact_blocks_sent = impl_->compact_sent.load();
+    s.compact_blocks_received = impl_->compact_recv.load();
+    s.mempool_hit_count = impl_->mempool_hits.load();
+    s.missing_tx_recoveries = impl_->missing_recoveries.load();
     for (const auto& [id, a] : impl_->addrs)
         if (a.configured) s.seeds.push_back(id);
     return s;

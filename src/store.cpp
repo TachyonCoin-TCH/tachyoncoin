@@ -27,6 +27,7 @@ std::string key_pool(const Hash& h) { return std::string("o:") + std::string(rei
 std::string key_dag(const Hash& h) { return std::string("d:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
 std::string key_gdag(const Hash& h) { return std::string("g:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
 std::string key_tips() { return "m:tips"; }
+std::string key_undo(const Hash& h) { return std::string("u:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
 
 uint64_t be64(std::string_view s) {
     uint64_t v = 0;
@@ -161,6 +162,20 @@ std::vector<Hash> Store::dag_tips() const {
     for (uint32_t i = 0; i < n; ++i) out.push_back(r.arr32());
     return out;
 }
+void Store::put_undo(const Hash& hash, const std::vector<uint8_t>& bytes) {
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_undo(hash),
+                            leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<std::vector<uint8_t>> Store::get_undo(const Hash& hash) const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_undo(hash), &v);
+    if (s.IsNotFound()) return std::nullopt;
+    if (!s.ok()) throw Error(s.ToString());
+    return std::vector<uint8_t>(v.begin(), v.end());
+}
+void Store::delete_undo(const Hash& hash) { impl_->db->Delete(leveldb::WriteOptions(), key_undo(hash)); }
+void Store::delete_batch(uint64_t number) { impl_->db->Delete(leveldb::WriteOptions(), key_batch(number)); }
 void Store::put_mempool(const Hash& hash, const std::vector<uint8_t>& bytes) {
     impl_->db->Put(leveldb::WriteOptions(), key_pool(hash),
                    leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));

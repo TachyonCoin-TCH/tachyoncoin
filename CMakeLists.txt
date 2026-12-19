@@ -110,6 +110,7 @@ add_library(tachyoncoin
     src/fees.cpp
     src/stark.cpp
     src/dag.cpp
+    src/undo.cpp
     src/types.cpp
     src/state.cpp
     src/anchor.cpp

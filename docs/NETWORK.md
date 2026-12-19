@@ -1,4 +1,4 @@
-# TachyonCoin networking (P2P protocol v2)
+# TachyonCoin networking (P2P protocol v3)
 
 Relay layer only. Nothing here changes block validity, proof of work, rewards, the fork height
 (6048, already active on mainnet), the checkpoint (5094) or difficulty. Old nodes (protocol v1) keep working with new nodes.
@@ -17,7 +17,12 @@ Relay layer only. Nothing here changes block validity, proof of work, rewards, t
   estimated height. Sync pages through getblocks 64 blocks at a time; an orphan block triggers a re-scan
   from max-reorg-depth (100) below the tip.
 - **Reorgs.** Txs from disconnected blocks return to the mempool if still valid. A pending tx whose
-  nonce was used by a different confirmed tx is dropped and reported as "conflicted".
+  nonce was used by a different confirmed tx is dropped and reported as "conflicted". Undo logs make
+  the state rollback O(disconnected + reconnected); genesis replay is used only when a pre-upgrade
+  block has no stored undo entry.
+- **Compact blocks (protocol v3).** New tips are pushed as `cmpctblock` (header, SipHash-2-4 short
+  tx ids). The receiver rebuilds the block from its mempool; missing indexes are fetched with
+  `getblocktxn` / `blocktxn`. v1/v2 peers still use `inv` / `getdata`. Sessions stay up with ping/pong.
 - **Peers.** Seeds come from: the built-in list (mainnet: the public seed listed in src/network.cpp), seednode = [...] in the
   config, <datadir>/seeds.txt (one HOST:PORT per line), --seednode HOST:PORT, TACHYON_SEEDS=H:P,H:P, and
   DNS seeds (dnsseed = [...], --dnsseed, TACHYON_DNS_SEEDS; every A record is used).
@@ -68,6 +73,9 @@ list (getPendingTransactions items) for the address.
 Local only (127.0.0.1, lists peer IPs; not in the gateway):
 tachyoncoin_getPeerInfo -> {"count", "peers": [{"id", "addr", "inbound", "version", "relay", "ready",
   "listen_port", "ban_score", "connected_ms", "txs_received", "blocks_received"}]}
+tachyoncoin_getP2pStats -> persistent peer count, compact blocks sent/received, mempool hits,
+  missing-tx recoveries, undo_reorgs_count, fallback_replay_reorgs_count.
+
 tachyoncoin_getNetworkInfo -> {"p2p", "protocol_version", "listen", "inbound", "outbound",
   "known_addresses", "banned", "tx_requests_in_flight", "seeds", "height", "mempool"}
 bash ui/net-status.sh prints both in plain words.

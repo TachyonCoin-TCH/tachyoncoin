@@ -127,6 +127,7 @@ public:
     uint64_t next_index() const { return next_index_; }
     const std::vector<uint64_t>& leaves() const { return leaves_; }
     void append(uint64_t commitment);
+    void restore(std::vector<uint64_t> leaves);
     std::vector<uint64_t> path(uint64_t index) const;
     static uint64_t empty_root();
 

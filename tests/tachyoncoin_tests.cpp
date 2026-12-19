@@ -887,7 +887,7 @@ TEST(Net, ThreeNodesRelayDiscoveryAndSoftReceipt) {
     EXPECT_EQ(mp["size"], 0);
     auto net = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
     EXPECT_GE(net["outbound"].get<int>(), 2) << net.dump();
-    EXPECT_EQ(net["protocol_version"], 2);
+    EXPECT_EQ(net["protocol_version"], 3);
     A.stop(); B.stop(); C.stop();
     // The address book is persisted and includes C (learned by gossip).
     std::ifstream peers(da / "peers.json");
@@ -3685,5 +3685,315 @@ TEST(Phase4, RestartPersistsDagTipsAndGhostdag) {
     EXPECT_EQ(info["blue_score"].get<uint64_t>(), score);
     restarted.stop();
     std::filesystem::remove_all(dir);
+}
+
+// ============================================================================
+// Phase 1: incremental undo-log reorgs and persistent compact-block P2P
+// ============================================================================
+
+namespace {
+Block phase1_block_at(const Handle& h, uint64_t height) {
+    auto b = l2_call(h.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", height}});
+    return Block::from_bytes(hex_decode(b["hex"].get<std::string>()));
+}
+template <class F>
+bool phase1_wait(F f, int ms) {
+    for (int i = 0; i < ms / 50; ++i) {
+        if (f()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return f();
+}
+nlohmann::json phase1_tx_status(const Handle& h, const Hash& tx) {
+    return l2_call(h.rpc_url(), "tachyoncoin_getTxStatus", {{"hash", hex_encode(tx)}});
+}
+void phase1_put_u64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+std::string phase1_dag_toml(const std::filesystem::path& dir, const Keypair& seq, const Keypair& prover, const Keypair& faucet,
+                            const Keypair& fed, const std::string& genesis_hex, uint64_t dag_height) {
+    auto secret = [](const Keypair& k, bool on) { return on ? hex_encode(k.secret.data(), 32) : ""; };
+    return "chain_id = \"tachyoncoin-pow\"\n"
+           "data_dir = \"" +
+           dir.string() + "\"\nlisten = \"127.0.0.1:0\"\nmode = \"leader\"\npeer_url = \"\"\n"
+           "slot_ms = 400\ngenesis_timestamp_ms = 1700000000000\nenable_faucet = true\n"
+           "display_btc_price_usd = 100000\ngenesis_block_hex = \"" +
+           genesis_hex +
+           "\"\n[fees]\nexecution_fee = 1\nanchor_vbytes = 202\nsat_per_vb = 50\nspread_txs = 4096\n"
+           "[genesis]\nsequencer = \"" +
+           seq.address() + "\"\nprover = \"" + prover.address() + "\"\nfaucet = \"" + faucet.address() +
+           "\"\nfederation = \"" + fed.address() + "\"\nfee_collector = \"" + seq.address() +
+           "\"\n[[genesis.allocations]]\naddress = \"" + faucet.address() + "\"\namount = 0\n[keys]\nsequencer_secret = \"" +
+           secret(seq, true) + "\"\nprover_secret = \"" + secret(prover, true) + "\"\nfaucet_secret = \"" +
+           secret(faucet, true) + "\"\nfederation_secret = \"" + secret(fed, true) + "\"\n"
+           "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\nforce_pow_limit = true\n"
+           "dag_activation_height = " +
+           std::to_string(dag_height) + "\nghostdag_k = 18\nmine = false\n";
+}
+}  // namespace
+
+TEST(Phase1, UndoLogReorgMatchesFullReplayAcrossStateDomains) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto d1 = std::filesystem::temp_directory_path() / "tch-p1-undo-m1";
+    auto d2 = std::filesystem::temp_directory_path() / "tch-p1-undo-m2";
+    auto df = std::filesystem::temp_directory_path() / "tch-p1-undo-f";
+    auto mk = [&](const std::filesystem::path& dir, bool leader) {
+        std::filesystem::remove_all(dir);
+        auto c = fork_leader(seq, prover, dir.string(), 3);
+        c.network = NetworkKind::Regtest;
+        c.consensus.pq_activation_height = 2;
+        c.consensus.defi_activation_height = 2;
+        c.consensus.randomx_activation_height = 2;
+        c.consensus.stark_activation_height = 2;
+        c.consensus.randomx_start_bits = kRegtestPowLimitBits;
+        c.consensus.force_pow_limit = true;
+        if (!leader) {
+            c.mode = "follower";
+            c.keys = {};
+        }
+        return c;
+    };
+    auto M1 = start(mk(d1, true));
+    auto genesis_hex = hex_encode(M1.genesis().to_bytes().data(), M1.genesis().to_bytes().size());
+    auto c2 = mk(d2, true);
+    c2.genesis_block_hex = genesis_hex;
+    auto cf = mk(df, false);
+    cf.genesis_block_hex = genesis_hex;
+    auto M2 = start(c2);
+    auto F = start(cf);
+
+    for (int h = 1; h <= 3; ++h) {
+        M1.testing_force_mine(1'700'000'000'000 + h * 600000);
+        ASSERT_EQ(M2.testing_accept(M1.tip()), "extended");
+        ASSERT_EQ(F.testing_accept(M1.tip()), "extended");
+    }
+
+    auto head = l2_call(M1.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    const std::string cid = head["chain_id"].get<std::string>();
+    const uint64_t fee = std::stoull(head["min_fee"].get<std::string>());
+    auto paytx = Transaction::transfer(seq.public_key, bob.public_key, 1000, std::max<uint64_t>(fee, 1000000), 0, cid);
+    paytx.sign(seq);
+    M1.admit(paytx);
+    M1.testing_force_mine(1'700'000'000'000 + 4 * 600000);
+    ASSERT_EQ(F.testing_accept(phase1_block_at(M1, 4)), "extended");
+
+    auto tok = Transaction::token_create(seq.public_key, "Undo", "UND", 8, 1'000'000, 1'000'000, true, std::max<uint64_t>(fee, 1000000),
+                                         M1.account(seq.public_key).nonce, cid);
+    tok.sign(seq);
+    M1.admit(tok);
+    M1.testing_force_mine(1'700'000'000'000 + 5 * 600000);
+    ASSERT_FALSE(M1.tip().txs.empty());
+    ASSERT_EQ(F.testing_accept(phase1_block_at(M1, 5)), "extended");
+
+    uint64_t sk = 424242;
+    uint64_t amount = 2 * kDecimals;
+    uint64_t commitment = note_commitment(owner_from_sk(sk), amount, 7);
+    std::vector<uint8_t> shield;
+    phase1_put_u64(shield, amount);
+    phase1_put_u64(shield, commitment);
+    auto stx = Transaction::stark_tx(seq.public_key, StarkOp::Shield, shield, std::max<uint64_t>(fee, 1000000),
+                                     M1.account(seq.public_key).nonce, cid);
+    stx.sign(seq);
+    M1.admit(stx);
+    M1.testing_force_mine(1'700'000'000'000 + 6 * 600000);
+    ASSERT_EQ(F.testing_accept(phase1_block_at(M1, 6)), "extended");
+    EXPECT_EQ(F.state().root(), M1.state().root());
+    EXPECT_FALSE(F.state().tokens.empty());
+    EXPECT_EQ(F.state().shielded_escrow, amount);
+
+    for (int i = 0; i < 4; ++i) M2.testing_force_mine(1'700'000'000'000 + (4 + i) * 600000 + 2500);
+    ASSERT_GE(M2.tip().height, 7u);
+    for (uint64_t h = 4; h <= M2.tip().height; ++h) F.testing_accept(phase1_block_at(M2, h));
+    ASSERT_EQ(F.tip().hash(), M2.tip().hash());
+    EXPECT_EQ(F.state().root(), M2.state().root());
+    EXPECT_TRUE(F.state().tokens.empty());
+    EXPECT_EQ(F.state().shielded_escrow, 0u);
+    EXPECT_GT(F.undo_reorgs_count(), 0u);
+    EXPECT_EQ(F.fallback_replay_reorgs_count(), 0u);
+    auto stats = l2_call(F.rpc_url(), "tachyoncoin_getP2pStats", nlohmann::json::object());
+    EXPECT_GT(stats["undo_reorgs_count"].get<uint64_t>(), 0u);
+    EXPECT_EQ(stats["fallback_replay_reorgs_count"].get<uint64_t>(), 0u);
+
+    M1.stop();
+    M2.stop();
+    F.stop();
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+}
+
+TEST(Phase1, UndoLogPersistsAcrossRestartAndFallsBackWhenMissing) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto d1 = std::filesystem::temp_directory_path() / "tch-p1-persist-m1";
+    auto d2 = std::filesystem::temp_directory_path() / "tch-p1-persist-m2";
+    auto df = std::filesystem::temp_directory_path() / "tch-p1-persist-f";
+    auto mk = [&](const std::filesystem::path& dir, bool leader) {
+        auto c = fork_leader(seq, prover, dir.string(), 3);
+        c.network = NetworkKind::Regtest;
+        if (!leader) {
+            c.mode = "follower";
+            c.keys = {};
+        }
+        return c;
+    };
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+    auto M1 = start(mk(d1, true));
+    auto genesis_hex = hex_encode(M1.genesis().to_bytes().data(), M1.genesis().to_bytes().size());
+    auto c2 = mk(d2, true);
+    c2.genesis_block_hex = genesis_hex;
+    auto cf = mk(df, false);
+    cf.genesis_block_hex = genesis_hex;
+    auto M2 = start(c2);
+    {
+        auto F = start(cf);
+        for (int h = 1; h <= 5; ++h) {
+            M1.testing_force_mine(1'700'000'100'000 + h * 600000);
+            if (h <= 4) ASSERT_EQ(M2.testing_accept(M1.tip()), "extended");
+            ASSERT_EQ(F.testing_accept(M1.tip()), "extended");
+        }
+        F.stop();
+    }
+    auto F = start(cf);
+    ASSERT_EQ(F.tip().height, 5u);
+    M2.testing_force_mine(1'700'000'100'000 + 5 * 600000 + 900);
+    M2.testing_force_mine(1'700'000'100'000 + 6 * 600000 + 900);
+    EXPECT_EQ(F.testing_accept(phase1_block_at(M2, 5)), "stored");
+    EXPECT_EQ(F.testing_accept(phase1_block_at(M2, 6)), "extended");
+    EXPECT_EQ(F.tip().hash(), M2.tip().hash());
+    EXPECT_EQ(F.state().root(), M2.state().root());
+    EXPECT_GT(F.undo_reorgs_count(), 0u);
+    EXPECT_EQ(F.fallback_replay_reorgs_count(), 0u);
+
+    // Drop every undo on the current branch and force another reorg: fallback replay must succeed.
+    for (uint64_t h = 1; h <= F.tip().height; ++h) F.testing_drop_undo(phase1_block_at(F, h).hash());
+    M1.testing_force_mine(1'700'000'100'000 + 6 * 600000 + 1800);
+    M1.testing_force_mine(1'700'000'100'000 + 7 * 600000 + 1800);
+    M1.testing_force_mine(1'700'000'100'000 + 8 * 600000 + 1800);
+    ASSERT_GT(M1.tip_work(), F.tip_work());
+    for (uint64_t h = 6; h <= M1.tip().height; ++h) F.testing_accept(phase1_block_at(M1, h));
+    EXPECT_EQ(F.tip().hash(), M1.tip().hash());
+    EXPECT_EQ(F.state().root(), M1.state().root());
+    EXPECT_GT(F.fallback_replay_reorgs_count(), 0u);
+
+    M1.stop();
+    M2.stop();
+    F.stop();
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+}
+
+TEST(Phase1, DagUndoReorgKeepsGhostdagState) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto d1 = std::filesystem::temp_directory_path() / "tch-p1-dag-m1";
+    auto d2 = std::filesystem::temp_directory_path() / "tch-p1-dag-m2";
+    auto df = std::filesystem::temp_directory_path() / "tch-p1-dag-f";
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+    auto text = phase1_dag_toml(d1, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    auto M1 = start(NodeConfig::from_toml(phase1_dag_toml(d1, seq, prover, faucet, fed, ghex, 1)));
+    auto c2 = NodeConfig::from_toml(phase1_dag_toml(d2, seq, prover, faucet, fed, ghex, 1));
+    auto cf = NodeConfig::from_toml(phase1_dag_toml(df, seq, prover, faucet, fed, ghex, 1));
+    cf.mode = "follower";
+    cf.keys = {};
+    auto M2 = start(c2);
+    auto F = start(cf);
+    l2_call(M1.rpc_url(), "tachyoncoin_generate", {{"blocks", 3}});
+    for (uint64_t h = 1; h <= 3; ++h) ASSERT_EQ(F.testing_accept(phase1_block_at(M1, h)), "extended");
+    l2_call(M2.rpc_url(), "tachyoncoin_generate", {{"blocks", 5}});
+    ASSERT_GE(M2.tip().height, 5u);
+    for (uint64_t h = 1; h <= M2.tip().height; ++h) F.testing_accept(phase1_block_at(M2, h));
+    EXPECT_EQ(F.tip().hash(), M2.tip().hash());
+    EXPECT_EQ(F.state().root(), M2.state().root());
+    EXPECT_GT(F.undo_reorgs_count(), 0u);
+    EXPECT_EQ(F.fallback_replay_reorgs_count(), 0u);
+    M1.stop();
+    M2.stop();
+    F.stop();
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+}
+
+TEST(Phase1, PersistentGossipAndCompactBlocks) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto da = std::filesystem::temp_directory_path() / "tch-p1-p2p-a";
+    auto db = std::filesystem::temp_directory_path() / "tch-p1-p2p-b";
+    auto dc = std::filesystem::temp_directory_path() / "tch-p1-p2p-c";
+    std::filesystem::remove_all(da);
+    std::filesystem::remove_all(db);
+    std::filesystem::remove_all(dc);
+    auto ac = fork_leader(seq, prover, da.string(), 3);
+    ac.p2p_enabled = true;
+    ac.p2p_listen = "127.0.0.1:0";
+    auto A = start(ac);
+    for (int h = 1; h <= 3; ++h) A.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
+    auto bc = fork_leader(seq, prover, db.string(), 3);
+    bc.p2p_enabled = true;
+    bc.p2p_listen = "127.0.0.1:0";
+    bc.mode = "follower";
+    bc.keys = {};
+    bc.connect_peers = {A.p2p_bound()};
+    auto B = start(bc);
+    ASSERT_TRUE(phase1_wait([&] { return B.head().height >= 3 && B.tip().hash() == A.tip().hash(); }, 8000)) << B.head().height;
+    auto peers = l2_call(B.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+    ASSERT_GE(peers["count"].get<uint64_t>(), 1u);
+    EXPECT_EQ(peers["peers"][0]["ready"], true);
+    EXPECT_EQ(peers["peers"][0]["version"], 3);
+
+    auto head = l2_call(A.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    const std::string cid = head["chain_id"].get<std::string>();
+    auto tx = Transaction::transfer(seq.public_key, bob.public_key, 1500, 1000000, 0, cid);
+    tx.sign(seq);
+    A.admit(tx);
+    B.admit(tx);
+    ASSERT_TRUE(phase1_wait([&] { return phase1_tx_status(B, tx.hash())["state"] == "mempool"; }, 5000));
+
+    A.testing_force_mine(kMainnetGenesisTimeMs + 4 * 600000);
+    ASSERT_TRUE(phase1_wait([&] { return B.tip().hash() == A.tip().hash(); }, 8000)) << B.head().height;
+    auto hit = l2_call(B.rpc_url(), "tachyoncoin_getP2pStats", nlohmann::json::object());
+    EXPECT_GE(hit["persistent_peers"].get<uint64_t>(), 1u);
+    EXPECT_GE(hit["compact_blocks_received"].get<uint64_t>(), 1u);
+    EXPECT_GE(hit["mempool_hit_count"].get<uint64_t>(), 1u);
+    EXPECT_EQ(hit["missing_tx_recoveries"].get<uint64_t>(), 0u);
+
+    auto cc = fork_leader(seq, prover, dc.string(), 3);
+    cc.p2p_enabled = true;
+    cc.p2p_listen = "127.0.0.1:0";
+    cc.mode = "follower";
+    cc.keys = {};
+    cc.connect_peers = {A.p2p_bound()};
+    auto C = start(cc);
+    ASSERT_TRUE(phase1_wait([&] { return C.head().height >= 4; }, 8000));
+    C.testing_ignore_peer_txs(true);
+    auto tx2 = Transaction::transfer(seq.public_key, bob.public_key, 1600, 1000000, 1, cid);
+    tx2.sign(seq);
+    A.admit(tx2);
+    A.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000);
+    ASSERT_TRUE(phase1_wait([&] { return C.tip().hash() == A.tip().hash(); }, 8000)) << C.head().height;
+    auto miss = l2_call(C.rpc_url(), "tachyoncoin_getP2pStats", nlohmann::json::object());
+    EXPECT_GE(miss["compact_blocks_received"].get<uint64_t>(), 1u);
+    EXPECT_GE(miss["missing_tx_recoveries"].get<uint64_t>(), 1u);
+
+    A.stop();
+    B.stop();
+    C.stop();
+    std::filesystem::remove_all(da);
+    std::filesystem::remove_all(db);
+    std::filesystem::remove_all(dc);
 }
 

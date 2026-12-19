@@ -1264,6 +1264,13 @@ void ShieldedTree::append(uint64_t commitment) {
     ++next_index_;
     rebuild();
 }
+void ShieldedTree::restore(std::vector<uint64_t> leaves) {
+    if (leaves.size() > (1u << kShieldedTreeDepth)) throw Error("shielded tree is full");
+    leaves_ = std::move(leaves);
+    for (auto& leaf : leaves_) leaf = goldilocks_reduce(leaf);
+    next_index_ = leaves_.size();
+    rebuild();
+}
 void ShieldedTree::rebuild() {
     levels_.assign(kShieldedTreeDepth + 1, {});
     uint32_t width = 1u << kShieldedTreeDepth;

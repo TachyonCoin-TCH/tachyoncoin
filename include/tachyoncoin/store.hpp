@@ -22,6 +22,13 @@ public:
     void put_mempool(const Hash& hash, const std::vector<uint8_t>& bytes);
     void delete_mempool(const Hash& hash);
     std::vector<std::vector<uint8_t>> mempool() const;
+    void put_dag_block(const Hash& hash, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_dag_block(const Hash& hash) const;
+    std::vector<std::pair<Hash, std::vector<uint8_t>>> dag_blocks() const;
+    void put_ghostdag(const Hash& hash, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_ghostdag(const Hash& hash) const;
+    void put_dag_tips(const std::vector<Hash>& tips);
+    std::vector<Hash> dag_tips() const;
 
 private:
     struct Impl;

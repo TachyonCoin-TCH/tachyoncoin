@@ -197,7 +197,12 @@ ExecResult execute_sequential(const State& state, const std::vector<Transaction>
 
 State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
                      const EmissionParams& emission);
+State apply_coinbase_subsidy(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t subsidy,
+                             uint64_t max_supply);
 uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, const EmissionParams& emission);
+// Apply one transaction; returns false and leaves state unchanged on conflict.
+bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_id, uint64_t min_fee,
+                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active);
 
 struct PreparedBlock {
     std::vector<Transaction> txs;

@@ -14,10 +14,12 @@ inline constexpr uint64_t kRandomXActivationHeight = 14700;
 inline constexpr uint64_t kRandomXNever = ~uint64_t{0};
 inline constexpr uint64_t kRandomXEpochBlocks = 2048;
 inline constexpr uint64_t kRandomXSeedLag = 64;
-// ~20 KH/s RandomX at a 600 s spacing. Recalibrated at the fork so SHA-256
-// difficulty (~1.55 GH/s) cannot stall CPU RandomX blocks.
-inline constexpr uint32_t kRandomXMainnetStartBits = 0x1e0165e9;
-inline constexpr uint32_t kRandomXMainnetPowLimitBits = 0x1e0ffff0;
+// Calibrated for 1-second BlockDAG RandomX blocks on CPU miners: after the
+// 600x BlockDAG target easing at block 14700, 0x1f035555 yields 0x2007cfff
+// (~32.8 expected RandomX hashes, ~1.6 s on a 20 H/s light-mode CPU), with a
+// 16-hash floor (0x200fffff) so LWMA can always adjust cleanly.
+inline constexpr uint32_t kRandomXMainnetStartBits = 0x1f035555;
+inline constexpr uint32_t kRandomXMainnetPowLimitBits = 0x200fffff;
 
 enum class RandomXMode { Light, Fast };
 

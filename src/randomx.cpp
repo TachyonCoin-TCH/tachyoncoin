@@ -3,6 +3,7 @@
 
 #include "randomx.h"
 
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -137,9 +138,14 @@ std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t b
     if (n < kHeaderLen) return std::nullopt;
     Hash target = compact_to_target(bits);
     uint64_t pending = 0;
-    // RandomX is memory-hard; a 4e6 nonce window matches the SHA-256 miner and is
-    // ample once difficulty is recalibrated for CPU hash rates.
-    for (uint32_t nonce = 0; nonce < 4'000'000u; ++nonce) {
+    // Bounded RandomX attempt budget per call so miners and RPC callers never stall
+    // for hours on a single header: try at least 64 nonces, cap at 16,384 nonces or
+    // ~5 seconds of wall time.
+    constexpr uint32_t kMinAttempts = 64u;
+    constexpr uint32_t kMaxAttempts = 16'384u;
+    constexpr int64_t kMaxSearchMs = 5000;
+    const auto started = std::chrono::steady_clock::now();
+    for (uint32_t nonce = 0; nonce < kMaxAttempts; ++nonce) {
         header[kNonceOffset] = static_cast<uint8_t>(nonce);
         header[kNonceOffset + 1] = static_cast<uint8_t>(nonce >> 8);
         header[kNonceOffset + 2] = static_cast<uint8_t>(nonce >> 16);
@@ -153,6 +159,12 @@ std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t b
         if (pending >= 8) {
             hashes_tried_add(pending);
             pending = 0;
+            if (nonce + 1 >= kMinAttempts) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - started)
+                                            .count();
+                if (elapsed_ms >= kMaxSearchMs) break;
+            }
         }
     }
     hashes_tried_add(pending);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tachyoncoin/stark.hpp"
 #include "tachyoncoin/types.hpp"
 
 #include <map>
@@ -11,6 +12,8 @@ inline const Pubkey kSystemDepositsKey = {0x54, 0x41, 0x43, 0x48, 0x01, 0, 0, 0,
                                            0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 inline const Pubkey kSystemDefiKey = {0x54, 0x41, 0x43, 0x48, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                       0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+inline const Pubkey kSystemStarkKey = {0x54, 0x41, 0x43, 0x48, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                       0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 enum class CovenantKind : uint8_t { Inherit = 1, Clawback = 2, Multisig = 3, Htlc = 4 };
 const char* covenant_kind_str(CovenantKind k);
@@ -88,6 +91,19 @@ struct DexSwapQuote {
     uint64_t price_impact_bps = 0;
 };
 
+struct RollupInstance {
+    Id20 id{};
+    Pubkey operator_pk{};
+    Hash state_root{};
+    Hash vk{};
+    Hash da_commitment{};
+    uint64_t authority = 0;
+    uint64_t escrow = 0;
+    uint64_t batches = 0;
+    uint64_t last_tx_count = 0;
+    uint64_t created_height = 0;
+};
+
 struct Account {
     uint64_t balance = 0;
     uint64_t xsat = 0;
@@ -111,6 +127,7 @@ Hash account_leaf(const Pubkey& addr, uint64_t balance, uint64_t xsat, uint64_t 
 Hash deposits_leaf(const std::set<Hash>& deposits, uint64_t tch_minted);
 struct State;
 Hash defi_leaf(const State& state);
+Hash stark_leaf(const State& state);
 
 struct State {
     std::map<Pubkey, Account> accounts;
@@ -122,10 +139,17 @@ struct State {
     std::map<std::pair<Id20, Pubkey>, uint64_t> token_balances;
     std::map<Id20, DexPool> dex_pools;
     std::map<std::pair<Id20, Pubkey>, uint64_t> lp_balances;
+    std::map<Id20, RollupInstance> rollups;
+    ShieldedTree shielded_tree;
+    std::set<uint64_t> shielded_roots;
+    std::set<uint64_t> shielded_nullifiers;
+    uint64_t shielded_escrow = 0;
 
     static State apply_genesis(const std::vector<std::pair<Pubkey, uint64_t>>& allocations);
     Account account(const Pubkey& addr) const;
     bool has_defi_state() const;
+    bool has_stark_state() const;
+    uint64_t rollup_escrow_total() const;
     uint64_t token_balance(const Id20& token_ca, const Pubkey& owner) const;
     uint64_t lp_balance(const Id20& pool_id, const Pubkey& owner) const;
     DexSwapQuote quote_dex_swap(const Id20& token_ca, uint8_t direction, uint64_t amount_in) const;
@@ -148,7 +172,7 @@ struct BatchPolicy {
 };
 bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const BatchPolicy& policy);
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true);
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;
@@ -156,7 +180,7 @@ struct Schedule {
     std::vector<Transaction> deferred;
 };
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active = true, bool defi_active = true);
+                  const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
 
 struct ExecResult {
     State state;
@@ -164,12 +188,12 @@ struct ExecResult {
 };
 ExecResult execute(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
                    uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true,
-                   uint64_t block_height = 0);
+                   uint64_t block_height = 0, bool stark_active = true);
 // Apply `txs` one at a time, in the order given. Used to check that the
 // parallel wave executor reaches the same state.
 ExecResult execute_sequential(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
                               uint64_t min_fee, const Pubkey& federation, bool pq_active = true,
-                              bool defi_active = true, uint64_t block_height = 0);
+                              bool defi_active = true, uint64_t block_height = 0, bool stark_active = true);
 
 State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
                      const EmissionParams& emission);
@@ -185,6 +209,6 @@ struct PreparedBlock {
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true,
                             bool defi_active = true, uint64_t block_height = 0, uint64_t max_weight = 0,
-                            bool fee_rate_order = false);
+                            bool fee_rate_order = false, bool stark_active = true);
 
 }  // namespace tachyoncoin

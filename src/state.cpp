@@ -238,7 +238,7 @@ const char* covenant_kind_str(CovenantKind k) {
 namespace {
 
 bool is_system_key(const Pubkey& k) {
-    return k == kSystemDepositsKey || k == kSystemDefiKey;
+    return k == kSystemDepositsKey || k == kSystemDefiKey || k == kSystemStarkKey;
 }
 
 bool valid_token_name(std::string_view s) {
@@ -1102,11 +1102,42 @@ Hash defi_leaf(const State& state) {
     return sha256(leaf, sizeof(leaf));
 }
 
+Hash stark_leaf(const State& state) {
+    std::vector<uint8_t> buf{'T', 'A', 'C', 'H', '.', 's', 't', 'a', 'r', 'k', 's', 't', '.', 'v', '1'};
+    append_u64(buf, state.shielded_escrow);
+    append_u64(buf, state.shielded_tree.root());
+    append_u64(buf, state.shielded_tree.next_index());
+    append_u64(buf, state.rollups.size());
+    for (const auto& [id, r] : state.rollups) {
+        buf.insert(buf.end(), id.begin(), id.end());
+        buf.insert(buf.end(), r.operator_pk.begin(), r.operator_pk.end());
+        buf.insert(buf.end(), r.state_root.begin(), r.state_root.end());
+        buf.insert(buf.end(), r.vk.begin(), r.vk.end());
+        buf.insert(buf.end(), r.da_commitment.begin(), r.da_commitment.end());
+        append_u64(buf, r.authority);
+        append_u64(buf, r.escrow);
+        append_u64(buf, r.batches);
+        append_u64(buf, r.last_tx_count);
+        append_u64(buf, r.created_height);
+    }
+    append_u64(buf, state.shielded_nullifiers.size());
+    for (uint64_t n : state.shielded_nullifiers) append_u64(buf, n);
+    append_u64(buf, state.shielded_roots.size());
+    for (uint64_t r : state.shielded_roots) append_u64(buf, r);
+    for (uint64_t leaf : state.shielded_tree.leaves()) append_u64(buf, leaf);
+    Hash inner = sha256(buf);
+    uint8_t leaf[15 + 32 + 32];
+    std::memcpy(leaf, "TACH.sysleaf.v1", 15);
+    std::memcpy(leaf + 15, kSystemStarkKey.data(), 32);
+    std::memcpy(leaf + 47, inner.data(), 32);
+    return sha256(leaf, sizeof(leaf));
+}
+
 bool MerkleProof::verify() const {
     // The synthetic deposits key is not an account. Its leaf is the deposit
     // commitment already stored in `leaf`; the sibling path binds that leaf
     // to the root. An empty user account is the default empty leaf.
-    Hash expected = (address == kSystemDepositsKey || address == kSystemDefiKey) ? leaf
+    Hash expected = (address == kSystemDepositsKey || address == kSystemDefiKey || address == kSystemStarkKey) ? leaf
                     : (balance == 0 && xsat == 0 && nonce == 0) ? defaults()[kDepth]
                                                                : account_leaf(address, balance, xsat, nonce);
     if (leaf != expected) return false;
@@ -1135,6 +1166,18 @@ bool State::has_defi_state() const {
     return tch_burned != 0 || !covenants.empty() || !tokens.empty() || !token_balances.empty() ||
            !dex_pools.empty() || !lp_balances.empty();
 }
+bool State::has_stark_state() const {
+    return !rollups.empty() || shielded_escrow != 0 || shielded_tree.next_index() != 0 || !shielded_nullifiers.empty();
+}
+uint64_t State::rollup_escrow_total() const {
+    uint64_t sum = 0;
+    for (const auto& [id, r] : rollups) {
+        (void)id;
+        if (sum > UINT64_MAX - r.escrow) throw Error("rollup escrow overflow");
+        sum += r.escrow;
+    }
+    return sum;
+}
 uint64_t State::token_balance(const Id20& token_ca, const Pubkey& owner) const {
     auto it = token_balances.find({token_ca, owner});
     return it == token_balances.end() ? 0 : it->second;
@@ -1159,6 +1202,9 @@ std::map<Pubkey, Hash> State::leaves() const {
     leaves.emplace(kSystemDepositsKey, deposits_leaf(deposits, tch_minted));
     if (has_defi_state()) {
         leaves.emplace(kSystemDefiKey, defi_leaf(*this));
+    }
+    if (has_stark_state()) {
+        leaves.emplace(kSystemStarkKey, stark_leaf(*this));
     }
     return leaves;
 }
@@ -1205,11 +1251,212 @@ bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const Batch
     return blocks >= policy.max_blocks || txs >= policy.max_txs || elapsed_ms >= policy.max_interval_ms;
 }
 
+void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_height) {
+    Hash tx_hash = tx.hash();
+    auto fail = [&](const std::string& reason) {
+        throw Error("transaction " + hex_encode(tx_hash) + " rejected: " + reason);
+    };
+    Account sender = state.account(tx.sender);
+    if (sender.nonce != tx.nonce) fail("bad nonce: have " + std::to_string(sender.nonce) + ", tx " + std::to_string(tx.nonce));
+    if (sender.balance < tx.fee) fail("insufficient TCH for the fee");
+    Reader r(tx.stark_data);
+    auto debit_fee = [&]() {
+        sender.balance -= tx.fee;
+        sender.nonce += 1;
+    };
+    auto save_sender = [&]() {
+        if (sender.empty()) state.accounts.erase(tx.sender);
+        else state.accounts[tx.sender] = sender;
+    };
+    auto read_proof = [&]() {
+        uint32_t n = r.u32();
+        if (n > kMaxStarkProofBytes) fail("stark proof too large");
+        return r.bytes(n);
+    };
+    auto verify_or_fail = [&](AirKind air, const std::vector<uint64_t>& pub, const std::vector<uint8_t>& proof) {
+        std::string err;
+        if (!stark_verify(air, pub, proof, &err)) fail(err.empty() ? "stark proof rejected" : err);
+    };
+
+    switch (tx.stark_op) {
+        case StarkOp::RollupRegister: {
+            Hash root = r.arr32();
+            uint64_t authority = r.u64();
+            if (!r.done()) fail("trailing register bytes");
+            Id20 id = derive_id20("TACH.rollup.v1", tx_hash.data(), tx_hash.size());
+            if (state.rollups.count(id)) fail("rollup id already exists");
+            debit_fee();
+            save_sender();
+            RollupInstance inst;
+            inst.id = id;
+            inst.operator_pk = tx.sender;
+            inst.state_root = root;
+            inst.vk = stark_vk_commitment(AirKind::RollupBatch);
+            inst.authority = goldilocks_reduce(authority);
+            inst.created_height = block_height;
+            state.rollups.emplace(id, inst);
+            break;
+        }
+        case StarkOp::RollupBatch: {
+            Id20 id = r.arr20();
+            Hash old_root = r.arr32();
+            Hash new_root = r.arr32();
+            Hash da = r.arr32();
+            uint64_t tx_count = r.u64();
+            auto proof = read_proof();
+            if (!r.done()) fail("trailing batch bytes");
+            auto it = state.rollups.find(id);
+            if (it == state.rollups.end()) fail("rollup not found");
+            if (it->second.operator_pk != tx.sender) fail("only the rollup operator can submit a batch");
+            if (it->second.state_root != old_root) fail("rollup old root mismatch");
+            auto pub = rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root), hash_to_field(da), tx_count);
+            verify_or_fail(AirKind::RollupBatch, pub, proof);
+            debit_fee();
+            save_sender();
+            it->second.state_root = new_root;
+            it->second.da_commitment = da;
+            it->second.last_tx_count = tx_count;
+            it->second.batches += 1;
+            break;
+        }
+        case StarkOp::RollupDeposit: {
+            Id20 id = r.arr20();
+            uint64_t amount = r.u64();
+            if (!r.done()) fail("trailing deposit bytes");
+            if (amount == 0) fail("deposit amount is zero");
+            auto it = state.rollups.find(id);
+            if (it == state.rollups.end()) fail("rollup not found");
+            if (amount > UINT64_MAX - tx.fee) fail("balance overflow");
+            if (sender.balance < amount + tx.fee) fail("insufficient TCH balance");
+            if (it->second.escrow > UINT64_MAX - amount) fail("rollup escrow overflow");
+            sender.balance -= amount;
+            debit_fee();
+            save_sender();
+            it->second.escrow += amount;
+            break;
+        }
+        case StarkOp::RollupWithdraw: {
+            Id20 id = r.arr20();
+            uint64_t amount = r.u64();
+            auto proof = read_proof();
+            if (!r.done()) fail("trailing withdraw bytes");
+            if (amount == 0) fail("withdraw amount is zero");
+            auto it = state.rollups.find(id);
+            if (it == state.rollups.end()) fail("rollup not found");
+            if (it->second.escrow < amount) fail("withdraw exceeds rollup escrow");
+            auto pub = rollup_withdraw_public_inputs(hash_to_field(it->second.state_root), hash_to_field(tx.receiver),
+                                                     amount, it->second.authority);
+            verify_or_fail(AirKind::RollupWithdraw, pub, proof);
+            debit_fee();
+            it->second.escrow -= amount;
+            if (tx.receiver == tx.sender) {
+                if (sender.balance > UINT64_MAX - amount) fail("balance overflow");
+                sender.balance += amount;
+                save_sender();
+            } else {
+                save_sender();
+                Account recv = state.account(tx.receiver);
+                if (recv.balance > UINT64_MAX - amount) fail("balance overflow");
+                recv.balance += amount;
+                state.accounts[tx.receiver] = recv;
+            }
+            break;
+        }
+        case StarkOp::Shield: {
+            uint64_t amount = r.u64();
+            uint64_t commitment = r.u64();
+            if (!r.done()) fail("trailing shield bytes");
+            if (amount == 0) fail("shield amount is zero");
+            if (commitment >= kGoldilocksModulus) fail("non-canonical note commitment");
+            if (amount > UINT64_MAX - tx.fee) fail("balance overflow");
+            if (sender.balance < amount + tx.fee) fail("insufficient TCH balance");
+            if (state.shielded_escrow > UINT64_MAX - amount) fail("shielded escrow overflow");
+            sender.balance -= amount;
+            debit_fee();
+            save_sender();
+            if (state.shielded_roots.empty()) state.shielded_roots.insert(state.shielded_tree.root());
+            state.shielded_tree.append(commitment);
+            state.shielded_roots.insert(state.shielded_tree.root());
+            state.shielded_escrow += amount;
+            break;
+        }
+        case StarkOp::ShieldedTransfer: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t c0 = r.u64();
+            uint64_t c1 = r.u64();
+            auto proof = read_proof();
+            if (!r.done()) fail("trailing transfer bytes");
+            if (!state.shielded_roots.count(root)) fail("unknown shielded commitment root");
+            if (state.shielded_nullifiers.count(nul)) fail("shielded nullifier already spent");
+            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0);
+            verify_or_fail(AirKind::ShieldedSpend, pub, proof);
+            debit_fee();
+            save_sender();
+            state.shielded_nullifiers.insert(nul);
+            state.shielded_tree.append(c0);
+            state.shielded_roots.insert(state.shielded_tree.root());
+            state.shielded_tree.append(c1);
+            state.shielded_roots.insert(state.shielded_tree.root());
+            break;
+        }
+        case StarkOp::Unshield: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t amount = r.u64();
+            auto proof = read_proof();
+            if (!r.done()) fail("trailing unshield bytes");
+            if (amount == 0) fail("unshield amount is zero");
+            if (!state.shielded_roots.count(root)) fail("unknown shielded commitment root");
+            if (state.shielded_nullifiers.count(nul)) fail("shielded nullifier already spent");
+            if (state.shielded_escrow < amount) fail("unshield exceeds shielded escrow");
+            // Dummy output commitments are bound by the proof; public withdraw amount is the unshield credit.
+            uint64_t c0 = 0, c1 = 0;
+            // The proof public inputs include the two output commitments chosen by the spender.
+            // They are the first 16 bytes after the fixed prefix? Stored in the proof itself.
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            if (parsed.public_inputs.size() != 6) fail("unshield proof public inputs");
+            if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) fail("unshield public input mismatch");
+            if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
+                fail("unshield amount mismatch");
+            c0 = parsed.public_inputs[2];
+            c1 = parsed.public_inputs[3];
+            verify_or_fail(AirKind::ShieldedSpend, parsed.public_inputs, proof);
+            debit_fee();
+            state.shielded_nullifiers.insert(nul);
+            state.shielded_escrow -= amount;
+            if (c0 != 0) {
+                state.shielded_tree.append(c0);
+                state.shielded_roots.insert(state.shielded_tree.root());
+            }
+            if (c1 != 0) {
+                state.shielded_tree.append(c1);
+                state.shielded_roots.insert(state.shielded_tree.root());
+            }
+            if (tx.receiver == tx.sender) {
+                if (sender.balance > UINT64_MAX - amount) fail("balance overflow");
+                sender.balance += amount;
+                save_sender();
+            } else {
+                save_sender();
+                Account recv = state.account(tx.receiver);
+                if (recv.balance > UINT64_MAX - amount) fail("balance overflow");
+                recv.balance += amount;
+                state.accounts[tx.receiver] = recv;
+            }
+            break;
+        }
+        default:
+            fail("unknown stark op");
+    }
+}
+
 void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
-                  bool pq_active, bool defi_active) {
+                  bool pq_active, bool defi_active, bool stark_active) {
     if (tx.chain_id != chain_id) throw Error("wrong chain");
     if (!pq_active && tx.is_pq()) throw Error("post-quantum transactions are not active yet");
     if (!defi_active && tx.is_defi()) throw Error("native covenants, tokens, and DEX are not active yet");
+    if (!stark_active && tx.is_stark()) throw Error("phase 3 stark transactions are not active yet");
     if (is_system_key(tx.sender) || is_system_key(tx.receiver)) throw Error("system key is not an account");
     try {
         tx.verify_signature();
@@ -1242,18 +1489,22 @@ void static_check(const Transaction& tx, const std::string& chain_id, uint64_t m
     } else if (tx.kind == TxKind::Defi) {
         if (tx.fee < min_fee) throw Error("fee below minimum");
         static_check_defi_payload(tx);
+    } else if (tx.kind == TxKind::Stark) {
+        if (tx.fee < min_fee) throw Error("fee below minimum");
+        if (!is_valid_stark_op(static_cast<uint8_t>(tx.stark_op))) throw Error("unknown stark op");
+        if (tx.stark_data.size() > kMaxStarkDataBytes) throw Error("stark payload too large");
     } else {
         throw Error("unknown tx kind");
     }
 }
 
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active, bool defi_active) {
+                  const Pubkey& federation, bool pq_active, bool defi_active, bool stark_active) {
     Schedule out;
     std::vector<Transaction> pending;
     for (auto& tx : txs) {
         try {
-            static_check(tx, chain_id, min_fee, federation, pq_active, defi_active);
+            static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
             pending.push_back(std::move(tx));
         } catch (const Error& e) {
             out.rejected.emplace_back(std::move(tx), e.what());
@@ -1291,7 +1542,8 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
             auto& tx = remaining[i];
             uint64_t expect = projected.count(tx.sender) ? projected[tx.sender] : state.account(tx.sender).nonce;
             bool free = !wave_has_defi;
-            if (tx.is_defi() && !wave.empty()) free = false;
+            if ((tx.is_defi() || tx.is_stark()) && !wave.empty()) free = false;
+            if (wave_has_defi) free = false;
             if (free) {
                 for (const auto& a : tx.locks) {
                     if (locked.count(a)) free = false;
@@ -1300,7 +1552,7 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
             if (tx.nonce == expect && free) {
                 locked.insert(tx.locks.begin(), tx.locks.end());
                 projected[tx.sender] = tx.nonce + 1;
-                if (tx.is_defi()) wave_has_defi = true;
+                if (tx.is_defi() || tx.is_stark()) wave_has_defi = true;
                 wave.push_back(std::move(tx));
             } else {
                 later.push_back(std::move(tx));
@@ -1320,8 +1572,8 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
 
 ExecResult execute(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
                    uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
-                   uint64_t block_height) {
-    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active, defi_active);
+                   uint64_t block_height, bool stark_active) {
+    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
     if (!sched.rejected.empty() || !sched.deferred.empty()) throw Error("block is not in canonical schedule order");
     std::vector<Transaction> flat;
     for (const auto& wave : sched.waves) flat.insert(flat.end(), wave.begin(), wave.end());
@@ -1333,6 +1585,10 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
     for (const auto& wave : sched.waves) {
         if (wave.size() == 1 && wave[0].is_defi()) {
             apply_defi_inplace(state, wave[0], block_height);
+            continue;
+        }
+        if (wave.size() == 1 && wave[0].is_stark()) {
+            apply_stark_inplace(state, wave[0], block_height);
             continue;
         }
         std::vector<Update> updates;
@@ -1372,13 +1628,18 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
 
 ExecResult execute_sequential(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
                               uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
-                              uint64_t block_height) {
+                              uint64_t block_height, bool stark_active) {
     State state = input;
     uint32_t applied = 0;
     for (const auto& tx : txs) {
-        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active);
+        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
         if (tx.is_defi()) {
             apply_defi_inplace(state, tx, block_height);
+            ++applied;
+            continue;
+        }
+        if (tx.is_stark()) {
+            apply_stark_inplace(state, tx, block_height);
             ++applied;
             continue;
         }
@@ -1422,14 +1683,15 @@ uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, co
 
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active,
-                            bool defi_active, uint64_t block_height, uint64_t max_weight, bool fee_rate_order) {
+                            bool defi_active, uint64_t block_height, uint64_t max_weight, bool fee_rate_order,
+                            bool stark_active) {
     PreparedBlock prepared;
     if (fee_rate_order) {
         const uint64_t weight_cap = max_weight == 0 ? kMaxBlockWeight : max_weight;
         pool = select_fee_rate_txs(state, std::move(pool), max_txs, weight_cap);
     }
     while (true) {
-        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active);
+        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
         for (auto& [tx, reason] : sched.rejected) prepared.rejected.emplace_back(tx.hash(), reason);
         std::vector<Transaction> flat;
         uint64_t used_weight = 0;
@@ -1446,7 +1708,8 @@ PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, c
             if (flat.size() == max_txs) break;
         }
         try {
-            auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active, defi_active, block_height);
+            auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active, defi_active, block_height,
+                                stark_active);
             std::set<Hash> included;
             for (const auto& tx : flat) included.insert(tx.hash());
             for (auto& tx : sched.deferred)

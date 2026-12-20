@@ -342,8 +342,241 @@ public:
         if (block.coinbase != coinbase || st.root() != block.state_root) throw Error("genesis coinbase or root mismatch");
     }
 
+    bool stored_block_matches(uint64_t height, const Hash& expect) const {
+        auto raw = store.get_block(height);
+        if (!raw) return false;
+        try {
+            return Block::from_bytes(*raw).hash() == expect;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // Persist every selected-chain height that is new or was rewritten by a DAG
+    // extension/reorg. commit_block() of the tip alone leaves holes when the
+    // virtual tip jumps more than one height, and leaves stale bodies when a
+    // reorg switches branches above the fork point.
+    void persist_selected_chain_index(const std::vector<Hash>& drop_mempool = {}) {
+        if (blocks.empty()) return;
+        const uint64_t new_tip = tip().height;
+        auto stored_tip = store.tip();
+        const uint64_t old_tip = stored_tip.value_or(0);
+
+        auto matches = [&](uint64_t h) {
+            auto it = blocks.find(h);
+            if (it == blocks.end()) return false;
+            return stored_block_matches(h, it->second.hash());
+        };
+
+        uint64_t start = 0;
+        if (matches(0)) {
+            uint64_t h = stored_tip ? std::min(old_tip, new_tip) : 0;
+            while (h > 0 && !matches(h)) --h;
+            start = matches(h) ? h + 1 : 0;
+        }
+
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> puts;
+        for (uint64_t h = start; h <= new_tip; ++h) {
+            auto it = blocks.find(h);
+            if (it == blocks.end()) throw Error("selected chain is missing a block");
+            if (!matches(h)) puts.emplace_back(h, it->second.to_bytes());
+        }
+        std::vector<uint64_t> deletes;
+        if (stored_tip && old_tip > new_tip) {
+            for (uint64_t h = new_tip + 1; h <= old_tip; ++h) deletes.push_back(h);
+        }
+        if (puts.empty() && deletes.empty() && stored_tip && old_tip == new_tip && drop_mempool.empty()) return;
+        store.commit_chain_index(new_tip, puts, deletes, drop_mempool);
+    }
+
+    // Rebuild b:<height> from stored DAG bodies when the height index has holes
+    // or stale selected-chain entries. Clean databases skip reconstruction.
+    void repair_selected_chain_height_index(const Block& genesis) {
+        auto stored_tip = store.tip();
+        if (!stored_tip) return;
+        auto genesis_bytes = store.get_block(0);
+        if (!genesis_bytes) throw Error("missing block in the database");
+        Block stored_genesis = Block::from_bytes(*genesis_bytes);
+        if (stored_genesis.hash() != genesis.hash()) throw Error("database genesis does not match this config");
+
+        bool missing = false;
+        bool inconsistent = false;
+        for (uint64_t h = 1; h <= *stored_tip; ++h) {
+            auto raw = store.get_block(h);
+            if (!raw) {
+                missing = true;
+                break;
+            }
+            try {
+                Block loaded = Block::from_bytes(*raw);
+                if (loaded.height != h) inconsistent = true;
+            } catch (...) {
+                inconsistent = true;
+            }
+        }
+        if (!missing && !inconsistent) return;
+
+        std::map<Hash, Block> dag;
+        dag[stored_genesis.hash()] = stored_genesis;
+        auto ingest = [&](const std::vector<uint8_t>& bytes) {
+            try {
+                Block b = Block::from_bytes(bytes);
+                dag[b.hash()] = std::move(b);
+            } catch (...) {
+            }
+        };
+        for (uint64_t h = 1; h <= *stored_tip; ++h) {
+            if (auto raw = store.get_block(h)) ingest(*raw);
+        }
+        for (const auto& [hash, bytes] : store.dag_blocks()) {
+            (void)hash;
+            ingest(bytes);
+        }
+
+        auto parents_of = [](const Block& block) {
+            if (!block.parent_hashes.empty()) return block.parent_hashes;
+            if (block.parent != Hash{}) return std::vector<Hash>{block.parent};
+            return std::vector<Hash>{};
+        };
+
+        std::map<Hash, GhostdagData> gd;
+        GhostdagData genesis_gd;
+        genesis_gd.blue_score = 0;
+        genesis_gd.blue_work = Hash{};
+        genesis_gd.is_blue = true;
+        gd[stored_genesis.hash()] = genesis_gd;
+
+        DagView view;
+        view.block = [&](const Hash& h) -> std::optional<DagBlockRef> {
+            auto it = dag.find(h);
+            if (it == dag.end()) return std::nullopt;
+            DagBlockRef ref;
+            ref.hash = h;
+            ref.bits = it->second.bits;
+            ref.timestamp_ms = it->second.timestamp_ms;
+            ref.height = it->second.height;
+            ref.parents = parents_of(it->second);
+            return ref;
+        };
+        view.ghostdag = [&](const Hash& h) -> std::optional<GhostdagData> {
+            auto it = gd.find(h);
+            if (it == gd.end()) return std::nullopt;
+            return it->second;
+        };
+
+        std::set<Hash> pending;
+        for (const auto& [hash, block] : dag) {
+            (void)block;
+            if (hash != stored_genesis.hash()) pending.insert(hash);
+        }
+        bool progress = true;
+        while (progress && !pending.empty()) {
+            progress = false;
+            for (auto it = pending.begin(); it != pending.end();) {
+                const Block& block = dag.at(*it);
+                auto parents = parents_of(block);
+                bool ready = !parents.empty();
+                for (const auto& p : parents) {
+                    if (!dag.count(p) || !gd.count(p)) ready = false;
+                }
+                if (!ready) {
+                    ++it;
+                    continue;
+                }
+                Hash hash = *it;
+                bool loaded_record = false;
+                if (auto raw = store.get_ghostdag(hash)) {
+                    try {
+                        GhostdagData rec = GhostdagData::from_bytes(*raw);
+                        bool parent_ok = rec.selected_parent == Hash{};
+                        for (const auto& p : parents)
+                            if (p == rec.selected_parent) parent_ok = true;
+                        if (parent_ok) {
+                            gd[hash] = std::move(rec);
+                            loaded_record = true;
+                        }
+                    } catch (...) {
+                    }
+                }
+                if (!loaded_record) {
+                    try {
+                        gd[hash] = ghostdag_run(view, parents, cfg.consensus.ghostdag_k);
+                    } catch (...) {
+                        ++it;
+                        continue;
+                    }
+                }
+                it = pending.erase(it);
+                progress = true;
+            }
+        }
+
+        std::set<Hash> tips;
+        for (const auto& t : store.dag_tips())
+            if (dag.count(t) && gd.count(t)) tips.insert(t);
+        if (tips.empty()) {
+            std::set<Hash> referenced;
+            for (const auto& [hash, block] : dag) {
+                (void)hash;
+                for (const auto& p : parents_of(block)) referenced.insert(p);
+            }
+            for (const auto& [hash, block] : dag) {
+                (void)block;
+                if (!referenced.count(hash) && gd.count(hash)) tips.insert(hash);
+            }
+        }
+        if (tips.empty()) throw Error("missing block in the database");
+
+        Hash best{};
+        Hash best_work{};
+        bool have = false;
+        for (const auto& t : tips) {
+            Hash w = gd[t].blue_work;
+            w = add_work(w, block_work(dag[t].bits));
+            if (!have || w > best_work || (w == best_work && t < best)) {
+                best = t;
+                best_work = w;
+                have = true;
+            }
+        }
+
+        std::map<uint64_t, Block> selected;
+        Hash cursor = best;
+        std::set<Hash> seen;
+        while (cursor != Hash{} && seen.insert(cursor).second) {
+            auto it = dag.find(cursor);
+            if (it == dag.end()) throw Error("missing block in the database");
+            selected[it->second.height] = it->second;
+            auto git = gd.find(cursor);
+            if (git != gd.end() && git->second.selected_parent != Hash{}) cursor = git->second.selected_parent;
+            else if (it->second.parent != Hash{}) cursor = it->second.parent;
+            else break;
+        }
+        if (!selected.count(0) || selected[0].hash() != genesis.hash()) throw Error("missing block in the database");
+        const uint64_t chain_tip = selected.rbegin()->first;
+        for (uint64_t h = 0; h <= chain_tip; ++h) {
+            if (!selected.count(h)) throw Error("missing block in the database");
+        }
+
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> puts;
+        for (uint64_t h = 0; h <= chain_tip; ++h) {
+            if (!stored_block_matches(h, selected[h].hash())) puts.emplace_back(h, selected[h].to_bytes());
+        }
+        std::vector<uint64_t> deletes;
+        if (*stored_tip > chain_tip) {
+            for (uint64_t h = chain_tip + 1; h <= *stored_tip; ++h) deletes.push_back(h);
+        }
+        if (puts.empty() && deletes.empty() && *stored_tip == chain_tip) {
+            if (missing) throw Error("missing block in the database");
+            return;
+        }
+        store.commit_chain_index(chain_tip, puts, deletes, {});
+        log_line("warn", "bootstrap: repaired selected-chain height index from DAG blocks tip=" + std::to_string(chain_tip));
+    }
+
     void bootstrap(Block genesis) {
         auto started = std::chrono::steady_clock::now();
+        if (store.tip()) repair_selected_chain_height_index(genesis);
         if (auto tip = store.tip()) {
             std::map<uint64_t, Block> loaded;
             for (uint64_t h = 0; h <= *tip; ++h) {
@@ -425,6 +658,9 @@ public:
                     install_selected_chain(selected);
                 }
             }
+            // Stale b:<height> bodies from an earlier selected-chain branch are
+            // rewritten once the virtual selected chain is known.
+            persist_selected_chain_index();
             replaying_local = false;
             persist_accept = true;
             prune_live_memory();
@@ -1853,7 +2089,7 @@ public:
         bool extended = new_virtual != virtual_tip;
         if (extended && persist_accept) {
             activate_virtual(new_virtual);
-            store.commit_block(tip().height, tip().to_bytes(), {});
+            persist_selected_chain_index();
             prune_mempool(now_ms());
             write_snapshot(false);
         } else if (extended && !persist_accept) {
@@ -2053,8 +2289,7 @@ public:
         drop_stale_batches(common);
         // Validated: persist the new canonical branch so a restart loads it (H-1).
         // Blocks at or below the fork point are unchanged, so only the new branch is written.
-        for (size_t i = 0; i < path.size(); ++i)
-            if (path[i].height > common || i + 1 == path.size()) store.commit_block(path[i].height, path[i].to_bytes(), {});
+        persist_selected_chain_index();
         size_t back = resurrect(disconnected, common);
         prune_mempool(now_ms());
         log_line("info", "reorg to height " + std::to_string(tip().height) + " (fork at " + std::to_string(common) +

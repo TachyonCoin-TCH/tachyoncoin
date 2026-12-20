@@ -15,6 +15,10 @@ public:
     std::optional<uint64_t> tip() const;
     std::optional<std::vector<uint8_t>> get_block(uint64_t height) const;
     void commit_block(uint64_t height, const std::vector<uint8_t>& bytes, const std::vector<Hash>& drop_mempool);
+    // Atomically write selected-chain bodies, drop leftover heights, and set `m:tip`.
+    void commit_chain_index(uint64_t tip, const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& puts,
+                            const std::vector<uint64_t>& deletes, const std::vector<Hash>& drop_mempool);
+    void delete_block(uint64_t height);
     void put_batch(uint64_t number, const std::vector<uint8_t>& bytes);
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> batches() const;
     void put_payout(const Hash& tx_hash, const std::string& btc_txid);

@@ -83,13 +83,24 @@ std::optional<std::vector<uint8_t>> Store::get_block(uint64_t height) const {
     return std::vector<uint8_t>(v.begin(), v.end());
 }
 void Store::commit_block(uint64_t height, const std::vector<uint8_t>& bytes, const std::vector<Hash>& drop) {
+    commit_chain_index(height, {{height, bytes}}, {}, drop);
+}
+void Store::commit_chain_index(uint64_t tip, const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& puts,
+                               const std::vector<uint64_t>& deletes, const std::vector<Hash>& drop) {
     leveldb::WriteBatch batch;
-    batch.Put(key_block(height), leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    for (const auto& [height, bytes] : puts) {
+        batch.Put(key_block(height), leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    }
+    for (uint64_t height : deletes) batch.Delete(key_block(height));
     for (const auto& h : drop) batch.Delete(key_pool(h));
-    std::string tip(8, '\0');
-    for (int i = 0; i < 8; ++i) tip[i] = static_cast<char>((height >> (8 * i)) & 0xff);
-    batch.Put(key_tip(), tip);
+    std::string tip_raw(8, '\0');
+    for (int i = 0; i < 8; ++i) tip_raw[i] = static_cast<char>((tip >> (8 * i)) & 0xff);
+    batch.Put(key_tip(), tip_raw);
     auto s = impl_->db->Write(leveldb::WriteOptions(), &batch);
+    if (!s.ok()) throw Error(s.ToString());
+}
+void Store::delete_block(uint64_t height) {
+    auto s = impl_->db->Delete(leveldb::WriteOptions(), key_block(height));
     if (!s.ok()) throw Error(s.ToString());
 }
 void Store::put_batch(uint64_t number, const std::vector<uint8_t>& bytes) {

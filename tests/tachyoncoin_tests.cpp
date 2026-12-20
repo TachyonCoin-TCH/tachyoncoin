@@ -4922,28 +4922,22 @@ TEST(P2pFix, MiningPausesWhileBehindPeersAndAllowsIsolatedOrSyncedMining) {
     bcfg.p2p_enabled = true;
     bcfg.p2p_listen = "127.0.0.1:0";
     bcfg.connect_peers = {ahead.p2p_bound()};
+    // Hold block download so the behind node stays at genesis while the peer is ready and ahead.
+    bcfg.testing_hold_block_sync = true;
     auto behind = start(bcfg);
 
-    bool saw_pause = false;
-    for (int i = 0; i < 400; ++i) {
+    ASSERT_TRUE(wait_ms([&] {
         auto peers = l2_call(behind.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
-        uint64_t best = 0;
-        bool ready = false;
         for (const auto& p : peers["peers"]) {
-            if (p.value("ready", false)) {
-                ready = true;
-                best = std::max(best, p.value("height", uint64_t{0}));
-            }
+            if (p.value("ready", false) && p.value("height", uint64_t{0}) > behind.tip().height + 2) return true;
         }
-        if (ready && behind.tip().height + 2 < best) {
-            EXPECT_THROW(l2_call(behind.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
-            saw_pause = true;
-            break;
-        }
-        if (behind.tip().hash() == ahead.tip().hash()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_TRUE(saw_pause) << "behind node never observed a ready peer ahead of it";
+        return false;
+    }, 10000)) << "behind node never observed a ready peer ahead of it";
+    EXPECT_EQ(behind.tip().height, 0u);
+    EXPECT_THROW(l2_call(behind.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
+    EXPECT_EQ(behind.tip().height, 0u);
+
+    behind.testing_hold_block_sync(false);
     ASSERT_TRUE(wait_ms([&] { return behind.tip().hash() == ahead.tip().hash(); }, 15000));
     uint64_t synced = behind.tip().height;
     EXPECT_NO_THROW(l2_call(behind.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
@@ -4954,4 +4948,55 @@ TEST(P2pFix, MiningPausesWhileBehindPeersAndAllowsIsolatedOrSyncedMining) {
     std::filesystem::remove_all(dir_a);
     std::filesystem::remove_all(dir_b);
     std::filesystem::remove_all(dir_c);
+}
+
+TEST(ColdStart, ReplayKeepsLiveStateAndPastIndexesBounded) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-memory";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+    cfg.consensus.mine = false;
+    cfg.consensus.randomx_mode = "fast";
+
+    constexpr int kBlocks = 420;
+    Hash tip_hash{};
+    {
+        auto leader = start(cfg);
+        for (int i = 0; i < kBlocks; ++i) leader.testing_force_mine(1'700'000'000'000 + i * 1000);
+        tip_hash = leader.tip().hash();
+        auto live = leader.memory_stats();
+        EXPECT_LT(live.dag_states, static_cast<size_t>(kBlocks));
+        EXPECT_LT(live.snapshots, static_cast<size_t>(kBlocks));
+        EXPECT_LE(live.past_index, 8u);
+        leader.stop();
+    }
+
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        for (uint64_t h : store.snapshot_heights()) store.delete_snapshot(h);
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.tip().height, static_cast<uint64_t>(kBlocks));
+    auto stats = restarted.memory_stats();
+    EXPECT_LE(stats.dag_states, 256u);
+    EXPECT_LE(stats.snapshots, 256u);
+    EXPECT_LE(stats.undos, 256u);
+    EXPECT_LE(stats.past_index, 8u);
+    EXPECT_LT(stats.past_hashes, static_cast<size_t>(kBlocks) * 8);
+    auto mining = l2_call(restarted.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(mining["randomx_mode"], "light");
+    EXPECT_FALSE(mining["randomx_fast_ready"].get<bool>());
+    restarted.testing_force_mine(1'700'000'000'000 + kBlocks * 1000);
+    EXPECT_EQ(restarted.tip().height, static_cast<uint64_t>(kBlocks + 1));
+    restarted.stop();
+    std::filesystem::remove_all(dir);
 }

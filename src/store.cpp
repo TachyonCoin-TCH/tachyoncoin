@@ -28,6 +28,12 @@ std::string key_dag(const Hash& h) { return std::string("d:") + std::string(rein
 std::string key_gdag(const Hash& h) { return std::string("g:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
 std::string key_tips() { return "m:tips"; }
 std::string key_undo(const Hash& h) { return std::string("u:") + std::string(reinterpret_cast<const char*>(h.data()), 32); }
+std::string key_snap(uint64_t h) {
+    std::string k = "s:";
+    for (int i = 7; i >= 0; --i) k.push_back(static_cast<char>((h >> (8 * i)) & 0xff));
+    return k;
+}
+std::string key_snap_tip() { return "m:snap"; }
 
 uint64_t be64(std::string_view s) {
     uint64_t v = 0;
@@ -176,6 +182,43 @@ std::optional<std::vector<uint8_t>> Store::get_undo(const Hash& hash) const {
 }
 void Store::delete_undo(const Hash& hash) { impl_->db->Delete(leveldb::WriteOptions(), key_undo(hash)); }
 void Store::delete_batch(uint64_t number) { impl_->db->Delete(leveldb::WriteOptions(), key_batch(number)); }
+void Store::put_snapshot(uint64_t height, const std::vector<uint8_t>& bytes) {
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_snap(height),
+                            leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<std::vector<uint8_t>> Store::get_snapshot(uint64_t height) const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_snap(height), &v);
+    if (s.IsNotFound()) return std::nullopt;
+    if (!s.ok()) throw Error(s.ToString());
+    return std::vector<uint8_t>(v.begin(), v.end());
+}
+std::vector<uint64_t> Store::snapshot_heights() const {
+    std::vector<uint64_t> out;
+    std::unique_ptr<leveldb::Iterator> it(impl_->db->NewIterator(leveldb::ReadOptions()));
+    for (it->Seek("s:"); it->Valid() && it->key().ToString().rfind("s:", 0) == 0; it->Next()) {
+        auto k = it->key().ToString();
+        if (k.size() != 10) continue;
+        out.push_back(be64(std::string_view(k).substr(2)));
+    }
+    return out;
+}
+void Store::delete_snapshot(uint64_t height) { impl_->db->Delete(leveldb::WriteOptions(), key_snap(height)); }
+void Store::put_snapshot_tip(uint64_t height) {
+    std::string tip(8, '\0');
+    for (int i = 0; i < 8; ++i) tip[i] = static_cast<char>((height >> (8 * i)) & 0xff);
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_snap_tip(), tip);
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<uint64_t> Store::snapshot_tip() const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_snap_tip(), &v);
+    if (s.IsNotFound() || v.size() != 8) return std::nullopt;
+    uint64_t h = 0;
+    for (int i = 0; i < 8; ++i) h |= static_cast<uint64_t>(static_cast<uint8_t>(v[i])) << (8 * i);
+    return h;
+}
 void Store::put_mempool(const Hash& hash, const std::vector<uint8_t>& bytes) {
     impl_->db->Put(leveldb::WriteOptions(), key_pool(hash),
                    leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
@@ -50,6 +51,9 @@ struct DagBlockRef {
 struct DagView {
     std::function<std::optional<DagBlockRef>(const Hash&)> block;
     std::function<std::optional<GhostdagData>(const Hash&)> ghostdag;
+    // Optional inclusive past (the block plus every ancestor). When present and
+    // returning a set, GHOSTDAG uses it instead of walking back to genesis.
+    std::function<std::shared_ptr<const std::set<Hash>>(const Hash&)> inclusive_past;
 };
 
 Hash selected_parent_hash(const DagView& view, const std::vector<Hash>& parents);
@@ -59,6 +63,12 @@ bool dag_in_anticone(const DagView& view, const Hash& a, const Hash& b);
 // Mergeset cardinality for these parents. Does not throw when the set exceeds
 // kDagMaxMergeset; mining uses this to skip tips that would make a template invalid.
 size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents);
+
+// Mergeset of `parents` relative to `selected`. Single-parent lists return empty.
+// `mergeset_blocks_full` always walks dag_past to genesis and is the reference
+// implementation used to check the cached / bounded path.
+std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, const std::vector<Hash>& parents);
+std::vector<Hash> mergeset_blocks_full(const DagView& view, const Hash& selected, const std::vector<Hash>& parents);
 
 // Genuine GHOSTDAG: selected parent by blue work, mergeset coloring with
 // parameter k, blue_score and blue_work as in the PHANTOM/GHOSTDAG papers.

@@ -156,6 +156,8 @@ struct State {
     Hash root() const;
     std::map<Pubkey, Hash> leaves() const;
     MerkleProof prove(const Pubkey& addr) const;
+    std::vector<uint8_t> to_bytes() const;
+    static State from_bytes(const std::vector<uint8_t>& bytes);
 
 private:
     // Leaf hashes are the whole input to the root. A second root() on the same

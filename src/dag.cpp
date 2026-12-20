@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <queue>
 #include <stdexcept>
 
@@ -95,7 +96,7 @@ Hash selected_parent_hash(const DagView& view, const std::vector<Hash>& parents)
     return best;
 }
 
-std::set<Hash> dag_past(const DagView& view, const Hash& start, bool include_self) {
+std::set<Hash> dag_past_walk(const DagView& view, const Hash& start, bool include_self) {
     std::set<Hash> out;
     std::vector<Hash> stack{start};
     std::set<Hash> seen{start};
@@ -112,6 +113,18 @@ std::set<Hash> dag_past(const DagView& view, const Hash& start, bool include_sel
     return out;
 }
 
+std::set<Hash> dag_past(const DagView& view, const Hash& start, bool include_self) {
+    if (view.inclusive_past) {
+        if (auto cached = view.inclusive_past(start)) {
+            if (include_self) return *cached;
+            std::set<Hash> out = *cached;
+            out.erase(start);
+            return out;
+        }
+    }
+    return dag_past_walk(view, start, include_self);
+}
+
 bool dag_is_ancestor(const DagView& view, const Hash& ancestor, const Hash& descendant) {
     if (ancestor == descendant) return true;
     auto past = dag_past(view, descendant, false);
@@ -123,13 +136,13 @@ bool dag_in_anticone(const DagView& view, const Hash& a, const Hash& b) {
     return !dag_is_ancestor(view, a, b) && !dag_is_ancestor(view, b, a);
 }
 
-std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
-    auto past_sp = dag_past(view, selected, true);
+std::vector<Hash> mergeset_blocks_full(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+    auto past_sp = dag_past_walk(view, selected, true);
     std::set<Hash> merge;
     for (const auto& p : parents) {
         if (p == selected) continue;
         merge.insert(p);
-        auto past = dag_past(view, p, false);
+        auto past = dag_past_walk(view, p, false);
         merge.insert(past.begin(), past.end());
     }
     std::vector<Hash> out;
@@ -230,6 +243,38 @@ bool blue_candidate_ok(PastCache& cache, const Hash& candidate, const std::vecto
 }
 
 }  // namespace
+
+std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+    bool extra = false;
+    for (const auto& p : parents) {
+        if (p != selected) {
+            extra = true;
+            break;
+        }
+    }
+    // A single-parent block merges nothing. Walking dag_past back to genesis here
+    // was O(N) per block and O(N^2) over a restart.
+    if (!extra) return {};
+
+    std::set<Hash> past_sp;
+    if (view.inclusive_past) {
+        if (auto cached = view.inclusive_past(selected)) past_sp = *cached;
+    }
+    if (past_sp.empty()) past_sp = dag_past(view, selected, true);
+
+    std::set<Hash> merge;
+    for (const auto& p : parents) {
+        if (p == selected) continue;
+        merge.insert(p);
+        auto past = dag_past(view, p, false);
+        merge.insert(past.begin(), past.end());
+    }
+    std::vector<Hash> out;
+    for (const auto& h : merge) {
+        if (!past_sp.count(h)) out.push_back(h);
+    }
+    return out;
+}
 
 size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents) {
     if (parents.empty()) return 0;

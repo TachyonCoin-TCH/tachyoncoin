@@ -187,14 +187,20 @@ def test_gateway_parses_tach_block_v4_and_indexes_reward():
     )
     parsed = gateway.parse_header(raw.hex())
     assert parsed is not None
-    assert parsed["version"] == "TACH.block.v4"
     assert parsed["height"] == 14_700
     assert parsed["coinbase"] == 8_333_333
     assert parsed["miner"] == miner_wallet.address
-    assert parsed["parent_hashes"] == [parents[0].hex()]
-    assert parsed["coinbase_message"] == "blue"
+    assert parsed["timestamp_ms"] == 1234
+    wire = gateway.parse_block_wire(raw.hex())
+    assert wire is not None
+    assert wire["version"] == 4
+    assert wire["height"] == 14_700
+    assert wire["coinbase"] == 8_333_333
+    assert wire["miner"] == miner_wallet.address
+    assert wire["parent_hashes"] == [parents[0].hex()]
+    assert wire["coinbase_message"] == "blue"
 
-    index = gateway.Index("http://127.0.0.1:1")
+    index = gateway.Index("http://127.0.0.1:1", gateway.DexStore(":memory:"))
     index._ingest({
         "height": 14_700,
         "hash": "ab" * 32,
@@ -220,8 +226,10 @@ def test_gateway_parses_tach_block_v4_and_indexes_reward():
         "txs": [],
     })
     hist = index.history(miner_wallet.address, 10)
-    assert hist["count"] == 2
-    assert hist["txs"][0]["amount"] == "0"
+    # Zero-coinbase DAG red blocks are parsed, but they are not indexed as rewards.
+    assert hist["count"] == 1
+    assert hist["txs"][0]["amount"] == "8333333"
+    assert index.height == 14_701
 
 
 def test_block_reward_before_and_after_dag_activation():
@@ -431,7 +439,7 @@ def test_gateway_forwards_only_reads_and_signed_sends():
     node = ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
     threading.Thread(target=node.serve_forever, daemon=True).start()
     rpc = "http://127.0.0.1:%d" % node.server_address[1]
-    index = gateway.Index(rpc)
+    index = gateway.Index(rpc, gateway.DexStore(":memory:"))
     index.sync_once()
     gw = gateway.Gateway(("127.0.0.1", 0), rpc, index, rate=1000, burst=1000, send_rate=1000)
     threading.Thread(target=gw.serve_forever, daemon=True).start()
@@ -476,10 +484,57 @@ def test_gateway_forwards_only_reads_and_signed_sends():
         hist = call("gateway_getHistory", {"address": friend.address})["result"]
         assert hist["txs"][0]["state"] == "confirmed" and hist["txs"][0]["confirmations"] == 1
         assert hist["pending"] == []
+        # Token, DEX, and covenant reads are forwarded with validated params.
+        token_ca = "tcht1" + "ab" * 20
+        pool_id = "tchp1" + "cd" * 20
+        vault_id = "tchv1" + "ef" * 20
+        assert call("tachyoncoin_getToken", {"ca": token_ca})["result"] == {"method": "tachyoncoin_getToken"}
+        assert "error" in call("tachyoncoin_getToken", {"ca": "bad"})
+        assert call("tachyoncoin_listTokens")["result"] == {"method": "tachyoncoin_listTokens"}
+        assert call("tachyoncoin_getTokenBalances", {"address": friend.address})["result"] == {"method": "tachyoncoin_getTokenBalances"}
+        assert "error" in call("tachyoncoin_getTokenBalances", {"address": "nope"})
+        assert call("tachyoncoin_getDexPool", {"ca": token_ca})["result"] == {"method": "tachyoncoin_getDexPool"}
+        assert call("tachyoncoin_getDexPool", {"pool_id": pool_id})["result"] == {"method": "tachyoncoin_getDexPool"}
+        assert "error" in call("tachyoncoin_getDexPool", {"ca": "nope"})
+        assert call("tachyoncoin_listDexPools")["result"] == {"method": "tachyoncoin_listDexPools"}
+        assert call("tachyoncoin_quoteDexSwap", {"ca": token_ca, "direction": 0, "amount_in": "1"})["result"] == {"method": "tachyoncoin_quoteDexSwap"}
+        assert "error" in call("tachyoncoin_quoteDexSwap", {"ca": token_ca, "direction": 9, "amount_in": "1"})
+        assert call("tachyoncoin_getCovenant", {"id": vault_id})["result"] == {"method": "tachyoncoin_getCovenant"}
+        assert "error" in call("tachyoncoin_getCovenant", {"id": "bad"})
+        assert call("tachyoncoin_listCovenants")["result"] == {"method": "tachyoncoin_listCovenants"}
+        assert call("tachyoncoin_listCovenants", {"address": friend.address})["result"] == {"method": "tachyoncoin_listCovenants"}
+        assert "error" in call("tachyoncoin_listCovenants", {"address": "nope"})
+        chart = call("gateway_getTokenChart", {"token_ca": token_ca, "interval": "1h", "limit": 10})["result"]
+        assert chart["interval"] == "1h"
+        assert "error" in call("gateway_getTokenChart", {"token_ca": "bad"})
+        info = call("gateway_getTokenInfo", {"token_ca": token_ca})["result"]
+        assert "token" in info and "holders" in info
+        market = call("gateway_listMarketTokens", {"limit": 10})["result"]
+        assert "tokens" in market
+        advertised = set(call("gateway_info")["result"]["methods"])
+        for method in (
+            "tachyoncoin_getToken",
+            "tachyoncoin_listTokens",
+            "tachyoncoin_getTokenBalances",
+            "tachyoncoin_getDexPool",
+            "tachyoncoin_listDexPools",
+            "tachyoncoin_quoteDexSwap",
+            "tachyoncoin_getCovenant",
+            "tachyoncoin_listCovenants",
+            "gateway_getTokenChart",
+            "gateway_getTokenInfo",
+            "gateway_listMarketTokens",
+        ):
+            assert method in advertised
+        v4_tx = b"TACH.tx.v4".hex() + "00" * 8
+        assert call("tachyoncoin_sendTransaction", {"tx": v4_tx})["result"] == {"method": "tachyoncoin_sendTransaction"}
         costly = gateway.Bucket(rate=0.001, burst=6)
-        assert costly.take("y", 6.0) and not costly.take("y", 1.0)
+        allowed, wait = costly.take("y", 6.0)
+        assert allowed and wait == 0.0
+        allowed, wait = costly.take("y", 1.0)
+        assert not allowed and wait > 0
         bucket = gateway.Bucket(rate=0.001, burst=2)
-        assert bucket.take("x") and bucket.take("x") and not bucket.take("x")
+        assert bucket.take("x")[0] and bucket.take("x")[0] and not bucket.take("x")[0]
     finally:
         gw.shutdown()
         node.shutdown()

@@ -57,6 +57,29 @@ def test_address_roundtrip_and_amounts():
         pass
 
 
+def test_sync_guard_pauses_mining_while_behind_peers():
+    data = Path("/tmp/tachyon-ui-sync-guard")
+    data.mkdir(parents=True, exist_ok=True)
+    bridge = Bridge(data)
+    try:
+        bridge._stop.set()
+        bridge.setup = {"network": "mainnet"}
+        with bridge._mu:
+            bridge.peers = 1
+            bridge.peer_height = 20
+            bridge.local_height = 10
+        assert bridge._syncing() is True
+        with bridge._mu:
+            bridge.local_height = 19
+        assert bridge._syncing() is False
+        with bridge._mu:
+            bridge.peers = 0
+            bridge.local_height = 10
+        assert bridge._syncing() is False
+    finally:
+        bridge.close()
+
+
 def test_offline_rejects_mining_and_bad_address():
     data = Path("/tmp/tachyon-ui-offline")
     data.mkdir(parents=True, exist_ok=True)
@@ -614,6 +637,7 @@ def test_old_node_without_counter_shows_no_made_up_rate():
 if __name__ == "__main__":
     test_rfc_ed25519()
     test_address_roundtrip_and_amounts()
+    test_sync_guard_pauses_mining_while_behind_peers()
     test_offline_rejects_mining_and_bad_address()
     test_block_header_and_scrub()
     test_proxy_parses_tach_block_v4()

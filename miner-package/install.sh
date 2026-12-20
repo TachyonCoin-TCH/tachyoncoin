@@ -111,11 +111,24 @@ done
 if [[ -d "$CHAIN" && -n "$OLDNODE" && -f "$TH/mainnet.conf" ]]; then
   "$OLDNODE" --config "$TH/mainnet.conf" >>"$TH/mainnet-node.log" 2>&1 </dev/null &
   NP=$!
-  for _ in $(seq 1 120); do
-    curl -s -o /dev/null -m 2 -X POST http://127.0.0.1:9732 -d '{}' && break
-    kill -0 "$NP" 2>/dev/null || break
-    sleep 0.5
-  done
+  # RPC binds only after bootstrap. A long saved chain can take well over a minute.
+  if [[ -f "$DIR/ui/node-wait.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$DIR/ui/node-wait.sh"
+    wait_for_node_rpc "http://127.0.0.1:9732" "$NP" "$TH/mainnet-node.log" || true
+  else
+    CHAIN_WAIT="${TACHYON_NODE_START_TIMEOUT:-600}"
+    waited=0
+    while (( waited < CHAIN_WAIT )); do
+      curl -s -o /dev/null -m 2 -X POST http://127.0.0.1:9732 -d '{}' && break
+      kill -0 "$NP" 2>/dev/null || break
+      if (( waited > 0 && waited % 5 == 0 )); then
+        say "Still loading the saved chain (${waited}s elapsed)..."
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
   VERDICT="$(python3 - "$TH/install-ref-blocks.txt" <<'PY'
 import json, urllib.request
 def call(method, params=None):

@@ -11,9 +11,13 @@
 #   TACHYON_UI_PORT=8080  port of the miner screen
 #   TACHYON_PAYOUT=tch1...    pay the block subsidy to this wallet address (for example from the web wallet)
 #   TACHYON_ADDNODE=HOST:9733 join this peer (comma-separate several)
+#   TACHYON_NODE_START_TIMEOUT=600  seconds to wait for RPC while the node loads its saved chain
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UI="$ROOT/ui"
+# rpc_probe, node_pid_alive, wait_for_node_rpc: patient bootstrap wait.
+# shellcheck source=node-wait.sh
+source "$UI/node-wait.sh"
 NETWORK="${1:-testnet}"
 PORT="${TACHYON_UI_PORT:-8080}"
 JOBS="${TACHYON_JOBS:-2}"
@@ -39,15 +43,6 @@ pick_cxx() {
   if [[ -n "${CXX:-}" ]]; then echo "$CXX"
   elif command -v g++ >/dev/null 2>&1; then echo "g++"
   else echo "c++"; fi
-}
-
-rpc_probe() {
-  python3 - "$1" <<'PY'
-import json, sys, urllib.request
-url = sys.argv[1]
-body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tachyoncoin_getChainHead", "params": {}}).encode()
-urllib.request.urlopen(urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=0.6).read()
-PY
 }
 
 # Prints "<chain_id> <genesis_hash>" of the node that answers at $1.
@@ -272,15 +267,32 @@ PY
   NODE_ARGS=(--config "$TOML")
 fi
 
+NODE_PID=""
 if ! rpc_probe "$RPC" 2>/dev/null; then
-  echo "Starting $NETWORK node at $RPC"
-  nohup "$NODE" "${NODE_ARGS[@]}" >>"$LOG" 2>&1 &
-  echo $! >"$PIDFILE"
-  for _ in $(seq 1 40); do
-    if rpc_probe "$RPC" 2>/dev/null; then break; fi
-    sleep 0.4
-  done
-  if ! rpc_probe "$RPC" 2>/dev/null; then
+  if [[ -f "$PIDFILE" ]]; then
+    NODE_PID="$(tr -d '[:space:]' < "$PIDFILE" || true)"
+  fi
+  if [[ -n "$NODE_PID" ]] && node_pid_is_tachyon "$NODE_PID"; then
+    echo "The $NETWORK node is already running (pid $NODE_PID) and still loading its saved chain."
+  else
+    echo "Starting $NETWORK node at $RPC"
+    nohup "$NODE" "${NODE_ARGS[@]}" >>"$LOG" 2>&1 &
+    NODE_PID=$!
+    echo "$NODE_PID" >"$PIDFILE"
+  fi
+  echo "Waiting for the $NETWORK node to finish loading and open RPC at $RPC."
+  echo "A long saved chain can take a minute or more. Progress is printed while it loads."
+  wait_rc=0
+  wait_for_node_rpc "$RPC" "$NODE_PID" "$LOG" || wait_rc=$?
+  if (( wait_rc != 0 )); then
+    if [[ "$NETWORK" == "mainnet" || "$wait_rc" -eq 1 ]]; then
+      if [[ "$wait_rc" -eq 1 ]]; then
+        echo "The $NETWORK node exited during startup. Read the log: $LOG" >&2
+      else
+        echo "The $NETWORK node did not open RPC in time. Read the log: $LOG" >&2
+      fi
+      exit 1
+    fi
     echo "The node has not answered yet. The screen will show NODE OFFLINE. Log: $LOG" >&2
   fi
 fi

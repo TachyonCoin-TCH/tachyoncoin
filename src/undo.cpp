@@ -331,7 +331,7 @@ BlockUndo capture_undo(const State& before, const State& after, const Hash& bloc
     return u;
 }
 
-void apply_undo(State& state, const BlockUndo& undo) {
+void apply_undo(State& state, const BlockUndo& undo, bool verify_root) {
     for (const auto& d : undo.accounts) {
         if (d.existed) state.accounts[d.address] = d.prior;
         else state.accounts.erase(d.address);
@@ -377,7 +377,7 @@ void apply_undo(State& state, const BlockUndo& undo) {
     state.tch_minted = undo.prev_tch_minted;
     state.tch_burned = undo.prev_tch_burned;
     state.shielded_escrow = undo.prev_shielded_escrow;
-    if (state.root() != undo.prev_state_root) throw Error("undo did not restore the previous state root");
+    if (verify_root && state.root() != undo.prev_state_root) throw Error("undo did not restore the previous state root");
 }
 
 std::vector<uint8_t> BlockUndo::to_bytes() const {

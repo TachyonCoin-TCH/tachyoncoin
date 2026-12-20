@@ -66,7 +66,7 @@ Tests use the same right-shift function with a short interval (10 blocks in the 
 
 The header is 184 bytes: version, chain-id hash, parent, transaction root, state root, miner pubkey, coinbase, time, compact bits, and nonce. The block id is the double SHA-256 of that header at every height. Before height 14700 that digest is the proof of work. From height 14700 the proof of work is RandomX of the header, keyed by an ancestor block id on a 2048-block epoch with a 64-block lag. The digest is compared to the compact target as a little-endian integer, the same comparison Bitcoin uses. At activation the difficulty resets for CPU RandomX hash rates. Height 14700 is mid-window, so the retarget at 16128 uses only the RandomX blocks mined since 14700.
 
-From `dag_activation_height` (default 14700) the chain is a GHOSTDAG BlockDAG with a 1-second target and a per-block LWMA difficulty window. Blue blocks mint `subsidy / 600`; red blocks mint nothing. The 30,000,000 TCH cap is unchanged.
+From `dag_activation_height` (default 14700) the chain is a GHOSTDAG BlockDAG with a 1-second target and a per-block LWMA difficulty window. Blue blocks mint `subsidy / 600`; red blocks mint nothing. The 30,000,000 TCH cap is unchanged. GHOSTDAG data is persisted in LevelDB and reloaded on restart. Single-parent blocks skip the genesis past walk; multi-parent mergesets use cached inclusive-past sets and stay bit-for-bit identical to a full `dag_past` walk.
 
 Every 2016 blocks the target is adjusted toward a 600-second spacing. The measured timespan is clamped to a factor of four in either direction, and the result is clamped to the proof-of-work limit. Work per block is approximately `2^256 / (target + 1)`. The canonical chain is the most cumulative work. A heavier fork replaces the tip and state is rolled back with per-block undo logs, falling back to genesis replay only when an ancient block has no stored undo entry.
 
@@ -108,7 +108,7 @@ The anchor transaction pays for itself from the anchor wallet and carries the 80
 
 ## Nodes
 
-The leader holds the sequencer, prover, and federation secrets. It writes blocks, batches, and the mempool to LevelDB. On startup it replays the blocks from the mined genesis and checks that the stored state roots still match.
+The leader holds the sequencer, prover, and federation secrets. It writes blocks, batches, and the mempool to LevelDB. On startup it loads the newest valid state snapshot when one is present, then replays only the tail. If the snapshot is missing or corrupt, it falls back to a full genesis replay. Either path checks stored state roots and restores the same GHOSTDAG metadata, selected chain, and account state. RPC port 9732 is bound only after that bootstrap finishes, so clients are refused instead of queued while the node is still loading. Periodic snapshots are written every 1000 blocks and on a clean stop.
 
 The follower has the same genesis block and the same public keys. It pulls blocks and batches over the leader's JSON-RPC, checks proof of work, re-executes every block, and checks every proof. With Bitcoin RPC configured, it also refuses a deposit credit unless Core shows the payment, the `TACH` deposit marker, and enough confirmations.
 

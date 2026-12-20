@@ -97,6 +97,9 @@ BlockUndo capture_undo(const State& before, const State& after, const Hash& bloc
                        const std::vector<Hash>& executed_added);
 
 // Restore `state` to the pre-block snapshot described by `undo`.
-void apply_undo(State& state, const BlockUndo& undo);
+// `verify_root` recomputes the sparse Merkle root after the restore. Snapshot
+// bootstrap walks the whole selected chain and checks the tip and genesis roots
+// once at the end, so it skips the per-block walk.
+void apply_undo(State& state, const BlockUndo& undo, bool verify_root = true);
 
 }  // namespace tachyoncoin

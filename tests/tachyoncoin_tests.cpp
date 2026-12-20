@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,10 @@ TEST(Network, MainnetParams) {
     EXPECT_STREQ(mainnet.chain_id, "tachyoncoin");
     EXPECT_EQ(network_params(NetworkKind::Testnet).p2p_port, 19733);
     EXPECT_EQ(network_params(NetworkKind::Regtest).p2p_port, 29733);
+    EXPECT_EQ(default_seed_nodes(NetworkKind::Mainnet),
+              (std::vector<std::string>{"157.151.174.233:9733", "96.234.150.13:9733"}));
+    EXPECT_TRUE(default_seed_nodes(NetworkKind::Testnet).empty());
+    EXPECT_TRUE(default_seed_nodes(NetworkKind::Regtest).empty());
     auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-parse\"\n"
                                      "dnsseed = \"\"\nseednode = \"\"\n[bitcoin]\nenable = false\nnetwork = \"mainnet\"\n"
                                      "[bridge]\nenable = false\n");
@@ -1636,14 +1641,49 @@ TEST(RpcHardening, StalledConnectionTimesOutAndConnectionLimitHolds) {
     std::vector<int> held;
     for (int i = 0; i < 32; ++i) held.push_back(dial());
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto t_busy = std::chrono::steady_clock::now();
     auto busy = raw_http(port, rpc_post(head_json()));
+    auto busy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_busy).count();
     EXPECT_EQ(busy.status, 503) << busy.text;
+    // The accept loop must refuse immediately. A multi-second wait here fills the listen backlog.
+    EXPECT_LT(busy_ms, 1000);
     for (int fd : held) ::close(fd);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     auto ok = raw_http(port, rpc_post(head_json()));
     EXPECT_EQ(ok.status, 200) << ok.text;
     EXPECT_NE(ok.text.find("\"result\""), std::string::npos);
     h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, ChainHeadStaysLiveWhileBlocksAreAccepted) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-live-accept";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto leader = start(fork_leader(seq, prover, dir.string(), 100000));
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ok{0};
+    std::atomic<int> fail{0};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            try {
+                auto head = l2_call(leader.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+                if (head.contains("height")) ++ok;
+                else ++fail;
+            } catch (...) {
+                ++fail;
+            }
+        }
+    });
+    for (int i = 1; i <= 12; ++i) leader.testing_force_mine(kMainnetGenesisTimeMs + static_cast<uint64_t>(i) * 600000);
+    stop = true;
+    poller.join();
+    EXPECT_EQ(leader.tip().height, 12u);
+    EXPECT_GT(ok.load(), 0);
+    EXPECT_EQ(fail.load(), 0);
+    leader.stop();
     std::filesystem::remove_all(dir);
 }
 
@@ -3350,6 +3390,40 @@ TEST(Phase4, GhostdagScoreWorkAndKCluster) {
     EXPECT_EQ(order.back(), a);
 }
 
+TEST(Phase4, GhostdagWideMergesetFinishesWithoutRewalkingPast) {
+    // Live freeze: blue_candidate_ok called dag_in_anticone, and each call rewalked
+    // dag_past. On a few thousand DAG blocks that held the node lock for minutes
+    // at 100% CPU with no syscalls. Cached past sets must keep the same coloring
+    // and finish promptly.
+    SynthDag dag;
+    Hash genesis = dag.add({}, kRegtestPowLimitBits, 1000, 18);
+    Hash cursor = genesis;
+    for (int i = 0; i < 400; ++i) {
+        cursor = dag.add({cursor}, kRegtestPowLimitBits, 2000 + static_cast<uint64_t>(i), 18);
+    }
+    std::vector<Hash> tips;
+    for (int i = 0; i < 8; ++i) {
+        Hash branch = cursor;
+        for (int j = 0; j < 40; ++j) {
+            branch = dag.add({branch}, kRegtestPowLimitBits, 100000 + static_cast<uint64_t>(i * 100 + j), 18);
+        }
+        tips.push_back(branch);
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    auto gd = ghostdag_run(dag.view(), tips, 18);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(gd.blue_score, dag.gd[gd.selected_parent].blue_score + gd.mergeset_blues.size());
+    EXPECT_EQ(gd.mergeset_blues.size() + gd.mergeset_reds.size(),
+              dag_mergeset_size(dag.view(), tips) + 1);  // blues include the selected parent
+    EXPECT_LT(ms, 2000) << "GHOSTDAG coloring took " << ms << " ms";
+    // A second run must be deterministic.
+    auto again = ghostdag_run(dag.view(), tips, 18);
+    EXPECT_EQ(again.selected_parent, gd.selected_parent);
+    EXPECT_EQ(again.blue_score, gd.blue_score);
+    EXPECT_EQ(again.mergeset_blues, gd.mergeset_blues);
+    EXPECT_EQ(again.mergeset_reds, gd.mergeset_reds);
+}
+
 TEST(Phase4, PreActivationRejectsMultiParentAndPostActivationAccepts) {
     auto dir = std::filesystem::temp_directory_path() / "tch-phase4-act";
     std::filesystem::remove_all(dir);
@@ -3686,6 +3760,230 @@ TEST(Phase4, RestartPersistsDagTipsAndGhostdag) {
     auto info = l2_call(restarted.rpc_url(), "tachyoncoin_getDagInfo", nlohmann::json::object());
     EXPECT_EQ(info["blue_score"].get<uint64_t>(), score);
     restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase4, RestartReplaysParallelDagParentsTopologically) {
+    // A selected-chain block can name a parallel DAG parent that is stored only as a
+    // side block. Height-order replay used to throw "block parent is not known" on restart.
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-restart-parallel";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    Hash sibling_hash{};
+    {
+        auto leader = start(cfg);
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        ASSERT_EQ(leader.tip().height, 1u);
+        Block tip1 = leader.tip();
+        State after_genesis = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+        Block sibling = mine_manual_dag(cfg, genesis, {genesis.hash()}, tip1.timestamp_ms + 5, after_genesis, seq);
+        sibling_hash = sibling.hash();
+        auto stored = leader.testing_accept(sibling);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+        auto tips_before = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+        EXPECT_GE(tips_before["count"].get<uint64_t>(), 2u);
+
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        Block merged = leader.tip();
+        EXPECT_GE(merged.parent_hashes.size(), 2u);
+        bool named_sibling = false;
+        for (const auto& p : merged.parent_hashes)
+            if (p == sibling_hash) named_sibling = true;
+        EXPECT_TRUE(named_sibling);
+        tip_hash = merged.hash();
+        state_root = leader.head().state_root;
+        height = leader.head().height;
+        leader.stop();
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, height);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    auto tips = l2_call(restarted.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 1u);
+    auto side = l2_call(restarted.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(sibling_hash)}});
+    EXPECT_EQ(side["selected_parent"], hex_encode(genesis.hash()));
+    l2_call(restarted.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    EXPECT_EQ(restarted.tip().height, height + 1);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase4, SelectedChainExtensionMatchesFullReplay) {
+    // Mining extends the selected chain through extend_selected_chain(). After a merge
+    // and several more blocks, tip/state must match a restart that rebuilds via
+    // install_selected_chain().
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-extend-eq";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    {
+        auto leader = start(cfg);
+        auto alice = Keypair::generate();
+        auto bob = Keypair::generate();
+        l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", alice.address()}, {"amount", "5"}});
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        ASSERT_GE(leader.account(alice.public_key).balance, 5 * kDecimals);
+
+        Block parent = leader.tip();
+        State pre = leader.state();
+        auto tx = Transaction::transfer(alice.public_key, bob.public_key, 1 * kDecimals, 4,
+                                        leader.account(alice.public_key).nonce, cfg.chain_id);
+        tx.sign(alice);
+        Block side;
+        side.chain_id = cfg.chain_id;
+        side.height = parent.height + 1;
+        side.parent = parent.hash();
+        side.parent_hashes = {parent.hash()};
+        side.timestamp_ms = parent.timestamp_ms + 11;
+        side.miner = seq.public_key;
+        side.txs = {tx};
+        side.bits = parent.bits;
+        auto exec = execute(pre, {tx}, cfg.chain_id, 4, fed.public_key, true, true, side.height, true);
+        side.waves = exec.waves;
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(parent.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>() + 1;
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, pre.tch_minted, true);
+        side.coinbase = subsidy + tx.fee;
+        State next = apply_coinbase_subsidy(exec.state, side.miner, side.coinbase, tx.fee, subsidy, cfg.consensus.max_supply);
+        side.state_root = next.root();
+        side.tx_root = dag_tx_root(side, {tx.hash()});
+        auto preimage = side.pow_preimage();
+        auto nonce = mine_nonce(preimage.data(), preimage.size(), side.bits);
+        ASSERT_TRUE(nonce);
+        side.nonce = *nonce;
+        side.sign(seq);
+        auto stored = leader.testing_accept(side);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+
+        for (int i = 0; i < 6; ++i) {
+            l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+            EXPECT_EQ(leader.head().state_root, leader.tip().state_root);
+            EXPECT_EQ(leader.head().block_hash, leader.tip().hash());
+            auto by_height = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", leader.tip().height}});
+            EXPECT_EQ(by_height["hash"].get<std::string>(), hex_encode(leader.tip().hash()));
+        }
+        EXPECT_EQ(leader.account(bob.public_key).balance, 1 * kDecimals);
+        EXPECT_EQ(leader.account(alice.public_key).nonce, tx.nonce + 1);
+        tip_hash = leader.tip().hash();
+        state_root = leader.head().state_root;
+        height = leader.head().height;
+        leader.stop();
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, height);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase4, MiningSkipsDeepSideTipThatWouldOverflowMergeset) {
+    // A stale side branch longer than kDagMaxMergeset must not make template
+    // construction throw. Mining still extends the selected parent and the
+    // resulting block remains consensus-valid.
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-deep-side-tip";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+    auto leader = start(cfg);
+    genesis = leader.genesis();
+
+    const uint64_t main_blocks = kDagMaxMergeset + 8;
+    const uint64_t side_blocks = kDagMaxMergeset + 1;
+    uint64_t ts = leader.tip().timestamp_ms;
+    for (uint64_t i = 0; i < main_blocks; ++i) {
+        ts += 1000;
+        leader.testing_force_mine(ts);
+    }
+    ASSERT_EQ(leader.tip().height, main_blocks);
+    Hash selected_before = leader.tip().hash();
+
+    auto fork_raw = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    Block fork = Block::from_bytes(hex_decode(fork_raw["hex"].get<std::string>()));
+    State side_state = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+    {
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(fork.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>();
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, side_state.tch_minted, true);
+        side_state = apply_coinbase_subsidy(std::move(side_state), fork.miner, fork.coinbase, 0, subsidy,
+                                            cfg.consensus.max_supply);
+    }
+
+    Block side_parent = fork;
+    uint64_t side_ts = fork.timestamp_ms;
+    Hash side_tip{};
+    for (uint64_t i = 0; i < side_blocks; ++i) {
+        side_ts += 3;
+        Block child = mine_manual_dag(cfg, side_parent, {side_parent.hash()}, side_ts, side_state, seq);
+        auto stored = leader.testing_accept(child);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored << " at side block " << i;
+        auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(child.hash())}});
+        uint64_t score = gd["blue_score"].get<uint64_t>();
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, 1, side_state.tch_minted, true);
+        side_state = apply_coinbase_subsidy(std::move(side_state), child.miner, child.coinbase, 0, subsidy,
+                                            cfg.consensus.max_supply);
+        side_parent = child;
+        side_tip = child.hash();
+    }
+    EXPECT_EQ(leader.tip().hash(), selected_before);
+    auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 2u);
+
+    ts = std::max(ts, side_ts) + 1000;
+    EXPECT_NO_THROW(leader.testing_force_mine(ts));
+    EXPECT_EQ(leader.tip().height, main_blocks + 1);
+    EXPECT_EQ(leader.tip().parent, selected_before);
+    EXPECT_FALSE(leader.tip().parent_hashes.empty());
+    bool named_selected = false;
+    bool named_side = false;
+    for (const auto& p : leader.tip().parent_hashes) {
+        if (p == selected_before) named_selected = true;
+        if (p == side_tip) named_side = true;
+    }
+    EXPECT_TRUE(named_selected);
+    EXPECT_FALSE(named_side);
+    auto mined_gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(leader.tip().hash())}});
+    EXPECT_EQ(mined_gd["selected_parent"], hex_encode(selected_before));
+    EXPECT_LE(mined_gd["mergeset_blues"].size() + mined_gd["mergeset_reds"].size(), kDagMaxMergeset + 1);
+
+    leader.stop();
     std::filesystem::remove_all(dir);
 }
 

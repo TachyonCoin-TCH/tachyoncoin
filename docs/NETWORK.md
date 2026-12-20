@@ -23,7 +23,7 @@ Relay layer only. Nothing here changes block validity, proof of work, rewards, t
 - **Compact blocks (protocol v3).** New tips are pushed as `cmpctblock` (header, SipHash-2-4 short
   tx ids). The receiver rebuilds the block from its mempool; missing indexes are fetched with
   `getblocktxn` / `blocktxn`. v1/v2 peers still use `inv` / `getdata`. Sessions stay up with ping/pong.
-- **Peers.** Seeds come from: the built-in list (mainnet: the public seed listed in src/network.cpp), seednode = [...] in the
+- **Peers.** Seeds come from: the built-in list (mainnet: 157.151.174.233:9733 first, then 96.234.150.13:9733, listed in src/network.cpp), seednode = [...] in the
   config, <datadir>/seeds.txt (one HOST:PORT per line), --seednode HOST:PORT, TACHYON_SEEDS=H:P,H:P, and
   DNS seeds (dnsseed = [...], --dnsseed, TACHYON_DNS_SEEDS; every A record is used).
   TACHYON_NO_DEFAULT_SEEDS=1 or --no-default-seeds skips the built-in list. Nodes exchange addresses

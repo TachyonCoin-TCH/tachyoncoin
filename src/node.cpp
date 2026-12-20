@@ -6,9 +6,13 @@
 #include "tachyoncoin/snapshot.hpp"
 #include "tachyoncoin/undo.hpp"
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -259,6 +263,7 @@ public:
     uint64_t fallback_replay_reorgs_count = 0;
     // Local DB replay already accepted these blocks. Linkage, bits, and state
     // roots are still checked; RandomX hashing is skipped for trusted headers.
+    // Network blocks always take the hash check, off the node lock.
     bool replaying_local = false;
     bool persist_accept = true;
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_index;
@@ -404,7 +409,8 @@ public:
             write_snapshot(true);
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
             log_line("info", std::string("bootstrap: ") + (used_snapshot ? "snapshot" : "genesis-replay") + " height=" +
-                                 std::to_string(this->tip().height) + " ms=" + std::to_string(ms));
+                                 std::to_string(this->tip().height) + " ms=" + std::to_string(ms) +
+                                 " dag_tips=" + std::to_string(dag_tips.size()));
         } else {
             install_genesis(std::move(genesis), true);
         }
@@ -1036,6 +1042,78 @@ public:
         return st;
     }
 
+    // Hand freed heap pages back to the OS (at most every 10 s) so the per-block allocation churn of the
+    // DAG bookkeeping cannot ratchet RSS upward through fragmentation.
+    void trim_heap_throttled() {
+#ifdef __GLIBC__
+        uint64_t now = now_ms();
+        if (now - last_trim_ms < 10000) return;
+        last_trim_ms = now;
+        malloc_trim(0);
+#endif
+    }
+#ifdef __GLIBC__
+    uint64_t last_trim_ms = 0;
+#endif
+
+    // Lightweight memory accounting for the leader log: container sizes plus glibc heap in-use vs mapped.
+    std::string mem_report() const {
+        uint64_t rss_kb = 0;
+#ifdef __linux__
+        {
+            std::ifstream f("/proc/self/statm");
+            uint64_t total = 0, res = 0;
+            if (f >> total >> res) rss_kb = res * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) / 1024;
+        }
+#endif
+        std::ostringstream os;
+        os << " mem rss_mb=" << rss_kb / 1024;
+#ifdef __GLIBC__
+        struct mallinfo2 mi = mallinfo2();
+        os << " heap_used_mb=" << mi.uordblks / (1024 * 1024)
+           << " heap_free_mb=" << mi.fordblks / (1024 * 1024) << " heap_mapped_mb=" << (mi.arena + mi.hblkhd) / (1024 * 1024);
+#endif
+        os << " all_blocks=" << all_blocks.size() << " dag_states=" << dag_states.size() << " snapshots=" << snapshots.size()
+           << " undos=" << undos.size() << " ghostdag=" << ghostdag.size() << " blocks=" << blocks.size()
+           << " included=" << included.size() << " receipts=" << receipts.size() << " accounts=" << state.accounts.size()
+           << " shielded_leaves=" << state.shielded_tree.leaves().size();
+        return os.str();
+    }
+
+    // Fast path for the common case where the new virtual selected chain simply extends the installed one:
+    // add only the new selected-chain blocks (and their mergesets) instead of re-copying every block and
+    // State snapshot of the whole chain (O(chain length) allocations per mined block). Returns false when the
+    // preconditions do not hold so the caller can fall back to install_selected_chain().
+    bool extend_selected_chain(const std::vector<Hash>& new_path, size_t from) {
+        if (blocks.empty() || from == 0 || from > new_path.size() || tip().hash() != new_path[from - 1]) return false;
+        for (size_t k = from; k < new_path.size(); ++k) {
+            if (!all_blocks.count(new_path[k]) || !ghostdag.count(new_path[k])) return false;
+        }
+        auto tip_state = dag_states.find(new_path.back());
+        if (tip_state == dag_states.end()) return false;
+        for (size_t k = from; k < new_path.size(); ++k) {
+            const Hash& h = new_path[k];
+            const Block& b = all_blocks.at(h);
+            const GhostdagData& gd = ghostdag.at(h);
+            by_hash[h] = b.height;
+            blocks[b.height] = b;
+            if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+            for (const auto& tx : b.txs) included.insert(tx.hash());
+            auto add_merged = [&](const Hash& mh) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                by_hash[mh] = it->second.height;
+                for (const auto& tx : it->second.txs) included.insert(tx.hash());
+            };
+            for (const auto& mh : gd.mergeset_blues)
+                if (mh != gd.selected_parent) add_merged(mh);
+            for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+        }
+        state = tip_state->second;
+        virtual_tip = new_path.back();
+        return true;
+    }
+
     void install_selected_chain(const Hash& tip_hash) {
         std::vector<Block> path;
         Hash cursor = tip_hash;
@@ -1286,19 +1364,35 @@ public:
 
     uint64_t current_min_fee() const { return min_fee_for(tip().height + 1, tip().hash()); }
 
-    void check_pow(const Block& block) const {
-        uint32_t expected = expected_bits(block.height, block.parent);
-        if (block.bits != expected) throw Error("proof-of-work bits do not match the retarget");
-        auto header = block.pow_preimage();
-        if (!replaying_local) {
-            if (randomx_active(block.height)) {
-                Hash seed = randomx_seed_for(block.height, block.parent);
-                if (!randomx_header_meets(seed, header.data(), header.size(), block.bits))
-                    throw Error("proof of work is not valid");
-            } else if (!header_meets(header.data(), header.size(), block.bits)) {
+    struct PowJob {
+        bool randomx = false;
+        Hash seed{};
+        uint32_t bits = 0;
+        std::vector<uint8_t> header;
+    };
+
+    PowJob pow_job(const Block& block) const {
+        PowJob job;
+        job.bits = expected_bits(block.height, block.parent);
+        if (block.bits != job.bits) throw Error("proof-of-work bits do not match the retarget");
+        job.header = block.pow_preimage();
+        job.randomx = randomx_active(block.height);
+        if (job.randomx) job.seed = randomx_seed_for(block.height, block.parent);
+        return job;
+    }
+
+    static void verify_pow_job(const PowJob& job) {
+        if (job.randomx) {
+            if (!randomx_header_meets(job.seed, job.header.data(), job.header.size(), job.bits))
                 throw Error("proof of work is not valid");
-            }
+        } else if (!header_meets(job.header.data(), job.header.size(), job.bits)) {
+            throw Error("proof of work is not valid");
         }
+    }
+
+    void check_pow(const Block& block, bool skip_hash = false) const {
+        auto job = pow_job(block);
+        if (!skip_hash && !replaying_local) verify_pow_job(job);
         check_phase2_limits(block);
     }
 
@@ -1351,7 +1445,7 @@ public:
             for (const auto& h : hashes)
                 if (!seen.insert(h).second) throw Error("duplicate transaction in block");
         }
-        check_pow(block);
+        check_pow(block, skip_pow_hash);
         // (C-2: the post-fork tx_root that binds the header fields was already checked above.)
         State before = state;
         Hash prev_tip_hash = tipb.hash();
@@ -1439,6 +1533,8 @@ public:
         return it == work.end() ? Hash{} : it->second;
     }
 
+    bool skip_pow_hash = false;
+
     bool accept_dag_block(Block block) {
         Hash hash = block.hash();
         if (block.parent_hashes.empty()) throw Error("DAG block is missing parent_hashes");
@@ -1479,7 +1575,7 @@ public:
             for (const auto& tx : block.txs)
                 if (!seen.insert(tx.hash()).second) throw Error("duplicate transaction in block");
         }
-        check_pow(block);
+        check_pow(block, skip_pow_hash);
         if (!cfg.consensus.pq_activation_height || block.height >= cfg.consensus.pq_activation_height) {
         } else if (is_pq_account(block.miner)) {
             throw Error("post-quantum miner payout address is not active yet");
@@ -1603,7 +1699,7 @@ public:
         }
         if (i == old_path.size()) {
             // Simple extension of the current selected chain: no disconnect.
-            extend_selected_chain(new_virtual);
+            if (!extend_selected_chain(new_path, i)) install_selected_chain(new_virtual);
             return;
         }
         bool can_undo = true;
@@ -1637,9 +1733,14 @@ public:
         }
     }
 
-    bool accept_block(Block block) {
+    bool accept_block(Block block, bool pow_hash_done = false) {
         Hash hash = block.hash();
         if (all_blocks.count(hash)) return false;
+        skip_pow_hash = pow_hash_done;
+        struct ClearSkip {
+            bool& flag;
+            ~ClearSkip() { flag = false; }
+        } clear_skip{skip_pow_hash};
         // Every block that gets into all_blocks has passed the body check, so a stored block always
         // matches its hash. A mutated twin therefore never shadows the real block (the old code stored
         // side blocks after the PoW check only, so one could poison a branch and make a later reorg fail).
@@ -1654,7 +1755,7 @@ public:
             return true;
         }
         if (block.parent != Hash{} && !all_blocks.count(block.parent)) throw Error("block parent is not known");
-        check_pow(block);
+        check_pow(block, skip_pow_hash);
         // A block at a checkpointed height must match the checkpoint, even on a side branch (H-3/H-4).
         if (auto expect = checkpoint_hash(cfg.network, block.height)) {
             if (hash != *expect) throw Error("side block does not match the checkpoint");
@@ -2025,13 +2126,24 @@ public:
                 if (a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             });
+            // Always extend the selected parent. Extra tips are included only when the
+            // resulting mergeset stays within the consensus bound, so a deep stale side
+            // branch cannot make template construction throw "DAG mergeset exceeds...".
+            Hash selected = pick_virtual_tip();
+            if (!dag_tips.count(selected)) selected = ranked.empty() ? parent : ranked.front().second;
+            parents.push_back(selected);
+            auto view = dag_view();
             for (const auto& [w, h] : ranked) {
                 (void)w;
-                parents.push_back(h);
+                if (h == selected) continue;
                 if (parents.size() >= kMaxDagParents) break;
+                std::vector<Hash> trial = parents;
+                trial.push_back(h);
+                if (dag_mergeset_size(view, trial) > kDagMaxMergeset) continue;
+                parents.push_back(h);
             }
             if (parents.empty()) parents.push_back(parent);
-            parent = selected_parent_hash(dag_view(), parents);
+            parent = selected_parent_hash(view, parents);
             height = all_blocks.at(parent).height + 1;
         }
         std::vector<Hash> tx_hashes;
@@ -2146,7 +2258,8 @@ public:
         mempool = std::move(next_pool);
         for (const auto& h : remove)
             if (!included_now.count(h)) store.delete_mempool(h);
-        log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()));
+        log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()) + mem_report());
+        trim_heap_throttled();
     }
 
     Hash force_mine(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr) {
@@ -2445,7 +2558,6 @@ static constexpr size_t kMaxRpcBodyBytes = 1024 * 1024;        // 1 MB body cap 
 static constexpr int kMaxRpcNesting = 64;                      // JSON nesting depth limit (H-1)
 static constexpr int kRpcIoTimeoutSecs = 10;                   // socket read/write timeout (M-3)
 static constexpr int kMaxRpcConnections = 32;                  // concurrent RPC connections (M-3)
-static constexpr int kRpcBusyWaitMs = 2000;                    // how long a request may wait for a free slot
 
 struct HttpRequest {
     std::string headers;  // request line + header lines, as received
@@ -3868,13 +3980,13 @@ void handle_rpc_connection(int fd, std::shared_ptr<Handle::Shared> shared) {
 }
 
 void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
-    std::vector<std::thread> workers;
     while (!shared->stop.load()) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(listen_fd, &fds);
-        timeval tv{0, 200000};
-        int ready = select(listen_fd + 1, &fds, nullptr, nullptr, &tv);
+        // poll(), unlike select()+FD_SET, keeps accepting after the process has opened
+        // more than FD_SETSIZE descriptors (LevelDB plus peer sockets on a long-lived seed).
+        pollfd pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        int ready = poll(&pfd, 1, 200);
         if (ready <= 0) continue;
         int fd = accept(listen_fd, nullptr, nullptr);
         if (fd < 0) continue;
@@ -3882,37 +3994,32 @@ void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
         timeval io{kRpcIoTimeoutSecs, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof(io));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof(io));
-        // M-3: bound concurrent RPC connections. Wait briefly for a free slot, then refuse.
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRpcBusyWaitMs);
-        while (shared->inflight.load() >= kMaxRpcConnections && !shared->stop.load() &&
-               std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Refuse immediately when the handler pool is full. Waiting here stops accept()
+        // and lets the kernel listen backlog fill, which shows up as NODE OFFLINE.
         if (shared->inflight.load() >= kMaxRpcConnections || shared->stop.load()) {
             if (!shared->stop.load())
                 send_rpc_reply(fd, 503, "Service Unavailable", rpc_error_json(-32000, "too many RPC connections, try again"));
             ::close(fd);
             continue;
         }
-        if (workers.size() > static_cast<size_t>(kMaxRpcConnections) * 2) {
-            for (auto& w : workers) if (w.joinable()) w.join();
-            workers.clear();
-        }
+        // Detach each worker so the accept loop never stalls waiting to join a long-running
+        // RPC call (e.g. tachyoncoin_generate or wait_for). Shutdown waits for inflight == 0.
         shared->inflight.fetch_add(1);
         try {
-            workers.emplace_back([fd, shared] {
+            std::thread([fd, shared] {
                 try {
                     handle_rpc_connection(fd, shared);
                 } catch (...) {
                     ::close(fd);
                 }
                 shared->inflight.fetch_sub(1);
-            });
+            }).detach();
         } catch (const std::exception&) {
             shared->inflight.fetch_sub(1);
             ::close(fd);
         }
     }
-    for (auto& w : workers) if (w.joinable()) w.join();
+    while (shared->inflight.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
 void bitcoin_tick(Handle::Shared& shared, BitcoinRpc& rpc, const BitcoinConfig& cfg, bool& checked) {
@@ -4064,12 +4171,26 @@ void sync_follower(Handle::Shared& shared, const std::string& peer, const std::o
                 }
             }
         }
+        detail::Node::PowJob pow;
+        {
+            std::lock_guard lock(shared.mu);
+            if (shared.node->tip().height >= block.height) {
+                height = shared.node->tip().height;
+                continue;
+            }
+            if (shared.node->all_blocks.count(block.hash())) {
+                height = shared.node->tip().height;
+                continue;
+            }
+            pow = shared.node->pow_job(block);
+        }
+        detail::Node::verify_pow_job(pow);
         std::lock_guard lock(shared.mu);
         if (shared.node->tip().height >= block.height) {
             height = shared.node->tip().height;
             continue;
         }
-        shared.node->accept_block(std::move(block));
+        shared.node->accept_block(std::move(block), true);
         height = shared.node->tip().height;
         shared.cv.notify_all();
     }
@@ -4470,8 +4591,17 @@ Handle start(NodeConfig cfg) {
         pc.on_block = [shared](const std::vector<uint8_t>& raw) {
             try {
                 Block block = Block::from_bytes(raw);
+                detail::Node::PowJob pow;
+                {
+                    std::lock_guard lock(shared->mu);
+                    if (shared->node->all_blocks.count(block.hash())) return BlockVerdict::Ok;
+                    // Parent lookup and the bits/seed snapshot stay under the lock. The
+                    // RandomX/SHA hash itself runs unlocked so RPC can still answer.
+                    pow = shared->node->pow_job(block);
+                }
+                detail::Node::verify_pow_job(pow);
                 std::lock_guard lock(shared->mu);
-                shared->node->accept_block(std::move(block));
+                shared->node->accept_block(std::move(block), true);
                 shared->cv.notify_all();
                 return BlockVerdict::Ok;
             } catch (const BlockBodyError& e) {

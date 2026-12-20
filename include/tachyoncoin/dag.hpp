@@ -60,6 +60,9 @@ Hash selected_parent_hash(const DagView& view, const std::vector<Hash>& parents)
 std::set<Hash> dag_past(const DagView& view, const Hash& start, bool include_self);
 bool dag_is_ancestor(const DagView& view, const Hash& ancestor, const Hash& descendant);
 bool dag_in_anticone(const DagView& view, const Hash& a, const Hash& b);
+// Mergeset cardinality for these parents. Does not throw when the set exceeds
+// kDagMaxMergeset; mining uses this to skip tips that would make a template invalid.
+size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents);
 
 // Mergeset of `parents` relative to `selected`. Single-parent lists return empty.
 // `mergeset_blocks_full` always walks dag_past to genesis and is the reference

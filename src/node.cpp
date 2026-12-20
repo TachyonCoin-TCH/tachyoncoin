@@ -23,9 +23,11 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -273,6 +275,10 @@ public:
         std::vector<uint64_t> window;
     };
     mutable std::map<Hash, FeeCursor> fee_cursors;
+    // Best ready-peer height, or nullopt when no peer is ready. Used only to pause mining while
+    // this node is still catching up; consensus never reads it.
+    std::function<std::optional<uint64_t>()> best_ready_peer_height;
+    static constexpr uint64_t kMiningSyncTolerance = 2;
 
     explicit Node(NodeConfig c)
         : cfg(std::move(c)),
@@ -914,6 +920,21 @@ public:
         if (!block.parent_hashes.empty()) return block.parent_hashes;
         if (block.parent != Hash{}) return {block.parent};
         return {};
+    }
+
+    bool parents_known(const Block& block) const {
+        auto parents = block_parents(block);
+        if (parents.empty()) return block.height == 0;
+        for (const auto& p : parents)
+            if (!all_blocks.count(p)) return false;
+        return true;
+    }
+
+    bool behind_connected_peers() const {
+        if (!best_ready_peer_height) return false;
+        auto best = best_ready_peer_height();
+        if (!best) return false;  // 0 ready peers: isolated / test mining is allowed
+        return tip().height + kMiningSyncTolerance < *best;
     }
 
     void persist_dag_meta(const Hash& hash) {
@@ -2075,6 +2096,10 @@ public:
 
     void produce(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr, bool force = false) {
         if (!cfg.is_leader()) return;
+        if (behind_connected_peers()) {
+            if (force) throw Error("mining paused: node is behind connected peers");
+            return;
+        }
         uint64_t slot = cfg.slot_ms == 0 ? now : now / cfg.slot_ms;
         if (last_slot && *last_slot == slot) return;
         last_slot = slot;
@@ -4582,7 +4607,14 @@ Handle start(NodeConfig cfg) {
             }
             return out;
         };
+        pc.have_block = [shared](const Hash& hash) {
+            std::lock_guard lock(shared->mu);
+            return shared->node->all_blocks.count(hash) != 0;
+        };
         pc.block_bytes = [shared](const Hash& hash) {
+            // Serves selected-chain blocks and stored side-DAG blocks. getdata is by hash, so a
+            // peer that is missing a merge parent can fetch that parent even when it is not on
+            // our selected chain. hashes_after stays selected-chain-only for IBD paging.
             std::lock_guard lock(shared->mu);
             auto it = shared->node->all_blocks.find(hash);
             if (it == shared->node->all_blocks.end()) return std::optional<std::vector<uint8_t>>{};
@@ -4595,6 +4627,9 @@ Handle start(NodeConfig cfg) {
                 {
                     std::lock_guard lock(shared->mu);
                     if (shared->node->all_blocks.count(block.hash())) return BlockVerdict::Ok;
+                    // Missing parents are an orphan, not a validation failure. Skip RandomX/SHA
+                    // until the parents are present so an orphan flood cannot pin hashing threads.
+                    if (!shared->node->parents_known(block)) return BlockVerdict::Orphan;
                     // Parent lookup and the bits/seed snapshot stay under the lock. The
                     // RandomX/SHA hash itself runs unlocked so RPC can still answer.
                     pow = shared->node->pow_job(block);
@@ -4680,6 +4715,18 @@ Handle start(NodeConfig cfg) {
         };
         shared->p2p = std::make_unique<P2pNode>(std::move(pc));
         shared->p2p->start();
+        shared->node->best_ready_peer_height = [shared]() -> std::optional<uint64_t> {
+            if (!shared->p2p) return std::nullopt;
+            bool any = false;
+            uint64_t best = 0;
+            for (const auto& p : shared->p2p->peers()) {
+                if (!p.ready) continue;
+                any = true;
+                if (p.height > best) best = p.height;
+            }
+            if (!any) return std::nullopt;
+            return best;
+        };
     }
     handle.threads.emplace_back([fd, shared] { serve(fd, shared); });
     handle.threads.emplace_back([shared] { slot_loop(shared); });

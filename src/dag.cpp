@@ -123,9 +123,7 @@ bool dag_in_anticone(const DagView& view, const Hash& a, const Hash& b) {
     return !dag_is_ancestor(view, a, b) && !dag_is_ancestor(view, b, a);
 }
 
-namespace {
-
-std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
     auto past_sp = dag_past(view, selected, true);
     std::set<Hash> merge;
     for (const auto& p : parents) {
@@ -138,6 +136,13 @@ std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const s
     for (const auto& h : merge) {
         if (!past_sp.count(h)) out.push_back(h);
     }
+    return out;
+}
+
+namespace {
+
+std::vector<Hash> mergeset_of(const DagView& view, const Hash& selected, const std::vector<Hash>& parents) {
+    auto out = mergeset_blocks(view, selected, parents);
     if (out.size() > kDagMaxMergeset) throw Error("DAG mergeset exceeds the consensus bound");
     return out;
 }
@@ -184,18 +189,40 @@ std::vector<Hash> order_mergeset(const DagView& view, std::vector<Hash> mergeset
     return ordered;
 }
 
-bool blue_candidate_ok(const DagView& view, const Hash& candidate, const std::vector<Hash>& blues, uint32_t k) {
+// ghostdag_run asks dag_in_anticone thousands of times per block. Each uncached
+// call rewalks dag_past, which freezes the node lock on a large DAG. Cache each
+// block's past for the duration of one GHOSTDAG run; the coloring result is unchanged.
+struct PastCache {
+    const DagView& view;
+    std::map<Hash, std::set<Hash>> past;
+    explicit PastCache(const DagView& v) : view(v) {}
+    const std::set<Hash>& of(const Hash& h) {
+        auto it = past.find(h);
+        if (it != past.end()) return it->second;
+        return past.emplace(h, dag_past(view, h, false)).first->second;
+    }
+    bool ancestor(const Hash& ancestor, const Hash& descendant) {
+        if (ancestor == descendant) return true;
+        return of(descendant).count(ancestor) != 0;
+    }
+    bool anticone(const Hash& a, const Hash& b) {
+        if (a == b) return false;
+        return !ancestor(a, b) && !ancestor(b, a);
+    }
+};
+
+bool blue_candidate_ok(PastCache& cache, const Hash& candidate, const std::vector<Hash>& blues, uint32_t k) {
     uint32_t cand_anti = 0;
     for (const auto& b : blues) {
-        if (dag_in_anticone(view, candidate, b)) ++cand_anti;
+        if (cache.anticone(candidate, b)) ++cand_anti;
     }
     if (cand_anti > k) return false;
     for (const auto& b : blues) {
-        if (!dag_in_anticone(view, candidate, b)) continue;
+        if (!cache.anticone(candidate, b)) continue;
         uint32_t anti = 1;  // candidate itself
         for (const auto& o : blues) {
             if (o == b) continue;
-            if (dag_in_anticone(view, b, o)) ++anti;
+            if (cache.anticone(b, o)) ++anti;
         }
         if (anti > k) return false;
     }
@@ -203,6 +230,12 @@ bool blue_candidate_ok(const DagView& view, const Hash& candidate, const std::ve
 }
 
 }  // namespace
+
+size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents) {
+    if (parents.empty()) return 0;
+    Hash selected = selected_parent_hash(view, parents);
+    return mergeset_blocks(view, selected, parents).size();
+}
 
 GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_in, uint32_t k) {
     auto parents = parents_in;
@@ -215,8 +248,9 @@ GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_
 
     out.mergeset_blues.push_back(out.selected_parent);
     auto mergeset = order_mergeset(view, mergeset_of(view, out.selected_parent, parents));
+    PastCache cache(view);
     for (const auto& cand : mergeset) {
-        if (blue_candidate_ok(view, cand, out.mergeset_blues, k)) out.mergeset_blues.push_back(cand);
+        if (blue_candidate_ok(cache, cand, out.mergeset_blues, k)) out.mergeset_blues.push_back(cand);
         else out.mergeset_reds.push_back(cand);
     }
     out.blue_score = sp.blue_score + out.mergeset_blues.size();

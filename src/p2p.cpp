@@ -5,6 +5,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1314,12 +1315,10 @@ struct P2pNode::Impl {
 
     void accept_loop() {
         while (!stop.load() && listen_fd >= 0) {
-            fd_set fds;
-            FD_ZERO(&fds);
-            FD_SET(listen_fd, &fds);
-            timeval tv{};
-            tv.tv_usec = 200000;
-            if (::select(listen_fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+            pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 200) <= 0) continue;
             sockaddr_in in{};
             socklen_t len = sizeof(in);
             int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&in), &len);

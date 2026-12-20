@@ -889,7 +889,7 @@ class Bridge:
                 mining = self.mining_live
             if url and live:
                 try:
-                    stats = rpc_call(url, "tachyoncoin_gethashstats", timeout=1.5)
+                    stats = rpc_call(url, "tachyoncoin_gethashstats", timeout=4.0)
                     total = stats.get("hashes_total") if isinstance(stats, dict) else None
                     server_ms = stats.get("server_ms") if isinstance(stats, dict) else None
                     if total is None or server_ms is None:
@@ -954,29 +954,28 @@ class Bridge:
                         self.live_error = str(exc)
                     continue
             with self._mu:
-                self.live_ok = False
-                if not self.live_error:
-                    self.live_error = "no node"
+                err = self.live_error or "no node"
+            self._note_failure(err)
             return
         self._read_node(url)
 
     def _read_node(self, url: str) -> None:
-        head = rpc_call(url, "tachyoncoin_getChainHead", timeout=1.5)
-        supply = rpc_call(url, "tachyoncoin_getsupply", timeout=1.5)
-        info = rpc_call(url, "tachyoncoin_getmininginfo", timeout=1.5)
+        head = rpc_call(url, "tachyoncoin_getChainHead", timeout=5.0)
+        supply = rpc_call(url, "tachyoncoin_getsupply", timeout=5.0)
+        info = rpc_call(url, "tachyoncoin_getmininginfo", timeout=5.0)
         display_address = self.wallet.address
         if self.setup.get("network") == "mainnet":
             display_address = configured_payout(self.data_dir) or self.wallet.address
-        account = rpc_call(url, "tachyoncoin_getAccount", {"address": display_address}, timeout=1.5)
+        account = rpc_call(url, "tachyoncoin_getAccount", {"address": display_address}, timeout=5.0)
         try:
-            net = rpc_call(url, "tachyoncoin_getNetworkInfo", timeout=1.5)
+            net = rpc_call(url, "tachyoncoin_getNetworkInfo", timeout=5.0)
             peers = as_int(net.get("inbound")) + as_int(net.get("outbound"))
         except Exception:
             peers = None
         peer_height = None
         if peers:
             try:
-                pinfo = rpc_call(url, "tachyoncoin_getPeerInfo", timeout=1.5)
+                pinfo = rpc_call(url, "tachyoncoin_getPeerInfo", timeout=5.0)
                 hs = [as_int(p.get("height")) for p in (pinfo.get("peers") or []) if p.get("height") is not None and p.get("ready", True)]
                 peer_height = max(hs) if hs else None
             except Exception:
@@ -990,7 +989,7 @@ class Bridge:
         except Exception:
             pass
         try:
-            fees = rpc_call(url, "tachyoncoin_getFeeSchedule", timeout=1.5)
+            fees = rpc_call(url, "tachyoncoin_getFeeSchedule", timeout=5.0)
             fee = as_int(fees.get("min_fee"), 1)
         except Exception:
             fee = as_int(head.get("min_fee"), 1)
@@ -1015,7 +1014,7 @@ class Bridge:
         start = max(0, height - 7)
         for block_height in range(height, start - 1, -1):
             try:
-                raw = rpc_call(url, "tachyoncoin_getBlockByHeight", {"height": block_height}, timeout=2.0)
+                raw = rpc_call(url, "tachyoncoin_getBlockByHeight", {"height": block_height}, timeout=5.0)
             except Exception:
                 continue
             parsed = parse_block_header(str(raw.get("hex") or ""))
@@ -1051,7 +1050,7 @@ class Bridge:
         miner_balance = 0
         if miner_address:
             try:
-                miner_account = rpc_call(url, "tachyoncoin_getAccount", {"address": miner_address}, timeout=1.5)
+                miner_account = rpc_call(url, "tachyoncoin_getAccount", {"address": miner_address}, timeout=5.0)
                 miner_balance = as_int(miner_account.get("balance"))
             except Exception:
                 miner_balance = 0

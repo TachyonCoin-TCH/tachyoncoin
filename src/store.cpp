@@ -1,5 +1,6 @@
 #include "tachyoncoin/store.hpp"
 
+#include <leveldb/cache.h>
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
 
@@ -45,13 +46,22 @@ uint64_t be64(std::string_view s) {
 
 struct Store::Impl {
     leveldb::DB* db = nullptr;
-    ~Impl() { delete db; }
+    leveldb::Cache* cache = nullptr;
+    ~Impl() {
+        delete db;
+        delete cache;
+    }
 };
 
 Store::Store(const std::string& path) : impl_(new Impl) {
     std::filesystem::create_directories(std::filesystem::path(path).parent_path());
     leveldb::Options opt;
     opt.create_if_missing = true;
+    // Keep LevelDB's own caches small so a relay node stays inside a 1 GB VM.
+    opt.write_buffer_size = 2 << 20;
+    opt.max_open_files = 64;
+    impl_->cache = leveldb::NewLRUCache(4 << 20);
+    opt.block_cache = impl_->cache;
     auto status = leveldb::DB::Open(opt, path, &impl_->db);
     if (!status.ok()) throw Error(status.ToString());
 }

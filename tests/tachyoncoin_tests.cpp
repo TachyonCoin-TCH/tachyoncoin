@@ -3340,6 +3340,24 @@ Block mine_manual_dag(const NodeConfig& cfg, const Block& selected, const std::v
     return b;
 }
 
+State linear_dag_post_state(const NodeConfig& cfg, State pre, const Block& parent, const Block& child) {
+    uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), parent.height + 1, cfg.consensus.dag_activation_height,
+                                        pre.tch_minted, true);
+    return apply_coinbase_subsidy(std::move(pre), child.miner, child.coinbase, 0, subsidy, cfg.consensus.max_supply);
+}
+
+void expect_contiguous_height_index(const std::string& data_dir, uint64_t tip_height) {
+    Store store(data_dir + "/chain.leveldb");
+    ASSERT_TRUE(store.tip().has_value());
+    EXPECT_EQ(*store.tip(), tip_height);
+    for (uint64_t h = 0; h <= tip_height; ++h) {
+        auto raw = store.get_block(h);
+        ASSERT_TRUE(raw.has_value()) << "missing b:" << h;
+        Block block = Block::from_bytes(*raw);
+        EXPECT_EQ(block.height, h);
+    }
+}
+
 }  // namespace
 
 TEST(Phase4, ConstantsAndActivationDefaults) {
@@ -4998,5 +5016,205 @@ TEST(ColdStart, ReplayKeepsLiveStateAndPastIndexesBounded) {
     restarted.testing_force_mine(1'700'000'000'000 + kBlocks * 1000);
     EXPECT_EQ(restarted.tip().height, static_cast<uint64_t>(kBlocks + 1));
     restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Phase4, MultiHeightDagExtensionAndReorgSurviveRestart) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-phase4-height-index";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    text = dag_toml(dir, seq, prover, faucet, fed, ghex, 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    {
+        auto leader = start(cfg);
+        genesis = leader.genesis();
+        State after_genesis = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+
+        // Bushy selected chain: extra siblings raise blue work without raising height as fast
+        // as a long linear side chain.
+        uint64_t ts = leader.tip().timestamp_ms;
+        ts += 1000;
+        leader.testing_force_mine(ts);
+        for (int round = 0; round < 4; ++round) {
+            Block parent = leader.tip();
+            State parent_state = leader.state();
+            for (int s = 0; s < 5; ++s) {
+                Block sibling = mine_manual_dag(cfg, parent, {parent.hash()}, ts + 10 + s, parent_state, seq);
+                auto stored = leader.testing_accept(sibling);
+                EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+            }
+            ts += 1000;
+            leader.testing_force_mine(ts);
+        }
+
+        ASSERT_GE(leader.tip().height, 4u);
+        uint64_t bushy_height = leader.tip().height;
+        Hash bushy_tip = leader.tip().hash();
+
+        Block side_parent = genesis;
+        State side_state = after_genesis;
+        bool jumped = false;
+        uint64_t height_before_jump = leader.tip().height;
+        for (int i = 0; i < 48; ++i) {
+            ts += 7;
+            Block side = mine_manual_dag(cfg, side_parent, {side_parent.hash()}, ts, side_state, seq);
+            auto accepted = leader.testing_accept(side);
+            ASSERT_TRUE(accepted == "stored" || accepted == "extended") << accepted;
+            side_state = linear_dag_post_state(cfg, side_state, side_parent, side);
+            side_parent = side;
+            if (accepted == "extended" && leader.tip().height > height_before_jump + 1) {
+                jumped = true;
+                break;
+            }
+            if (accepted == "extended") height_before_jump = leader.tip().height;
+        }
+        ASSERT_TRUE(jumped) << "side chain never produced a multi-height selected-chain jump; bushy_height="
+                            << bushy_height << " tip=" << leader.tip().height;
+        EXPECT_NE(leader.tip().hash(), bushy_tip);
+        EXPECT_GT(leader.tip().height, bushy_height);
+        for (uint64_t h = 0; h <= leader.tip().height; ++h) {
+            auto by_height = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", h}});
+            EXPECT_EQ(by_height["height"].get<uint64_t>(), h);
+        }
+
+        // Make the new selected chain bushy again so a later linear branch can grow taller
+        // than the tip while remaining lighter, then reorg by more than one height.
+        ts = std::max(ts, leader.tip().timestamp_ms);
+        for (int round = 0; round < 3; ++round) {
+            Block parent = leader.tip();
+            State parent_state = leader.state();
+            for (int s = 0; s < 5; ++s) {
+                Block sibling = mine_manual_dag(cfg, parent, {parent.hash()}, ts + 10 + s, parent_state, seq);
+                auto stored = leader.testing_accept(sibling);
+                EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+            }
+            ts += 1000;
+            leader.testing_force_mine(ts);
+        }
+
+        Hash first_reorg_tip = leader.tip().hash();
+        uint64_t first_reorg_height = leader.tip().height;
+        Block alt_parent = genesis;
+        State alt_state = after_genesis;
+        bool reorged = false;
+        uint64_t before_reorg = leader.tip().height;
+        for (int i = 0; i < 96; ++i) {
+            ts += 11;
+            Block alt = mine_manual_dag(cfg, alt_parent, {alt_parent.hash()}, ts, alt_state, seq);
+            auto accepted = leader.testing_accept(alt);
+            ASSERT_TRUE(accepted == "stored" || accepted == "extended") << accepted;
+            alt_state = linear_dag_post_state(cfg, alt_state, alt_parent, alt);
+            alt_parent = alt;
+            if (accepted == "extended" && leader.tip().height > before_reorg + 1) {
+                reorged = true;
+                break;
+            }
+            if (accepted == "extended") before_reorg = leader.tip().height;
+        }
+        ASSERT_TRUE(reorged) << "second linear branch never produced a multi-height reorg; height="
+                             << leader.tip().height << " first_reorg_height=" << first_reorg_height;
+        EXPECT_NE(leader.tip().hash(), first_reorg_tip);
+        for (uint64_t h = 0; h <= leader.tip().height; ++h) {
+            auto by_height = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", h}});
+            EXPECT_EQ(by_height["height"].get<uint64_t>(), h);
+        }
+
+        tip_hash = leader.tip().hash();
+        state_root = leader.head().state_root;
+        height = leader.head().height;
+        EXPECT_EQ(leader.tip().state_root, state_root);
+        leader.stop();
+    }
+
+    expect_contiguous_height_index(cfg.data_dir, height);
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.head().height, height);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    EXPECT_EQ(restarted.state().root(), state_root);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ColdStart, BootstrapRepairsMissingHeightIndexFromDagBlocks) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-height-holes";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    {
+        auto leader = start(cfg);
+        for (int i = 0; i < 16; ++i) leader.testing_force_mine(1'700'000'000'000 + i * 1000);
+        Block tip1 = leader.tip();
+        State after_genesis = apply_coinbase(State{}, leader.genesis().miner, leader.genesis().coinbase, 0, 0,
+                                             cfg.consensus.emission());
+        Block sibling = mine_manual_dag(cfg, leader.genesis(), {leader.genesis().hash()}, tip1.timestamp_ms + 5,
+                                        after_genesis, seq);
+        auto stored = leader.testing_accept(sibling);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+        leader.testing_force_mine(tip1.timestamp_ms + 2000);
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        height = leader.tip().height;
+        leader.stop();
+    }
+
+    expect_contiguous_height_index(cfg.data_dir, height);
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        ASSERT_TRUE(store.get_dag_block(tip_hash).has_value());
+        // Simulate the live mainnet holes: selected-chain bodies missing while DAG bodies remain.
+        for (uint64_t h : {uint64_t{2}, uint64_t{3}, uint64_t{4}, uint64_t{7}, uint64_t{8}, uint64_t{11}}) {
+            if (h >= height) continue;
+            ASSERT_TRUE(store.get_block(h).has_value());
+            store.delete_block(h);
+            EXPECT_FALSE(store.get_block(h).has_value());
+        }
+        EXPECT_EQ(*store.tip(), height);
+    }
+
+    auto recovered = start(cfg);
+    EXPECT_EQ(recovered.head().height, height);
+    EXPECT_EQ(recovered.tip().hash(), tip_hash);
+    EXPECT_EQ(recovered.head().state_root, state_root);
+    EXPECT_EQ(recovered.tip().state_root, state_root);
+    EXPECT_EQ(recovered.state().root(), state_root);
+    recovered.stop();
+    expect_contiguous_height_index(cfg.data_dir, height);
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.head().state_root, state_root);
+    restarted.testing_force_mine(1'700'000'100'000);
+    EXPECT_EQ(restarted.tip().height, height + 1);
+    restarted.stop();
+
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        store.delete_block(0);
+    }
+    EXPECT_THROW(start(cfg), Error);
     std::filesystem::remove_all(dir);
 }

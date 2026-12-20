@@ -335,8 +335,11 @@ struct P2pNode::Impl {
         int64_t last_addr = 0;
         int64_t last_getaddr_reply = 0;
         double tx_tokens = 5000, inv_tokens = 10000;
+        double orphan_tokens = 24;
         int64_t tokens_ms = 0;
+        int64_t orphan_tokens_ms = 0;
         uint64_t dropped = 0;
+        uint64_t orphan_dropped = 0;
 
         bool knows(const Hash& h) {
             std::lock_guard lock(kmu);
@@ -357,6 +360,12 @@ struct P2pNode::Impl {
             tokens_ms = now;
             tx_tokens = std::min(5000.0, tx_tokens + dt * 50.0);
             inv_tokens = std::min(10000.0, inv_tokens + dt * 500.0);
+        }
+        void refill_orphans(int64_t now) {
+            if (orphan_tokens_ms == 0) orphan_tokens_ms = now;
+            double dt = static_cast<double>(now - orphan_tokens_ms) / 1000.0;
+            orphan_tokens_ms = now;
+            orphan_tokens = std::min(24.0, orphan_tokens + dt * 2.0);
         }
     };
     struct Addr {
@@ -429,6 +438,39 @@ struct P2pNode::Impl {
     };
     std::map<Hash, PendingCompact> pending_compact;
     std::deque<Hash> block_announce;
+
+    // Bounded DAG/linear orphan pool. A block whose parents are missing is stored here and the
+    // missing parent hashes are requested with getdata. Caps keep a divergent-chain flood from
+    // exhausting memory or spinning forever on parent walks.
+    static constexpr size_t kMaxOrphans = 128;
+    static constexpr size_t kMaxOrphanBytes = 16 * 1024 * 1024;
+    static constexpr int kMaxParentFetchDepth = 32;
+    static constexpr size_t kMaxParentAsks = 256;
+    static constexpr int64_t kParentAskTimeoutMs = 8000;
+    static constexpr int64_t kOrphanTtlMs = 60000;
+    struct OrphanEntry {
+        std::vector<uint8_t> raw;
+        Hash hash{};
+        std::vector<Hash> parents;
+        uint64_t from_peer = 0;
+        int depth = 0;
+        int64_t stored_ms = 0;
+        bool scored_unresolved = false;
+    };
+    struct ParentAsk {
+        int64_t asked_ms = 0;
+        int64_t created_ms = 0;
+        uint64_t asked_peer = 0;
+        std::set<uint64_t> tried;
+        int depth = 0;
+    };
+    std::mutex omu;
+    std::map<Hash, OrphanEntry> orphans;
+    std::map<Hash, std::set<Hash>> orphans_by_parent;
+    std::deque<Hash> orphan_order;
+    size_t orphan_bytes = 0;
+    std::map<Hash, ParentAsk> parent_asks;
+    std::set<Hash> requested_blocks;  // hashes we asked for with getdata
 
     Impl() {
         std::random_device rd;
@@ -896,15 +938,298 @@ struct P2pNode::Impl {
             block.txs.push_back(*slot);
         }
         if (!cfg.on_block) return false;
-        ++p->blocks;
-        BlockVerdict v = BlockVerdict::Invalid;
+        BlockVerdict v = handle_block_bytes(p, block.to_bytes());
+        return v == BlockVerdict::Ok || v == BlockVerdict::Orphan;
+    }
+
+    bool have_block(const Hash& h) const {
+        if (cfg.have_block) return cfg.have_block(h);
+        return cfg.block_bytes && cfg.block_bytes(h).has_value();
+    }
+
+    void note_block_requests(const std::vector<Hash>& hashes) {
+        std::lock_guard lock(omu);
+        for (const auto& h : hashes) {
+            requested_blocks.insert(h);
+            if (requested_blocks.size() > 4096) requested_blocks.erase(requested_blocks.begin());
+        }
+    }
+
+    static std::vector<Hash> parents_of_raw(const std::vector<uint8_t>& raw) {
+        Block block = Block::from_bytes(raw);
+        if (!block.parent_hashes.empty()) return block.parent_hashes;
+        if (block.parent != Hash{}) return {block.parent};
+        return {};
+    }
+
+    void note_peer_height(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw) {
         try {
-            v = cfg.on_block(block.to_bytes());
+            Block block = Block::from_bytes(raw);
+            if (block.height > p->est_height.load()) p->est_height = block.height;
         } catch (...) {
         }
-        if (v == BlockVerdict::Invalid) misbehave(p, 10, "invalid compact block");
-        if (v == BlockVerdict::BadBody) misbehave(p, 10, "compact block body mismatch");
-        return v == BlockVerdict::Ok || v == BlockVerdict::Orphan;
+    }
+
+    void ask_parent(const std::shared_ptr<Peer>& preferred, const Hash& parent, int depth) {
+        if (have_block(parent) || depth > kMaxParentFetchDepth) return;
+        std::shared_ptr<Peer> target = preferred;
+        {
+            std::lock_guard lock(omu);
+            int64_t now = mono_ms();
+            auto it = parent_asks.find(parent);
+            if (it == parent_asks.end()) {
+                if (parent_asks.size() >= kMaxParentAsks) return;
+                it = parent_asks.emplace(parent, ParentAsk{}).first;
+                it->second.created_ms = now;
+            }
+            auto& ask = it->second;
+            if (ask.asked_ms && now - ask.asked_ms < kParentAskTimeoutMs) return;
+            ask.asked_ms = now;
+            ask.depth = std::max(ask.depth, depth);
+            if (target) ask.tried.insert(target->id);
+            ask.asked_peer = target ? target->id : 0;
+        }
+        if (!target) {
+            auto peers_now = ready_peers();
+            if (!peers_now.empty()) target = peers_now.front();
+        }
+        if (!target) return;
+        note_block_requests({parent});
+        send_hash_list(target, "getdata", {parent}, 1);
+    }
+
+    void drop_orphan_locked(const Hash& hash) {
+        auto it = orphans.find(hash);
+        if (it == orphans.end()) return;
+        orphan_bytes -= std::min(orphan_bytes, it->second.raw.size());
+        for (const auto& p : it->second.parents) {
+            auto pit = orphans_by_parent.find(p);
+            if (pit == orphans_by_parent.end()) continue;
+            pit->second.erase(hash);
+            if (pit->second.empty()) orphans_by_parent.erase(pit);
+        }
+        orphans.erase(it);
+        orphan_order.erase(std::remove(orphan_order.begin(), orphan_order.end(), hash), orphan_order.end());
+    }
+
+    void evict_orphans_locked() {
+        int64_t now = mono_ms();
+        while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+        while (!orphan_order.empty() &&
+               (orphans.size() > kMaxOrphans || orphan_bytes > kMaxOrphanBytes ||
+                now - orphans[orphan_order.front()].stored_ms > kOrphanTtlMs)) {
+            drop_orphan_locked(orphan_order.front());
+            while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+        }
+        for (auto it = parent_asks.begin(); it != parent_asks.end();) {
+            if (now - it->second.created_ms > kOrphanTtlMs) it = parent_asks.erase(it);
+            else ++it;
+        }
+    }
+
+    bool store_orphan(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw, int depth) {
+        if (depth > kMaxParentFetchDepth) return false;
+        Block block;
+        try {
+            block = Block::from_bytes(raw);
+        } catch (...) {
+            return false;
+        }
+        Hash hash = block.hash();
+        auto parents = parents_of_raw(raw);
+        if (parents.empty()) return false;
+        std::lock_guard lock(omu);
+        if (orphans.count(hash)) return true;
+        orphans[hash] = OrphanEntry{raw, hash, parents, p->id, depth, mono_ms(), false};
+        orphan_order.push_back(hash);
+        orphan_bytes += raw.size();
+        for (const auto& parent : parents) orphans_by_parent[parent].insert(hash);
+        evict_orphans_locked();
+        return orphans.count(hash) != 0;
+    }
+
+    void request_missing_parents(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw, int depth) {
+        std::vector<Hash> parents;
+        try {
+            parents = parents_of_raw(raw);
+        } catch (...) {
+            return;
+        }
+        for (const auto& parent : parents) {
+            if (!have_block(parent)) ask_parent(p, parent, depth + 1);
+        }
+    }
+
+    void resolve_orphans_for(const Hash& parent) {
+        std::vector<OrphanEntry> candidates;
+        {
+            std::lock_guard lock(omu);
+            parent_asks.erase(parent);
+            requested_blocks.erase(parent);
+            auto it = orphans_by_parent.find(parent);
+            if (it == orphans_by_parent.end()) return;
+            std::vector<Hash> kids(it->second.begin(), it->second.end());
+            for (const auto& kid : kids) {
+                auto oit = orphans.find(kid);
+                if (oit != orphans.end()) candidates.push_back(oit->second);
+            }
+        }
+        std::vector<OrphanEntry> ready;
+        for (auto& entry : candidates) {
+            bool all = true;
+            for (const auto& p : entry.parents)
+                if (!have_block(p)) {
+                    all = false;
+                    break;
+                }
+            if (all) ready.push_back(std::move(entry));
+        }
+        for (auto& entry : ready) {
+            {
+                std::lock_guard lock(omu);
+                drop_orphan_locked(entry.hash);
+            }
+            auto peer = peer_by_id(entry.from_peer);
+            if (!peer) {
+                auto live = ready_peers();
+                if (!live.empty()) peer = live.front();
+            }
+            if (!peer || !cfg.on_block) continue;
+            BlockVerdict v = BlockVerdict::Invalid;
+            try {
+                v = cfg.on_block(entry.raw);
+            } catch (...) {
+            }
+            if (v == BlockVerdict::Ok) {
+                Hash accepted{};
+                try {
+                    accepted = Block::from_bytes(entry.raw).hash();
+                } catch (...) {
+                }
+                if (accepted != Hash{}) resolve_orphans_for(accepted);
+            } else if (v == BlockVerdict::Orphan) {
+                store_orphan(peer, entry.raw, entry.depth + 1);
+                request_missing_parents(peer, entry.raw, entry.depth + 1);
+            } else if (v == BlockVerdict::Invalid) {
+                misbehave(peer, 10, "invalid orphan block");
+            } else if (v == BlockVerdict::BadBody) {
+                misbehave(peer, 10, "orphan block body mismatch");
+            }
+        }
+    }
+
+    std::shared_ptr<Peer> peer_by_id(uint64_t id) {
+        std::lock_guard lock(mu);
+        auto it = peers.find(id);
+        return it == peers.end() ? nullptr : it->second;
+    }
+
+    bool allow_orphan(const std::shared_ptr<Peer>& p) {
+        p->refill_orphans(mono_ms());
+        if (p->orphan_tokens >= 1.0) {
+            p->orphan_tokens -= 1.0;
+            return true;
+        }
+        if (++p->orphan_dropped % 10 == 0) misbehave(p, 5, "orphan block flood");
+        return false;
+    }
+
+    BlockVerdict handle_block_bytes(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+        ++p->blocks;
+        note_peer_height(p, payload);
+        Hash hash{};
+        try {
+            hash = Block::from_bytes(payload).hash();
+        } catch (...) {
+        }
+        if (hash != Hash{} && have_block(hash)) return BlockVerdict::Ok;
+        BlockVerdict v = BlockVerdict::Invalid;
+        try {
+            v = cfg.on_block(payload);
+        } catch (...) {
+        }
+        if (v == BlockVerdict::Orphan) {
+            if (!allow_orphan(p)) return v;
+            int depth = 0;
+            {
+                std::lock_guard lock(omu);
+                if (hash != Hash{}) {
+                    auto it = parent_asks.find(hash);
+                    if (it != parent_asks.end()) depth = it->second.depth;
+                    requested_blocks.erase(hash);
+                }
+            }
+            if (store_orphan(p, payload, depth)) request_missing_parents(p, payload, depth);
+            else misbehave(p, 10, "unresolvable orphan block");
+            log_line("info", "p2p: orphan block from " + p->ip + "; requesting missing DAG parents");
+        } else if (v == BlockVerdict::Ok) {
+            if (hash != Hash{}) resolve_orphans_for(hash);
+        } else if (v == BlockVerdict::Invalid) {
+            misbehave(p, 10, "invalid block");
+        } else if (v == BlockVerdict::BadBody) {
+            // Same price as an invalid block, but nothing is cached about the hash. The real block
+            // will come from another peer through the normal inv/getblocks path.
+            misbehave(p, 10, "block body does not match its header (mutated)");
+        }
+        return v;
+    }
+
+    void retry_parent_asks() {
+        int64_t now = mono_ms();
+        std::vector<std::pair<Hash, ParentAsk>> due;
+        std::vector<std::pair<uint64_t, std::vector<Hash>>> unresolved;
+        {
+            std::lock_guard lock(omu);
+            evict_orphans_locked();
+            for (auto& [hash, ask] : parent_asks) {
+                if (now - ask.asked_ms < kParentAskTimeoutMs) continue;
+                due.push_back({hash, ask});
+            }
+            for (auto& [hash, orphan] : orphans) {
+                if (orphan.scored_unresolved) continue;
+                if (now - orphan.stored_ms < kParentAskTimeoutMs * 2) continue;
+                unresolved.push_back({orphan.from_peer, orphan.parents});
+                orphan.scored_unresolved = true;
+            }
+        }
+        due.erase(std::remove_if(due.begin(), due.end(),
+                                 [&](const auto& item) { return have_block(item.first); }),
+                  due.end());
+        {
+            std::vector<std::pair<uint64_t, std::vector<Hash>>> still;
+            for (auto& item : unresolved) {
+                bool missing = false;
+                for (const auto& parent : item.second)
+                    if (!have_block(parent)) missing = true;
+                if (missing) still.push_back(std::move(item));
+            }
+            unresolved.swap(still);
+        }
+        auto live = ready_peers();
+        for (auto& [hash, ask] : due) {
+            std::shared_ptr<Peer> next;
+            for (const auto& p : live) {
+                if (ask.tried.count(p->id)) continue;
+                next = p;
+                break;
+            }
+            if (!next && !live.empty()) next = live.front();
+            if (!next) continue;
+            {
+                std::lock_guard lock(omu);
+                auto it = parent_asks.find(hash);
+                if (it == parent_asks.end()) continue;
+                it->second.asked_ms = now;
+                it->second.tried.insert(next->id);
+                it->second.asked_peer = next->id;
+            }
+            note_block_requests({hash});
+            send_hash_list(next, "getdata", {hash}, 1);
+        }
+        for (const auto& [peer_id, parents] : unresolved) {
+            (void)parents;
+            if (auto p = peer_by_id(peer_id)) misbehave(p, 10, "orphan parents stayed unknown");
+        }
     }
 
     void handle_cmpctblock(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
@@ -918,7 +1243,7 @@ struct P2pNode::Impl {
         ++compact_recv;
         Hash hash = view.header.hash();
         p->remember(hash);
-        if (cfg.block_bytes && cfg.block_bytes(hash)) return;
+        if (have_block(hash)) return;
         std::map<std::array<uint8_t, 6>, std::vector<Transaction>> pool;
         auto consider = [&](const Transaction& tx) {
             pool[short_txid(view.k0, view.k1, tx.hash())].push_back(tx);
@@ -1217,9 +1542,12 @@ struct P2pNode::Impl {
                 for (uint32_t i = 0; i < n && i < 64; ++i) {
                     Hash h{};
                     std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
-                    if (!cfg.block_bytes(h)) missing.push_back(h);
+                    if (!have_block(h)) missing.push_back(h);
                 }
-                if (!missing.empty()) send_hash_list(p, "getdata", missing, 64);
+                if (!missing.empty()) {
+                    note_block_requests(missing);
+                    send_hash_list(p, "getdata", missing, 64);
+                }
                 // Pagination: a full page answering our getblocks means the peer has more after it.
                 if (p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
                     if (n >= 64) ask_blocks(p, static_cast<uint64_t>(p->cursor.load()) + 64);
@@ -1231,6 +1559,8 @@ struct P2pNode::Impl {
                 for (uint32_t i = 0; i < n && 4 + (i + 1) * 32 <= payload.size(); ++i) {
                     Hash h{};
                     std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+                    // Serve any stored block by hash, including side-DAG parents that are not on
+                    // the selected chain. Old nodes already answer getdata from all_blocks.
                     if (auto raw = cfg.block_bytes(h)) {
                         send(p, "block", *raw);
                         if (cfg.block_height)
@@ -1238,27 +1568,7 @@ struct P2pNode::Impl {
                     }
                 }
             } else if (name == "block" && cfg.on_block) {
-                ++p->blocks;
-                BlockVerdict v = BlockVerdict::Invalid;
-                try {
-                    v = cfg.on_block(payload);
-                } catch (...) {
-                }
-                if (v == BlockVerdict::Orphan) {
-                    // Parent unknown: our fork point is further back. Re-scan from max reorg depth below our tip.
-                    int64_t now = mono_ms();
-                    if (now - p->last_orphan_ask > 10000) {
-                        p->last_orphan_ask = now;
-                        uint64_t mine = cfg.height ? cfg.height() : 0;
-                        ask_blocks(p, mine > cfg.max_reorg_depth ? mine - cfg.max_reorg_depth : 0);
-                    }
-                } else if (v == BlockVerdict::Invalid) {
-                    misbehave(p, 10, "invalid block");
-                } else if (v == BlockVerdict::BadBody) {
-                    // Same price as an invalid block, but nothing is cached about the hash. The real block
-                    // will come from another peer through the normal inv/getblocks path.
-                    misbehave(p, 10, "block body does not match its header (mutated)");
-                }
+                handle_block_bytes(p, payload);
             } else if (name == "getaddr") {
                 reply_addr(p);
             } else if (name == "addr" && payload.size() >= 4) {
@@ -1581,6 +1891,7 @@ struct P2pNode::Impl {
                     if (!again.empty()) relay_items(again, true);
                 }
                 retry_wants();
+                retry_parent_asks();
                 // Ask peers for fresh addresses every 10 minutes (and every minute while below target).
                 if (now - last_getaddr >= 600000 || (outbound.load() < static_cast<int>(cfg.target_outbound) && now - last_getaddr >= 60000)) {
                     last_getaddr = now;

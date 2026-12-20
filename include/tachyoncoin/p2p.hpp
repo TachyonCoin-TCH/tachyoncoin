@@ -106,6 +106,8 @@ public:
     P2pStats stats() const;
     std::string bound() const;
     void testing_rebroadcast_now();
+    // Test-only: finish the handshake and advertise height, but do not download blocks.
+    void testing_hold_block_sync(bool hold);
 
 private:
     struct Impl;

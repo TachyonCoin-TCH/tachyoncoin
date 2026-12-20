@@ -111,6 +111,7 @@ struct NodeConfig {
     std::optional<BitcoinConfig> bitcoin;
     std::optional<BridgeConfig> bridge;
     bool is_leader() const;
+    bool testing_hold_block_sync = false;  // test-only: handshake without downloading blocks
     static NodeConfig from_toml(const std::string& text);
 };
 
@@ -174,8 +175,19 @@ public:
     std::string p2p_bound() const;
     void testing_drop_undo(const Hash& block_hash);
     void testing_ignore_peer_txs(bool ignore);
+    void testing_hold_block_sync(bool hold);
     uint64_t undo_reorgs_count() const;
     uint64_t fallback_replay_reorgs_count() const;
+    struct MemoryStats {
+        size_t all_blocks = 0;
+        size_t dag_states = 0;
+        size_t snapshots = 0;
+        size_t undos = 0;
+        size_t past_index = 0;
+        size_t past_hashes = 0;
+        uint64_t rss_kb = 0;
+    };
+    MemoryStats memory_stats() const;
 
     struct Shared;
     std::shared_ptr<Shared> shared;

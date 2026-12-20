@@ -384,6 +384,7 @@ struct P2pNode::Impl {
 
     P2pConfig cfg;
     std::atomic<bool> stop{false};
+    std::atomic<bool> hold_sync{false};
     int listen_fd = -1;
     std::string bound;
     mutable std::mutex mu;
@@ -1492,10 +1493,12 @@ struct P2pNode::Impl {
                 if (p->ready.exchange(true)) continue;
                 if (!p->inbound && !p->dialed.empty()) dial_ok(p->dialed);
                 // Ask from a little below our tip, so a peer on a different branch sends the fork point.
-                uint64_t mine = cfg.height ? cfg.height() : 0;
-                ask_blocks(p, mine > 32 ? mine - 32 : 0);
+                if (!hold_sync.load()) {
+                    uint64_t mine = cfg.height ? cfg.height() : 0;
+                    ask_blocks(p, mine > 32 ? mine - 32 : 0);
+                }
                 send(p, "getaddr", {});
-                if (p->version.load() < 2) queue_sync(p->id);  // v2 peers sync after hello2
+                if (!hold_sync.load() && p->version.load() < 2) queue_sync(p->id);  // v2 peers sync after hello2
             } else if (name == "hello2") {
                 if (payload.size() < 4 + 8 + 2) continue;
                 uint64_t nonce = read_u64(payload.data() + 4);
@@ -1510,12 +1513,12 @@ struct P2pNode::Impl {
                 p->listen_port = port;
                 if (p->hello.exchange(true)) continue;
                 if (p->inbound && port && sane_gossip(p->ip, port, p->ip)) add_addr({p->ip, port}, false);
-                queue_sync(p->id);
+                if (!hold_sync.load()) queue_sync(p->id);
             } else if (name == "ping" && payload.size() >= 8) {
                 send(p, "pong", payload);
             } else if (name == "pong") {
                 // keepalive reply; sessions stay open across idle periods
-            } else if (name == "cmpctblock" && p->ready.load()) {
+            } else if (name == "cmpctblock" && p->ready.load() && !hold_sync.load()) {
                 handle_cmpctblock(p, payload);
             } else if (name == "getblocktxn" && p->ready.load()) {
                 handle_getblocktxn(p, payload);
@@ -1534,7 +1537,7 @@ struct P2pNode::Impl {
                 append_u32(inv, static_cast<uint32_t>(hashes.size()));
                 for (const auto& h : hashes) inv.insert(inv.end(), h.begin(), h.end());
                 send(p, "inv", inv);
-            } else if (name == "inv" && p->ready.load() && cfg.block_bytes) {
+            } else if (name == "inv" && p->ready.load() && cfg.block_bytes && !hold_sync.load()) {
                 if (payload.size() < 4) continue;
                 uint32_t n = read_u32(payload.data());
                 if (4ull + n * 32ull > payload.size()) continue;
@@ -1567,7 +1570,7 @@ struct P2pNode::Impl {
                             if (auto bh = cfg.block_height(h); bh && *bh > p->est_height.load()) p->est_height = *bh;
                     }
                 }
-            } else if (name == "block" && cfg.on_block) {
+            } else if (name == "block" && cfg.on_block && !hold_sync.load()) {
                 handle_block_bytes(p, payload);
             } else if (name == "getaddr") {
                 reply_addr(p);
@@ -1851,13 +1854,14 @@ struct P2pNode::Impl {
                     last_keep = now;
                     uint64_t mine = cfg.height ? cfg.height() : 0;
                     for (const auto& p : ready_peers()) {
-                        if (p->version.load() < 2) catch_up_v1(p, mine);
+                        if (!hold_sync.load() && p->version.load() < 2) catch_up_v1(p, mine);
                         if (p->version.load() >= 3) {
                             std::vector<uint8_t> ping(8);
                             uint64_t nonce = static_cast<uint64_t>(now);
                             for (int i = 0; i < 8; ++i) ping[i] = static_cast<uint8_t>((nonce >> (8 * i)) & 0xff);
                             send(p, "ping", ping);
                         }
+                        if (hold_sync.load()) continue;
                         if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
                         std::vector<uint8_t> ask;
                         append_u64(ask, mine > 32 ? mine - 32 : 0);
@@ -1955,6 +1959,15 @@ void P2pNode::testing_rebroadcast_now() {
     if (!impl_) return;
     impl_->rebroadcast_now = true;
     impl_->qcv.notify_one();
+}
+
+void P2pNode::testing_hold_block_sync(bool hold) {
+    if (!impl_) return;
+    impl_->hold_sync = hold;
+    if (hold) return;
+    for (const auto& p : impl_->ready_peers()) impl_->queue_sync(p->id);
+    uint64_t mine = impl_->cfg.height ? impl_->cfg.height() : 0;
+    for (const auto& p : impl_->ready_peers()) impl_->ask_blocks(p, mine > 32 ? mine - 32 : 0);
 }
 
 std::vector<PeerInfo> P2pNode::peers() const {

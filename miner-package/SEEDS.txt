@@ -1,10 +1,11 @@
 # Peers your node joins on start. One HOST:PORT per line. Lines starting with # are ignored.
 #
-# The public seed peer of the TachyonCoin network:
+# The public seed peers of the TachyonCoin network (primary first, then backup):
+157.151.174.233:9733
 96.234.150.13:9733
 #
 # Add more always-on public nodes below, one per line, as they are announced.
 # Your node also learns other peers from the ones it connects to and remembers them in
 # ~/.tachyoncoin/peers.json, so it can reconnect even if one seed is offline.
-# If this seed ever changes, the new address will be posted on the Mine page of the TachyonCoin website.
+# If these seeds ever change, the new addresses will be posted on the Mine page of the TachyonCoin website.
 # If no seed is listed, ./start-miner.sh will not start (so you do not mine a private chain by accident).

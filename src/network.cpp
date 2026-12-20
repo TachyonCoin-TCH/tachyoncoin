@@ -110,7 +110,7 @@ std::string encode_address_for(NetworkKind kind, const Pubkey& pub) {
 std::vector<std::string> default_seed_nodes(NetworkKind kind) {
     // Add more always-on public nodes here as they appear (HOST:PORT). Users can also add seeds with
     // seednode = [...] in the config, <datadir>/seeds.txt, --seednode HOST:PORT or TACHYON_SEEDS.
-    if (kind == NetworkKind::Mainnet) return {"96.234.150.13:9733"};
+    if (kind == NetworkKind::Mainnet) return {"157.151.174.233:9733", "96.234.150.13:9733"};
     return {};
 }
 

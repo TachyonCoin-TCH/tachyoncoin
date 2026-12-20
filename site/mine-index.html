@@ -47,12 +47,12 @@ The earlier package was built with the wrong activation height for the network u
 <p class="muted" style="font-size:14px">Dec 14: hardened block checks against fake copies of blocks (Merkle tree fix); no change to the chain rules. Miners already on the previous package (source commit 2a2a370) keep syncing normally.</p>
 
 <div class="callout good"><b class="t">Mining is open</b>
-A node joins the real chain by connecting to an existing node (a seed). The public seed is already listed in the package's <code>SEEDS.txt</code>, so you do not need to configure anything. If the seed ever changes, the new address will be posted here.</div>
+A node joins the real chain by connecting to an existing node (a seed). The public seeds are already listed in the package's <code>SEEDS.txt</code> (<code>157.151.174.233:9733</code> first, then <code>96.234.150.13:9733</code>), so you do not need to configure anything. If the seeds ever change, the new addresses will be posted here.</div>
 
 <div class="callout"><b class="t">Peers and extra seeds</b>
 <ul style="margin:6px 0 0;padding-left:20px">
 <li>Nodes find each other automatically: your node learns other peers from the ones it connects to and saves them in <code>~/.tachyoncoin/peers.json</code>, so it can reconnect even if the seed is offline.</li>
-<li>You can add extra seeds in <code>SEEDS.txt</code>. The node also accepts <code>--seednode host:port</code> or the environment variable <code>TACHYON_SEEDS</code> (comma-separated <code>host:port</code> list). There is one main public seed today.</li>
+<li>You can add extra seeds in <code>SEEDS.txt</code>. The node also accepts <code>--seednode host:port</code> or the environment variable <code>TACHYON_SEEDS</code> (comma-separated <code>host:port</code> list). The primary public seed is <code>157.151.174.233:9733</code>; <code>96.234.150.13:9733</code> is the backup.</li>
 <li><code>./check-miner.sh</code> shows your node's height and difficulty, and now also its connected peers, its sync progress and pending transactions.</li>
 </ul></div>
 

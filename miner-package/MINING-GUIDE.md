@@ -94,7 +94,7 @@ Already have a web wallet? Mine to its Receive address instead:
 ./start-miner.sh tch1PASTE_YOUR_ADDRESS_HERE
 ~~~
 
-The first start builds the software. That takes about 5 to 15 minutes (use `TACHYON_JOBS=1 ./start-miner.sh` on a computer with little memory). Later starts take seconds. When it is ready it prints your payout address and "Miner http://127.0.0.1:8080".
+The first start builds the software. That takes about 5 to 15 minutes (use `TACHYON_JOBS=1 ./start-miner.sh` on a computer with little memory). Later starts reuse that build. Loading a long saved chain can take a minute or more: the node opens RPC only after that load finishes, and `./start-miner.sh` waits and prints progress while it does. When it is ready it prints your payout address and "Miner http://127.0.0.1:8080".
 
 Open **http://127.0.0.1:8080** in your browser (on Windows, use your normal Windows browser). Press **START MINING**.
 
@@ -141,6 +141,8 @@ Run `./start-miner.sh` again any time to resume. Your chain data and node keys l
 - **"No seed peer is listed"**: `SEEDS.txt` has no seed line. Restore the seed line in it (see the copy you downloaded), or check the Mine page for a newer seed. `TACHYON_SOLO=1 ./start-miner.sh` starts a private test chain; its blocks are lost when you join the real network.
 - **Build fails with "nlohmann_json" or version errors**: your Linux is too old. Use Ubuntu 24.04 or newer.
 - **"Genesis ... not the TachyonCoin mainnet genesis"**: something else is using port 9732. Run `./stop-miner.sh` and try again.
+- **Start prints "Still loading the saved chain"**: the node is replaying chain data from disk. Leave it running. The default wait is 10 minutes (`TACHYON_NODE_START_TIMEOUT=600`). Do not start a second copy while the first is still loading.
+- **"The node process ... exited while loading"**: the node crashed during startup. Read `~/.tachyoncoin/mainnet-node.log`.
 - **Browser cannot open http://127.0.0.1:8080 on Windows**: restart the WSL window (`wsl --shutdown` in PowerShell, then open Ubuntu and start again).
 - **Node data from a private test chain**: stop the node and rename `~/.tachyoncoin/mainnet` to start fresh on the real network.
 

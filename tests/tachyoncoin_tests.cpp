@@ -8,6 +8,8 @@
 #include "tachyoncoin/demo.hpp"
 #include "tachyoncoin/hashstats.hpp"
 #include "tachyoncoin/node.hpp"
+#include "tachyoncoin/snapshot.hpp"
+#include "tachyoncoin/store.hpp"
 
 #include <gtest/gtest.h>
 
@@ -4023,4 +4025,296 @@ TEST(TachyonCoin, RandomXMainnetDifficultyCalibrationAndBoundedSearch) {
                           .count();
     EXPECT_FALSE(none.has_value());
     EXPECT_LT(elapsed_ms, 20000);
+}
+
+// ============================================================================
+// Cold-start / GHOSTDAG indexing / snapshots / RPC readiness
+// ============================================================================
+
+namespace {
+
+uint16_t free_tcp_port() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    socklen_t len = sizeof(addr);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    uint16_t port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
+
+bool tcp_connect_ok(uint16_t port, int timeout_ms) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::close(fd);
+    return rc == 0;
+}
+
+}  // namespace
+
+TEST(Phase4, MergesetFastPathMatchesFullWalk) {
+    SynthDag dag;
+    Hash genesis = dag.add({}, 0x207fffff, 1000, 18);
+    Hash a = dag.add({genesis}, 0x207fffff, 2000, 18);
+    Hash b = dag.add({genesis}, 0x207fffff, 2001, 18);
+    Hash c = dag.add({a}, 0x207fffff, 3000, 18);
+    std::vector<Hash> parents = {b, c};
+    Hash selected = selected_parent_hash(dag.view(), parents);
+    auto fast = mergeset_blocks(dag.view(), selected, parents);
+    auto full = mergeset_blocks_full(dag.view(), selected, parents);
+    std::sort(fast.begin(), fast.end());
+    std::sort(full.begin(), full.end());
+    EXPECT_EQ(fast, full);
+    EXPECT_FALSE(full.empty());
+
+    auto single = mergeset_blocks(dag.view(), a, {a});
+    auto single_full = mergeset_blocks_full(dag.view(), a, {a});
+    EXPECT_TRUE(single.empty());
+    EXPECT_EQ(single, single_full);
+
+    auto cached_view = dag.view();
+    cached_view.inclusive_past = [&](const Hash& h) -> std::shared_ptr<const std::set<Hash>> {
+        return std::make_shared<std::set<Hash>>(dag_past(dag.view(), h, true));
+    };
+    auto cached = mergeset_blocks(cached_view, selected, parents);
+    std::sort(cached.begin(), cached.end());
+    EXPECT_EQ(cached, full);
+
+    auto run_plain = ghostdag_run(dag.view(), parents, 18);
+    auto run_cached = ghostdag_run(cached_view, parents, 18);
+    EXPECT_EQ(run_plain.selected_parent, run_cached.selected_parent);
+    EXPECT_EQ(run_plain.blue_score, run_cached.blue_score);
+    EXPECT_EQ(run_plain.blue_work, run_cached.blue_work);
+    EXPECT_EQ(run_plain.mergeset_blues, run_cached.mergeset_blues);
+    EXPECT_EQ(run_plain.mergeset_reds, run_cached.mergeset_reds);
+}
+
+TEST(ColdStart, SnapshotRoundTripAndCorruptFallback) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-snap";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash state_root{};
+    uint64_t height = 0;
+    {
+        auto leader = start(cfg);
+        for (int i = 0; i < 12; ++i) leader.testing_force_mine(1'700'000'000'000 + i * 1000);
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        height = leader.tip().height;
+        auto root_before = leader.state().root();
+        EXPECT_EQ(root_before, state_root);
+        auto raw = leader.state().to_bytes();
+        EXPECT_EQ(State::from_bytes(raw).root(), root_before);
+        leader.stop();
+    }
+
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        ASSERT_TRUE(store.snapshot_tip().has_value());
+        auto snap = store.get_snapshot(*store.snapshot_tip());
+        ASSERT_TRUE(snap.has_value());
+        auto parsed = ChainSnapshot::from_bytes(*snap);
+        EXPECT_EQ(parsed.tip_hash, tip_hash);
+        EXPECT_EQ(parsed.state_root, state_root);
+    }
+
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    EXPECT_EQ(restarted.head().height, height);
+    restarted.testing_force_mine(1'700'000'100'000);
+    EXPECT_EQ(restarted.tip().height, height + 1);
+    auto after = restarted.tip().hash();
+    restarted.stop();
+
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        auto tip = store.snapshot_tip();
+        ASSERT_TRUE(tip.has_value());
+        store.put_snapshot(*tip, std::vector<uint8_t>{'b', 'a', 'd'});
+    }
+    auto recovered = start(cfg);
+    EXPECT_EQ(recovered.tip().hash(), after);
+    recovered.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ColdStart, RestartReplaysParallelDagAndMatchesGhostdag) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-parallel";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+
+    Hash tip_hash{};
+    Hash sibling_hash{};
+    Hash state_root{};
+    {
+        auto leader = start(cfg);
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        Block tip1 = leader.tip();
+        State after_genesis = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+        Block sibling = mine_manual_dag(cfg, genesis, {genesis.hash()}, tip1.timestamp_ms + 5, after_genesis, seq);
+        sibling_hash = sibling.hash();
+        auto stored = leader.testing_accept(sibling);
+        EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+        l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        EXPECT_GE(leader.tip().parent_hashes.size(), 2u);
+        leader.stop();
+    }
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    auto gd = l2_call(restarted.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(sibling_hash)}});
+    EXPECT_EQ(gd["selected_parent"], hex_encode(genesis.hash()));
+    auto merged = l2_call(restarted.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(tip_hash)}});
+    EXPECT_FALSE(merged["mergeset_blues"].empty());
+    restarted.testing_force_mine(1'700'000'200'000);
+    EXPECT_EQ(restarted.tip().height, 3u);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ColdStart, RpcPortRefusesUntilBootstrapCompletes) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-rpc";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    uint16_t port = free_tcp_port();
+    auto listen = "127.0.0.1:" + std::to_string(port);
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+    cfg.listen = listen;
+    {
+        auto leader = start(cfg);
+        for (int i = 0; i < 40; ++i) leader.testing_force_mine(1'700'000'000'000 + i * 1000);
+        leader.stop();
+    }
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> failed{false};
+    std::string err;
+    Handle handle;
+    std::thread worker([&] {
+        try {
+            handle = start(cfg);
+            started = true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            failed = true;
+        }
+    });
+    bool saw_refuse = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!started.load() && !failed.load() && std::chrono::steady_clock::now() < deadline) {
+        if (!tcp_connect_ok(port, 50)) saw_refuse = true;
+        else {
+            // If a connection is accepted, RPC must answer immediately rather than hang.
+            auto t0 = std::chrono::steady_clock::now();
+            try {
+                auto head = l2_call("http://" + listen, "tachyoncoin_getChainHead", nlohmann::json::object());
+                EXPECT_GE(head["height"].get<uint64_t>(), 40u);
+            } catch (...) {
+            }
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            EXPECT_LT(ms, 2000);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    worker.join();
+    ASSERT_FALSE(failed.load()) << err;
+    ASSERT_TRUE(started.load());
+    EXPECT_TRUE(saw_refuse);
+    EXPECT_TRUE(tcp_connect_ok(port, 500));
+    auto head = l2_call(handle.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head["height"].get<uint64_t>(), 40u);
+    handle.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ColdStart, DagStartupAndAcceptScaleLinearly) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-cold-scale";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+
+    constexpr int kBlocks = 1600;
+    auto mine_span = [&](Handle& h, int from, int to) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = from; i < to; ++i) h.testing_force_mine(1'700'000'000'000 + i * 1000);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    Hash tip_hash{};
+    Hash state_root{};
+    double early_ms = 0, late_ms = 0;
+    {
+        auto leader = start(cfg);
+        early_ms = mine_span(leader, 0, 200);
+        mine_span(leader, 200, kBlocks - 200);
+        late_ms = mine_span(leader, kBlocks - 200, kBlocks);
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        EXPECT_EQ(leader.tip().height, static_cast<uint64_t>(kBlocks));
+        leader.stop();
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto restarted = start(cfg);
+    auto restart_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    EXPECT_EQ(restarted.state().root(), state_root);
+    restarted.testing_force_mine(1'700'000'000'000 + kBlocks * 1000);
+    EXPECT_EQ(restarted.tip().height, static_cast<uint64_t>(kBlocks + 1));
+    restarted.stop();
+
+    // Linear / O(1)-per-block acceptance: the last 200 blocks must not be many
+    // times slower than the first 200. Super-linear replay made this ratio explode.
+    EXPECT_LT(late_ms, std::max(early_ms * 8.0, 15000.0)) << "early_ms=" << early_ms << " late_ms=" << late_ms;
+    EXPECT_LT(restart_ms, 20000.0) << "restart_ms=" << restart_ms;
+    std::cout << "ColdStart scale: early_ms=" << early_ms << " late_ms=" << late_ms << " restart_ms=" << restart_ms
+              << std::endl;
+    std::filesystem::remove_all(dir);
 }

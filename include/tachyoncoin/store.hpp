@@ -33,6 +33,12 @@ public:
     std::optional<std::vector<uint8_t>> get_undo(const Hash& hash) const;
     void delete_undo(const Hash& hash);
     void delete_batch(uint64_t number);
+    void put_snapshot(uint64_t height, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_snapshot(uint64_t height) const;
+    std::vector<uint64_t> snapshot_heights() const;
+    void delete_snapshot(uint64_t height);
+    void put_snapshot_tip(uint64_t height);
+    std::optional<uint64_t> snapshot_tip() const;
 
 private:
     struct Impl;

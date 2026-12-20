@@ -111,6 +111,7 @@ add_library(tachyoncoin
     src/stark.cpp
     src/dag.cpp
     src/undo.cpp
+    src/snapshot.cpp
     src/types.cpp
     src/state.cpp
     src/anchor.cpp

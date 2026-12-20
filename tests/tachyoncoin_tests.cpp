@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1634,14 +1635,49 @@ TEST(RpcHardening, StalledConnectionTimesOutAndConnectionLimitHolds) {
     std::vector<int> held;
     for (int i = 0; i < 32; ++i) held.push_back(dial());
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto t_busy = std::chrono::steady_clock::now();
     auto busy = raw_http(port, rpc_post(head_json()));
+    auto busy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_busy).count();
     EXPECT_EQ(busy.status, 503) << busy.text;
+    // The accept loop must refuse immediately. A multi-second wait here fills the listen backlog.
+    EXPECT_LT(busy_ms, 1000);
     for (int fd : held) ::close(fd);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     auto ok = raw_http(port, rpc_post(head_json()));
     EXPECT_EQ(ok.status, 200) << ok.text;
     EXPECT_NE(ok.text.find("\"result\""), std::string::npos);
     h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RpcHardening, ChainHeadStaysLiveWhileBlocksAreAccepted) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rpc-live-accept";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto leader = start(fork_leader(seq, prover, dir.string(), 100000));
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ok{0};
+    std::atomic<int> fail{0};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            try {
+                auto head = l2_call(leader.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+                if (head.contains("height")) ++ok;
+                else ++fail;
+            } catch (...) {
+                ++fail;
+            }
+        }
+    });
+    for (int i = 1; i <= 12; ++i) leader.testing_force_mine(kMainnetGenesisTimeMs + static_cast<uint64_t>(i) * 600000);
+    stop = true;
+    poller.join();
+    EXPECT_EQ(leader.tip().height, 12u);
+    EXPECT_GT(ok.load(), 0);
+    EXPECT_EQ(fail.load(), 0);
+    leader.stop();
     std::filesystem::remove_all(dir);
 }
 
@@ -3346,6 +3382,40 @@ TEST(Phase4, GhostdagScoreWorkAndKCluster) {
     ASSERT_FALSE(order.empty());
     EXPECT_EQ(order.front(), genesis);
     EXPECT_EQ(order.back(), a);
+}
+
+TEST(Phase4, GhostdagWideMergesetFinishesWithoutRewalkingPast) {
+    // Live freeze: blue_candidate_ok called dag_in_anticone, and each call rewalked
+    // dag_past. On a few thousand DAG blocks that held the node lock for minutes
+    // at 100% CPU with no syscalls. Cached past sets must keep the same coloring
+    // and finish promptly.
+    SynthDag dag;
+    Hash genesis = dag.add({}, kRegtestPowLimitBits, 1000, 18);
+    Hash cursor = genesis;
+    for (int i = 0; i < 400; ++i) {
+        cursor = dag.add({cursor}, kRegtestPowLimitBits, 2000 + static_cast<uint64_t>(i), 18);
+    }
+    std::vector<Hash> tips;
+    for (int i = 0; i < 8; ++i) {
+        Hash branch = cursor;
+        for (int j = 0; j < 40; ++j) {
+            branch = dag.add({branch}, kRegtestPowLimitBits, 100000 + static_cast<uint64_t>(i * 100 + j), 18);
+        }
+        tips.push_back(branch);
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    auto gd = ghostdag_run(dag.view(), tips, 18);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(gd.blue_score, dag.gd[gd.selected_parent].blue_score + gd.mergeset_blues.size());
+    EXPECT_EQ(gd.mergeset_blues.size() + gd.mergeset_reds.size(),
+              dag_mergeset_size(dag.view(), tips) + 1);  // blues include the selected parent
+    EXPECT_LT(ms, 2000) << "GHOSTDAG coloring took " << ms << " ms";
+    // A second run must be deterministic.
+    auto again = ghostdag_run(dag.view(), tips, 18);
+    EXPECT_EQ(again.selected_parent, gd.selected_parent);
+    EXPECT_EQ(again.blue_score, gd.blue_score);
+    EXPECT_EQ(again.mergeset_blues, gd.mergeset_blues);
+    EXPECT_EQ(again.mergeset_reds, gd.mergeset_reds);
 }
 
 TEST(Phase4, PreActivationRejectsMultiParentAndPostActivationAccepts) {

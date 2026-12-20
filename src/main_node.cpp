@@ -1,5 +1,9 @@
 #include "tachyoncoin/node.hpp"
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -41,6 +45,10 @@ const char* kUsage =
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef __GLIBC__
+    // One malloc arena: the miner, RPC workers and p2p threads otherwise fragment separate arenas and RSS ratchets up.
+    mallopt(M_ARENA_MAX, 1);
+#endif
     std::string config;
     bool mine = false;
     bool no_default_seeds = false;

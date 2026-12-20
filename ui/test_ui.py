@@ -541,6 +541,39 @@ def test_stop_works_offline_and_launch_autostarts():
         again.close()
 
 
+def test_refresh_waits_for_three_failures_before_offline():
+    import proxy as proxy_module
+    _, bridge = _quiet_bridge("tachyon-ui-fails")
+    real = proxy_module.rpc_call
+
+    def fake(url, method, params=None, timeout=3.0):
+        raise RuntimeError("timed out")
+
+    try:
+        proxy_module.rpc_call = fake
+        with bridge._mu:
+            bridge.live_ok = True
+            bridge.rpc_url = "http://127.0.0.1:1"
+            bridge.live = {"chain_id": "t", "height": 1, "bits": "1d00ffff", "blocks": [], "activity": [],
+                           "wallet": {"address": bridge.wallet.address, "balance_base": "0"}}
+            bridge._fails = 0
+            bridge.preferred = []
+            bridge.live_error = None
+        bridge._refresh()
+        assert bridge.live_ok is True
+        assert bridge._fails == 1
+        bridge._refresh()
+        assert bridge.live_ok is True
+        assert bridge._fails == 2
+        bridge._refresh()
+        assert bridge.live_ok is False
+        assert bridge._fails == 3
+        assert bridge.state()["offline"] is True
+    finally:
+        proxy_module.rpc_call = real
+        bridge.close()
+
+
 def test_old_node_without_counter_shows_no_made_up_rate():
     import proxy as proxy_module
     _, bridge = _quiet_bridge("tachyon-ui-oldnode")
@@ -594,5 +627,6 @@ if __name__ == "__main__":
     test_gateway_forwards_only_reads_and_signed_sends()
     test_hashrate_is_measured_and_zero_when_stopped()
     test_stop_works_offline_and_launch_autostarts()
+    test_refresh_waits_for_three_failures_before_offline()
     test_old_node_without_counter_shows_no_made_up_rate()
     print("ok")

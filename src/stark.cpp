@@ -1269,6 +1269,13 @@ void ShieldedTree::restore(std::vector<uint64_t> leaves) {
     leaves_ = std::move(leaves);
     for (auto& leaf : leaves_) leaf = goldilocks_reduce(leaf);
     next_index_ = leaves_.size();
+    // An empty tree does not need the full 2^16-wide node table. Snapshot and
+    // undo restore used to rebuild that table for every copied WorldState.
+    if (leaves_.empty()) {
+        levels_.clear();
+        root_ = empty_root();
+        return;
+    }
     rebuild();
 }
 void ShieldedTree::rebuild() {

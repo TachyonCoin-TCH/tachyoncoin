@@ -410,7 +410,7 @@ def test_ui_accepts_mainnet_but_never_starts_it():
 
 
 def test_sources_have_no_forbidden_names():
-    roots = [ROOT / "wallet.py", ROOT / "run.sh", ROOT / "regtest.sh", ROOT / "nodecfg.py", ROOT / "start-mining.sh", ROOT / "stop-mining.sh", ROOT.parent / "scripts" / "gen-mainnet-keys.sh"]
+    roots = [ROOT / "wallet.py", ROOT / "run.sh", ROOT / "regtest.sh", ROOT / "nodecfg.py", ROOT / "start-mining.sh", ROOT / "stop-mining.sh", ROOT / "node-wait.sh", ROOT.parent / "scripts" / "gen-mainnet-keys.sh"]
     roots += list((ROOT / "static").rglob("*"))
     for path in roots:
         if not path.is_file() or path.suffix.lower() in {".ttf", ".txt"}:
@@ -708,4 +708,10 @@ if __name__ == "__main__":
     test_stop_works_offline_and_launch_autostarts()
     test_refresh_waits_for_three_failures_before_offline()
     test_old_node_without_counter_shows_no_made_up_rate()
+    import test_node_wait
+    test_node_wait.test_launcher_scripts_use_patient_wait()
+    test_node_wait.test_fast_stub_node_returns_quickly()
+    test_node_wait.test_crash_stub_fails_fast_without_waiting_out_timeout()
+    test_node_wait.test_live_timeout_reports_still_running()
+    test_node_wait.test_slow_stub_node_waits_past_old_timeout()
     print("ok")

@@ -60,7 +60,7 @@ Then open http://127.0.0.1:8080 in your Windows browser. The first run builds wi
 - starts the leader on the existing mainnet genesis (`4ac52e650ea41f2fbaf445d30bb58dfd1bff2a3bdc7938333861f1e442000000`, zero coinbase, no premine) with P2P on `0.0.0.0:9733`, RPC on `127.0.0.1:9732`, the faucet off, and anchoring and the bridge off. It checks that the running node reports that genesis hash;
 - serves the CRT miner on port 8080 with a MAINNET tag. Press START MINING to mine. `TACHYON_NODE_MINE=1 ./ui/start-mining.sh mainnet` makes the node seal blocks on its own instead.
 
-Later runs reuse the same keys and chain. `./ui/stop-mining.sh` stops the node. Ctrl+C stops only the screen; the node keeps running until you stop it.
+Later runs reuse the same keys and chain. RPC opens only after the node finishes loading that saved chain, so a restart can take longer as the chain grows. `./ui/start-mining.sh` waits (default 600 seconds, `TACHYON_NODE_START_TIMEOUT`) and prints progress while the node is still loading. `./ui/stop-mining.sh` stops the node. Ctrl+C stops only the screen; the node keeps running until you stop it.
 
 **Back up `~/.tachyoncoin` and never share it.** It holds the secret keys. Copy it while the node is stopped, onto a USB stick or another computer. If you lose it, the TCH you mined and the leader's keys are gone. Never put it in git, a chat or an email.
 

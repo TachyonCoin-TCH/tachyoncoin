@@ -70,7 +70,7 @@ From `dag_activation_height` (default 14700) the chain is a GHOSTDAG BlockDAG wi
 
 Every 2016 blocks the target is adjusted toward a 600-second spacing. The measured timespan is clamped to a factor of four in either direction, and the result is clamped to the proof-of-work limit. Work per block is approximately `2^256 / (target + 1)`. The canonical chain is the most cumulative work. A heavier fork replaces the tip and state is rolled back with per-block undo logs, falling back to genesis replay only when an ancient block has no stored undo entry.
 
-Genesis carries the sequencer's signature and the height-0 subsidy. Later blocks are checked on proof of work, the expected bits, execution, and the coinbase. The leader mines with `consensus.mine`, `--mine`, or `tachyoncoin_generate`. Mining pauses while the lower-median height of ready peers is more than 2 above this node and connectable blocks are still arriving; isolated nodes with 0 peers still mine. A single forked or lying peer cannot raise that median, and a higher claim that never delivers connectable blocks stops pausing mining after 120 seconds.
+Genesis carries the sequencer's signature and the height-0 subsidy. Later blocks are checked on proof of work, the expected bits, execution, and the coinbase. The leader mines only when `consensus.mine` or `--mine` is set, or when `tachyoncoin_generate` is called. `mine = false` never hashes a block on the slot thread, even if the mempool is not empty. Mining pauses while the lower-median height of ready peers is more than 2 above this node and connectable blocks are still arriving; isolated nodes with 0 peers still mine. A single forked or lying peer cannot raise that median, and a higher claim that never delivers connectable blocks stops pausing mining after 120 seconds. `tachyoncoin_getNetworkInfo` is read-only and does not change that stall latch.
 
 ## State
 
@@ -86,7 +86,7 @@ A Merkle proof is one sibling per level and includes the xSAT balance. The walle
 
 ## Execution
 
-A slot is `slot_ms` long (400 ms unless configured otherwise). The leader drains the mempool once per slot and mines one block for that slot when the mempool is not empty. Empty blocks are mined only when `consensus.mine` is set.
+A slot is `slot_ms` long (400 ms unless configured otherwise). When `consensus.mine` is set, the leader drains the mempool once per slot and mines one block, including an empty coinbase block if the mempool is empty. When `mine = false`, mempool transactions stay pending until `tachyoncoin_generate`.
 
 Each transaction declares a sorted lock set. A transfer must lock the sender and the receiver. The scheduler packs transactions whose locks do not overlap and whose nonce is the next nonce for that sender into a wave, ordered by transaction hash. Waves run one after another. Inside a wave the writes are disjoint, so the execution reads the pre-wave state and merges the results. Fees are subtracted from the payers and are not credited inside execution. The coinbase pays them to the miner once, which keeps the parallel result identical to a sequential pass.
 

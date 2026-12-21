@@ -442,7 +442,9 @@ struct P2pNode::Impl {
         int64_t asked_ms = 0;
         uint64_t peer = 0;
     };
-    std::map<Hash, PendingCompact> pending_compact;
+        std::map<Hash, PendingCompact> pending_compact;
+    static constexpr size_t kMaxPendingCompact = 64;
+    static constexpr int64_t kPendingCompactTtlMs = 15000;
     std::deque<Hash> block_announce;
 
     // Bounded DAG/linear orphan pool. A block whose parents are missing is stored here and the
@@ -1374,6 +1376,12 @@ struct P2pNode::Impl {
         for (auto idx : pending.missing) append_u32(req, idx);
         {
             std::lock_guard lock(rmu);
+            const int64_t now = mono_ms();
+            for (auto it = pending_compact.begin(); it != pending_compact.end();) {
+                if (now - it->second.asked_ms > kPendingCompactTtlMs) it = pending_compact.erase(it);
+                else ++it;
+            }
+            while (pending_compact.size() >= kMaxPendingCompact) pending_compact.erase(pending_compact.begin());
             pending_compact[hash] = pending;
         }
         send(p, "getblocktxn", req);
@@ -1844,7 +1852,7 @@ struct P2pNode::Impl {
         if (h == Hash{}) return;
         {
             std::lock_guard lock(qmu);
-            if (queue.size() < 100000) queue.emplace_back(h, from_peer);
+            if (queue.size() < 10000) queue.emplace_back(h, from_peer);
         }
         qcv.notify_one();
     }

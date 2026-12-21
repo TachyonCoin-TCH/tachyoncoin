@@ -204,9 +204,11 @@ void mine_block(Block& block) {
 
 void mine_block_randomx(Block& block, const Hash& seed) {
     auto pre = block.pow_preimage();
+    randomx_prepare_fast(seed);
     auto nonce = mine_nonce_randomx(pre.data(), pre.size(), block.bits, seed);
     if (!nonce) throw Error("no nonce satisfied the RandomX proof-of-work target");
     block.nonce = *nonce;
+    pre = block.pow_preimage();
     if (!randomx_header_meets(seed, pre.data(), pre.size(), block.bits))
         throw Error("mined RandomX header does not meet the target");
 }
@@ -268,6 +270,7 @@ public:
     // Network blocks always take the hash check, off the node lock.
     bool replaying_local = false;
     bool persist_accept = true;
+    uint64_t restored_snapshot_height = 0;
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_index;
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_tx_index;
     struct FeeCursor {
@@ -299,14 +302,10 @@ public:
         if (cfg.is_leader() && !prover_key) throw Error("leader requires keys.prover_secret");
         min_fee = quote_fee(cfg.fees.schedule(), cfg.display_btc_price_usd).total_sats;
         if (min_fee == 0) throw Error("fee schedule quoted a zero minimum fee");
-        // Relay nodes never need the ~2 GB RandomX dataset. Fast mode is a mining
-        // optimization; verification stays on the 256 MB light cache.
-        RandomXMode rx_mode = randomx_mode_from_name(cfg.consensus.randomx_mode);
-        if (!cfg.consensus.mine && rx_mode == RandomXMode::Fast) {
-            log_line("warn", "randomx_mode=fast ignored because mine=false; using light verification");
-            rx_mode = RandomXMode::Light;
-        }
-        randomx_set_mode(rx_mode);
+        // Honor randomx_mode even when mine=false so tachyoncoin_generate can use
+        // the fast dataset. Validation always stays on the light cache, and the
+        // 2 GB dataset is allocated only when mining actually starts.
+        randomx_set_mode(randomx_mode_from_name(cfg.consensus.randomx_mode));
         Block genesis = load_genesis();
         verify_genesis(genesis);
         bootstrap(std::move(genesis));
@@ -636,7 +635,20 @@ public:
                         if (blocks.count(h)) continue;
                         check_and_apply(loaded[h], {}, false);
                     }
-                    replay_dag_blocks(pending_dag, required_dag);
+                    if (used_snapshot && restored_snapshot_height > 0) {
+                        index_snapshot_dag_blocks(pending_dag, restored_snapshot_height);
+                        std::map<Hash, Block> tail;
+                        std::set<Hash> tail_required;
+                        for (auto& [bh, blk] : pending_dag) {
+                            if (blk.height > restored_snapshot_height) {
+                                if (required_dag.count(bh)) tail_required.insert(bh);
+                                tail.emplace(bh, std::move(blk));
+                            }
+                        }
+                        replay_dag_blocks(std::move(tail), tail_required);
+                    } else {
+                        replay_dag_blocks(pending_dag, required_dag);
+                    }
                 } catch (const std::exception& e) {
                     log_line("warn", std::string("snapshot tail replay failed, falling back to genesis: ") + e.what());
                     used_snapshot = false;
@@ -995,6 +1007,12 @@ public:
             else ++it;
         }
         retain_tip_indexes();
+        for (auto it = fee_cursors.begin(); it != fee_cursors.end();) {
+            auto bit = all_blocks.find(it->first);
+            const bool recent = bit != all_blocks.end() && bit->second.height >= keep_from;
+            if (!recent && !keep.count(it->first) && it->first != genesis_hash) it = fee_cursors.erase(it);
+            else ++it;
+        }
     }
 
     void trim_heap() {
@@ -1209,6 +1227,13 @@ public:
                 state = snap.state;
                 virtual_tip = snap.virtual_tip == Hash{} ? snap.tip_hash : snap.virtual_tip;
                 for (const auto& [th, st] : snap.tip_states) dag_states[th] = st;
+                if (!snap.dag_tips.empty()) {
+                    dag_tips.clear();
+                    for (const auto& t : snap.dag_tips)
+                        if (all_blocks.count(t)) dag_tips.insert(t);
+                    if (dag_tips.empty() && virtual_tip != Hash{}) dag_tips.insert(virtual_tip);
+                }
+                restored_snapshot_height = snap.height;
                 log_line("info", "loaded state snapshot at height " + std::to_string(snap.height));
                 return true;
             } catch (const std::exception& e) {
@@ -1275,6 +1300,43 @@ public:
         }
         if (virtual_tip != Hash{}) ensure_dag_state(virtual_tip);
         log_line("info", "bootstrap: dag replay accepted=" + std::to_string(accepted) + " rejected=" + std::to_string(rejected));
+    }
+
+    void index_snapshot_dag_blocks(std::map<Hash, Block>& pending, uint64_t snap_height) {
+        size_t indexed = 0;
+        for (auto& [bh, blk] : pending) {
+            if (blk.height == 0 || blk.height > snap_height) continue;
+            check_block_body(blk, cfg.consensus.fork1_height, nullptr, cfg.consensus.dag_activation_height);
+            Hash hash = blk.hash();
+            if (!all_blocks.count(hash)) all_blocks[hash] = blk;
+            by_hash[hash] = blk.height;
+            if (!ghostdag.count(hash) && !load_ghostdag_record(hash, all_blocks.at(hash))) {
+                ghostdag[hash] = compute_ghostdag(all_blocks.at(hash));
+            }
+            auto git = ghostdag.find(hash);
+            if (git != ghostdag.end()) work[hash] = add_work(git->second.blue_work, block_work(blk.bits));
+            for (const auto& tx : blk.txs) {
+                included.insert(tx.hash());
+                if (tx.kind == TxKind::Withdraw) {
+                    withdrawals.emplace(tx.hash(), Withdrawal{tx.hash(), tx.amount, tx.btc_address, blk.height, std::nullopt, std::nullopt});
+                }
+                if (!receipts.count(tx.hash())) {
+                    Receipt r;
+                    r.tx_hash = tx.hash();
+                    r.block_height = blk.height;
+                    r.block_hash = hash;
+                    r.state_root = blk.state_root;
+                    receipts[tx.hash()] = r;
+                }
+            }
+            ++indexed;
+        }
+        if (virtual_tip != Hash{} && ghostdag.count(virtual_tip)) {
+            note_block_indexes(virtual_tip, ghostdag[virtual_tip]);
+            fee_cursor_of(virtual_tip);
+        }
+        log_line("info", "bootstrap: snapshot indexed dag blocks=" + std::to_string(indexed) +
+                             " without re-execution at height " + std::to_string(snap_height));
     }
 
     const Block& tip() const { return blocks.rbegin()->second; }
@@ -1350,6 +1412,18 @@ public:
     std::optional<uint64_t> ready_peer_height_estimate() const {
         if (!network_peer_height) return std::nullopt;
         return network_peer_height();
+    }
+
+    bool syncing_with_peers() const {
+        auto best = ready_peer_height_estimate();
+        if (!best) return false;
+        if (!(tip().height + kMiningSyncTolerance < *best)) return false;
+        if (mining_sync_stall_latched) return false;
+        const int64_t now = static_cast<int64_t>(now_ms());
+        if (last_peer_chain_progress_ms != 0 && now - last_peer_chain_progress_ms >= mining_sync_stall_ms) {
+            return false;
+        }
+        return true;
     }
 
     bool behind_connected_peers() {
@@ -2538,6 +2612,9 @@ public:
 
     void produce(uint64_t now, std::unique_lock<std::mutex>* lock = nullptr, bool force = false) {
         if (!cfg.is_leader()) return;
+        // mine=false never hashes a block on the slot thread. Mempool transactions
+        // stay pending until tachyoncoin_generate (or --mine / consensus.mine).
+        if (!cfg.consensus.mine && !force) return;
         if (behind_connected_peers()) {
             if (force) throw Error("mining paused: node is behind connected peers");
             return;
@@ -3766,12 +3843,13 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                            os << std::hex << std::setw(8) << std::setfill('0') << pow.pow_limit_bits;
                            return os.str();
                        }()},
-                      {"mining", node.cfg.consensus.mine || node.cfg.is_leader()},
+                      {"mining", node.cfg.consensus.mine},
                       {"pow_algorithm", node.randomx_active(tip.height + 1) ? "randomx" : "sha256d"},
                       {"randomx_activation_height", node.cfg.consensus.randomx_activation_height},
                       {"randomx_active", node.randomx_active(tip.height + 1)},
                       {"randomx_mode", randomx_mode_name(randomx_mode())},
                       {"randomx_fast_ready", randomx_fast_ready()},
+                      {"randomx_fast_initializing", randomx_fast_initializing()},
                       {"randomx_epoch_blocks", kRandomXEpochBlocks},
                       {"randomx_seed_lag", kRandomXSeedLag},
                       {"randomx_seed_height", node.randomx_active(tip.height + 1)
@@ -4169,10 +4247,10 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                 shared.p2p->announce_tx(hash, 0);
             if (res.code != detail::AdmitCode::Accepted) throw Error(res.error);
             shared.cv.notify_all();
-            // The slot thread includes it. Release the lock while waiting.
             result = nlohmann::json{{"status", "pending"}, {"tx_hash", hex_encode(hash)}};
-            // Filled after wait outside. Use a sentinel.
-            result["__wait"] = hex_encode(hash);
+            // Only wait for inclusion when this node is actually mining. A seed or
+            // idle miner with mine=false leaves the tx in the mempool.
+            if (node.cfg.consensus.mine) result["__wait"] = hex_encode(hash);
         } else if (method == "tachyoncoin_faucet") {
             if (node.cfg.network == NetworkKind::Mainnet) throw Error("faucet is disabled on mainnet");
             require_admin_token(node, params);
@@ -4183,7 +4261,8 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             else amount = parse_decimal_amount(arg(params, "amount", 1).get<std::string>());
             Hash hash = node.enqueue_faucet(address, amount);
             shared.cv.notify_all();
-            result = {{"__wait", hex_encode(hash)}};
+            result = {{"status", "pending"}, {"tx_hash", hex_encode(hash)}};
+            if (node.cfg.consensus.mine) result["__wait"] = hex_encode(hash);
         } else if (method == "tachyoncoin_getBatchesAfter") {
             uint64_t after = arg(params, "after", 0).is_number() ? arg(params, "after", 0).get<uint64_t>() : 0;
             result = nlohmann::json::array();
@@ -4332,7 +4411,7 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
             if (auto peer_h = node.ready_peer_height_estimate()) net["peer_height"] = *peer_h;
             else net["peer_height"] = nullptr;
-            net["syncing"] = node.behind_connected_peers();
+            net["syncing"] = node.syncing_with_peers();
             result = net;
         } else if (method == "tachyoncoin_getP2pStats") {
             nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};

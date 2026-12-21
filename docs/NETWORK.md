@@ -13,16 +13,26 @@ Relay layer only. Nothing here changes block validity, proof of work, rewards, t
   txs every 10 min (doubling to 1 h), until mined or expired (72 h).
 - **Mempool sync on connect.** A new peer gets the whole mempool announced (up to 5000 hashes; v1 peers
   get up to 200 raw txs), so a node that joins late still learns pending payments.
-- **Blocks.** New tips are announced at once. v1 peers are offered the next 64 blocks after their
-  estimated height. Sync pages through getblocks 64 blocks at a time. `getblocks`/`inv` still advertise
-  selected-chain hashes for IBD. `getdata` serves any stored block by hash, including side-DAG parents
-  that are not on the selected chain. An orphan block is kept in a bounded pool (128 blocks / 16 MiB /
-  60 s) and the missing parent hashes are requested with `getdata` (depth 32, 256 in-flight asks).
-  When a parent arrives, waiting orphans are retried. Parent fetch uses the existing `getdata`/`block`
-  messages, so a patched node can pull missing DAG parents from an unpatched peer that already has them.
+- **Blocks.** New tips are announced at once to peers that are within one getblocks page (64 blocks)
+  of our tip. A peer whose advertised height is farther behind is offered the next selected-chain
+  hashes instead of the live tip, so IBD is not flooded with unconnectable orphans. v1 peers are
+  offered the next 64 blocks after their estimated height. Sync pages through getblocks 64 blocks at
+  a time. A one-hash `inv` during paging is treated as a live tip announcement and does not stop
+  IBD. `getblocks`/`inv` still advertise selected-chain hashes for IBD. `getdata` serves any stored
+  block by hash, including side-DAG parents that are not on the selected chain. An orphan block is
+  kept in a bounded pool (128 blocks / 16 MiB / 60 s) and the missing parent hashes are requested
+  with `getdata` (depth 32, 256 in-flight asks). When a parent arrives, waiting orphans are retried.
+  Parent fetch uses the existing `getdata`/`block` messages, so a patched node can pull missing DAG
+  parents from an unpatched peer that already has them.
+- **IBD and live tips.** While a node is catching up (its getblocks page still has missing hashes, or
+  a full page showed the peer has more), blocks more than 32 heights ahead of the local tip are
+  deferred until IBD reaches them. Unresolved parents of those catch-up orphans do not add ban
+  score. This is receiver-side, so an updated miner can sync from an unpatched seed that still
+  gossips live tips. The catch-up flag expires if paging stalls for 120 s.
 - **Orphan floods.** Each peer has an orphan token bucket (burst 24, refill 2/s). Excess orphans are
-  dropped without hashing. If requested parents stay unknown, the sender gains ban score and is banned
-  at 100. Honest IBD delivers connecting blocks, so it does not spend orphan tokens.
+  dropped without hashing. If requested parents stay unknown at a synced node, the sender gains ban
+  score and is banned at 100. Honest IBD delivers connecting blocks, so it does not spend orphan
+  tokens. A synced node still bans a peer that floods unresolvable or divergent-fork orphans.
 - **Reorgs.** Txs from disconnected blocks return to the mempool if still valid. A pending tx whose
   nonce was used by a different confirmed tx is dropped and reported as "conflicted". Undo logs make
   the state rollback O(disconnected + reconnected); genesis replay is used only when a pre-upgrade

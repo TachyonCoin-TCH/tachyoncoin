@@ -20,6 +20,8 @@ from proxy import (
     read_dag_activation_height,
     recent_block_reward_base,
     scrub,
+    network_peer_height,
+    SYNC_STALL_SECS,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -75,6 +77,75 @@ def test_sync_guard_pauses_mining_while_behind_peers():
         with bridge._mu:
             bridge.peers = 0
             bridge.local_height = 10
+        assert bridge._syncing() is False
+    finally:
+        bridge.close()
+
+
+def test_sync_guard_ignores_single_outlier_peer_height():
+    data = Path("/tmp/tachyon-ui-sync-outlier")
+    data.mkdir(parents=True, exist_ok=True)
+    bridge = Bridge(data)
+    try:
+        bridge._stop.set()
+        bridge.setup = {"network": "mainnet"}
+        honest = [
+            {"height": 26909, "ready": True},
+            {"height": 26909, "ready": True},
+            {"height": 26955, "ready": True},
+        ]
+        assert network_peer_height(honest) == 26909
+        with bridge._mu:
+            bridge.peers = 3
+            bridge.peer_height = network_peer_height(honest)
+            bridge.local_height = 26909
+            bridge.node_syncing = None
+        assert bridge._syncing() is False
+        ibd = [
+            {"height": 26909, "ready": True},
+            {"height": 26909, "ready": True},
+            {"height": 26955, "ready": True},
+        ]
+        with bridge._mu:
+            bridge.peer_height = network_peer_height(ibd)
+            bridge.local_height = 5000
+        assert bridge._syncing() is True
+        with bridge._mu:
+            bridge.node_syncing = False
+            bridge.peer_height = 26955
+            bridge.local_height = 26909
+        assert bridge._syncing() is False
+        with bridge._mu:
+            bridge.node_syncing = True
+            bridge.local_height = 5000
+            bridge.peer_height = 26909
+        assert bridge._syncing() is True
+    finally:
+        bridge.close()
+
+
+def test_sync_guard_stall_unconnectable_peer_does_not_deadlock():
+    data = Path("/tmp/tachyon-ui-sync-stall")
+    data.mkdir(parents=True, exist_ok=True)
+    bridge = Bridge(data)
+    try:
+        bridge._stop.set()
+        bridge.setup = {"network": "mainnet"}
+        with bridge._mu:
+            bridge.peers = 1
+            bridge.peer_height = 26955
+            bridge.local_height = 26909
+            bridge.node_syncing = None
+            bridge._sync_progress_at = __import__("time").time()
+            bridge._sync_stall_latched = False
+        assert bridge._syncing() is True
+        with bridge._mu:
+            bridge._sync_progress_at = __import__("time").time() - (SYNC_STALL_SECS + 1)
+        assert bridge._syncing() is False
+        with bridge._mu:
+            bridge.local_height = 26910
+            bridge.mining_live = True
+            bridge._note_sync_height_locked(26910)
         assert bridge._syncing() is False
     finally:
         bridge.close()
@@ -693,6 +764,8 @@ if __name__ == "__main__":
     test_rfc_ed25519()
     test_address_roundtrip_and_amounts()
     test_sync_guard_pauses_mining_while_behind_peers()
+    test_sync_guard_ignores_single_outlier_peer_height()
+    test_sync_guard_stall_unconnectable_peer_does_not_deadlock()
     test_offline_rejects_mining_and_bad_address()
     test_block_header_and_scrub()
     test_proxy_parses_tach_block_v4()

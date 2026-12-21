@@ -3,6 +3,7 @@
 #include "tachyoncoin/network.hpp"
 #include "tachyoncoin/types.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -44,6 +45,19 @@ struct PeerInfo {
     uint64_t blocks_received = 0;
     uint64_t height = 0;  // best estimate of the peer's chain height (from its version message); RPC info only
 };
+
+// Lower median of ready peer heights. A single outlier cannot raise the estimate,
+// so one forked or lying peer cannot pause mining for a node that is otherwise caught up.
+inline std::optional<uint64_t> median_ready_peer_height(const std::vector<PeerInfo>& peers) {
+    std::vector<uint64_t> heights;
+    heights.reserve(peers.size());
+    for (const auto& p : peers) {
+        if (p.ready) heights.push_back(p.height);
+    }
+    if (heights.empty()) return std::nullopt;
+    std::sort(heights.begin(), heights.end());
+    return heights[(heights.size() - 1) / 2];
+}
 
 struct P2pStats {
     size_t known_addresses = 0;

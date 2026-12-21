@@ -70,7 +70,7 @@ From `dag_activation_height` (default 14700) the chain is a GHOSTDAG BlockDAG wi
 
 Every 2016 blocks the target is adjusted toward a 600-second spacing. The measured timespan is clamped to a factor of four in either direction, and the result is clamped to the proof-of-work limit. Work per block is approximately `2^256 / (target + 1)`. The canonical chain is the most cumulative work. A heavier fork replaces the tip and state is rolled back with per-block undo logs, falling back to genesis replay only when an ancient block has no stored undo entry.
 
-Genesis carries the sequencer's signature and the height-0 subsidy. Later blocks are checked on proof of work, the expected bits, execution, and the coinbase. The leader mines with `consensus.mine`, `--mine`, or `tachyoncoin_generate`. Mining pauses while a ready peer reports a height more than 2 above this node; isolated nodes with 0 peers still mine.
+Genesis carries the sequencer's signature and the height-0 subsidy. Later blocks are checked on proof of work, the expected bits, execution, and the coinbase. The leader mines with `consensus.mine`, `--mine`, or `tachyoncoin_generate`. Mining pauses while the lower-median height of ready peers is more than 2 above this node and connectable blocks are still arriving; isolated nodes with 0 peers still mine. A single forked or lying peer cannot raise that median, and a higher claim that never delivers connectable blocks stops pausing mining after 120 seconds.
 
 ## State
 

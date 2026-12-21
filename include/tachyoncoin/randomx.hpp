@@ -30,13 +30,24 @@ const char* randomx_mode_name(RandomXMode mode);
 // blocks with a 64-block lag so a short reorg cannot thrash the seed.
 uint64_t randomx_seed_height(uint64_t height, uint64_t activation_height);
 
+// Validation hashes always use the light cache. They never allocate the 2 GB
+// dataset and never wait for fast-mode dataset initialization.
 Hash randomx_hash(const Hash& seed, const uint8_t* data, size_t n);
 bool randomx_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits);
+
+// Mining hashes. Fast mode uses the dataset when it is ready for `seed`;
+// otherwise mining falls back to light mode while the dataset initializes.
 std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t bits, const Hash& seed);
+bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits);
 
 void randomx_set_mode(RandomXMode mode);
 RandomXMode randomx_mode();
 bool randomx_fast_ready();
+bool randomx_fast_initializing();
+bool randomx_dataset_allocated();
+// Start background multi-threaded dataset init when fast mode is configured.
+// No-op in light mode. Safe to call from the mining path.
+void randomx_prepare_fast(const Hash& seed);
 Hash randomx_current_seed();
 void randomx_shutdown();
 

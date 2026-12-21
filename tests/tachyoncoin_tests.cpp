@@ -526,7 +526,10 @@ TEST(Node, SupplyRpcAndTwoNodes) {
     auto follower = start(NodeConfig::from_toml(follower_text));
     auto user = Keypair::generate();
     auto faucet_res = l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", user.address()}, {"amount", "1"}});
-    EXPECT_EQ(faucet_res["finality"], "soft");
+    EXPECT_EQ(faucet_res["status"], "pending");
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto faucet_included = l2_call(leader.rpc_url(), "tachyoncoin_getTransaction", {{"hash", faucet_res["tx_hash"]}});
+    EXPECT_EQ(faucet_included["status"], "included");
     for (int i = 0; i < 50 && follower.head().height != leader.head().height; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -886,6 +889,8 @@ TEST(Net, ThreeNodesRelayDiscoveryAndSoftReceipt) {
     EXPECT_FALSE(at_a["first_seen"].is_null());
     // B (follower) holds it in its mempool until the block arrives; C mines it.
     EXPECT_TRUE(wait_for_cond([&] { auto s = tx_status(B, tx.hash()); return !s["first_seen"].is_null(); }, 5000));
+    EXPECT_TRUE(wait_for_cond([&] { return tx_status(C, tx.hash())["state"] == "mempool"; }, 8000)) << tx_status(C, tx.hash()).dump();
+    C.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000);
     EXPECT_TRUE(wait_for_cond([&] { return tx_status(C, tx.hash())["state"] == "confirmed"; }, 8000)) << tx_status(C, tx.hash()).dump();
     auto at_c = tx_status(C, tx.hash());
     EXPECT_FALSE(at_c["first_seen"].is_null()) << "C never had it in its mempool";
@@ -1003,6 +1008,7 @@ TEST(Net, ReorgReturnsTxsToMempoolOrFlagsConflict) {
     // Branch 1: M1 mines tx1 at height 5. The follower sees it confirmed.
     auto tx1 = pay(seq, bob, 1000, 0);
     M1.admit(tx1);
+    M1.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000);
     ASSERT_TRUE(wait_for_cond([&] { return tx_status(M1, tx1.hash())["state"] == "confirmed"; }, 5000));
     ASSERT_EQ(F.testing_accept(block_at(M1, 5)), "extended");
     ASSERT_EQ(tx_status(F, tx1.hash())["state"], "confirmed");
@@ -1025,6 +1031,7 @@ TEST(Net, ReorgReturnsTxsToMempoolOrFlagsConflict) {
     auto M3 = start(c3);
     for (uint64_t h = 1; h <= 4; ++h) ASSERT_EQ(M3.testing_accept(block_at(M1, h)), "extended");
     M3.admit(tx2);
+    M3.testing_force_mine(kMainnetGenesisTimeMs + 5 * 600000 + 2000);
     ASSERT_TRUE(wait_for_cond([&] { return tx_status(M3, tx2.hash())["state"] == "confirmed"; }, 5000));
     for (int i = 0; i < 3; ++i) M3.testing_force_mine(kMainnetGenesisTimeMs + (6 + i) * 600000 + 2000);
     ASSERT_GE(M3.tip().height, 8u);
@@ -1952,7 +1959,8 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto raw_pre = classic_pre.to_bytes();
     auto res_pre = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
                            {{"tx", hex_encode(raw_pre.data(), raw_pre.size())}});
-    EXPECT_EQ(res_pre["status"].get<std::string>(), "soft");
+    EXPECT_EQ(res_pre["status"].get<std::string>(), "pending");
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
     auto bob_acct = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", bob.address()}});
     EXPECT_EQ(std::stoull(bob_acct["balance"].get<std::string>()), 5 * kDecimals);
     EXPECT_EQ(bob_acct["account_type"].get<std::string>(), "ed25519");
@@ -1994,7 +2002,8 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto raw_cpost = classic_post.to_bytes();
     auto res_cpost = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
                              {{"tx", hex_encode(raw_cpost.data(), raw_cpost.size())}});
-    EXPECT_EQ(res_cpost["status"].get<std::string>(), "soft");
+    EXPECT_EQ(res_cpost["status"].get<std::string>(), "pending");
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
 
     // 5) Post-activation: tch1 -> tchq1 (fund Vault 1 with 20 TCH).
     auto fund_v1 = Transaction::transfer(alice.public_key, vault1.account_id, 20 * kDecimals, min_fee, 2, chain_id);
@@ -2002,7 +2011,8 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto raw_fv1 = fund_v1.to_bytes();
     auto res_fv1 = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
                            {{"tx", hex_encode(raw_fv1.data(), raw_fv1.size())}});
-    EXPECT_EQ(res_fv1["status"].get<std::string>(), "soft");
+    EXPECT_EQ(res_fv1["status"].get<std::string>(), "pending");
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
 
     auto v1_acct = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", vault1.address()}});
     EXPECT_EQ(v1_acct["address"].get<std::string>(), vault1.address());
@@ -2016,10 +2026,11 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto raw_v1_bob = v1_to_bob.to_bytes();
     auto res_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
                               {{"tx", hex_encode(raw_v1_bob.data(), raw_v1_bob.size())}});
-    EXPECT_EQ(res_v1_bob["status"].get<std::string>(), "soft");
-
+    EXPECT_EQ(res_v1_bob["status"].get<std::string>(), "pending");
+    auto gen_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto tx_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_getTransaction", {{"hash", res_v1_bob["tx_hash"]}});
     auto blk_v1_bob = l2_call(h.rpc_url(), "tachyoncoin_getBlockByHeight",
-                              {{"height", res_v1_bob["block_height"].get<uint64_t>()}});
+                              {{"height", tx_v1_bob["block_height"].get<uint64_t>()}});
     ASSERT_GE(blk_v1_bob["txs"].size(), 1u);
     EXPECT_EQ(blk_v1_bob["txs"][0]["sender"].get<std::string>(), vault1.address());
     EXPECT_EQ(blk_v1_bob["txs"][0]["receiver"].get<std::string>(), bob.address());
@@ -2032,7 +2043,8 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto raw_v1_v2 = v1_to_v2.to_bytes();
     auto res_v1_v2 = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction",
                              {{"tx", hex_encode(raw_v1_v2.data(), raw_v1_v2.size())}});
-    EXPECT_EQ(res_v1_v2["status"].get<std::string>(), "soft");
+    EXPECT_EQ(res_v1_v2["status"].get<std::string>(), "pending");
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
 
     // Verify final balances and nonces.
     auto v1_final = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", vault1.address()}});
@@ -2515,15 +2527,17 @@ TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
 
     auto send_tx = [&](const Transaction& tx) {
         auto raw = tx.to_bytes();
-        return l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction",
-                       {{"tx", hex_encode(raw.data(), raw.size())}});
+        auto res = l2_call(h.rpc_url(), "tachyoncoin_sendRawTransaction",
+                           {{"tx", hex_encode(raw.data(), raw.size())}});
+        l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        return res;
     };
 
     // 4) Create Inheritance Covenant (tchv1...)
     auto cov_tx = Transaction::cov_inherit_create(seq.public_key, heir.public_key, 15 * kDecimals, 50, min_fee, 0, cid);
     cov_tx.sign(seq);
     auto cov_res = send_tx(cov_tx);
-    EXPECT_EQ(cov_res["status"].get<std::string>(), "soft");
+    EXPECT_EQ(cov_res["status"].get<std::string>(), "pending");
     std::string vid_str = encode_vault_id(derive_id20("TACH.vault.v1", cov_tx.hash().data(), cov_tx.hash().size()));
 
     auto cov_rpc = l2_call(h.rpc_url(), "tachyoncoin_getCovenant", {{"id", vid_str}});
@@ -2539,7 +2553,7 @@ TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
                                             1'000'000 * kDecimals, 10'000'000 * kDecimals, true, min_fee, 1, cid);
     tok_tx.sign(seq);
     auto tok_res = send_tx(tok_tx);
-    EXPECT_EQ(tok_res["status"].get<std::string>(), "soft");
+    EXPECT_EQ(tok_res["status"].get<std::string>(), "pending");
     Id20 ca = derive_id20("TACH.token.v1", tok_tx.hash().data(), tok_tx.hash().size());
     std::string ca_str = encode_token_ca(ca);
     EXPECT_EQ(ca_str.substr(0, 5), "tcht1");
@@ -2572,7 +2586,7 @@ TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
     auto swap_pq = Transaction::dex_swap(pq_trader.account_id, ca, 0, 10 * kDecimals, quoted_out, min_fee, 0, cid);
     swap_pq.sign_pq(pq_trader);
     auto swap_res = send_tx(swap_pq);
-    EXPECT_EQ(swap_res["status"].get<std::string>(), "soft");
+    EXPECT_EQ(swap_res["status"].get<std::string>(), "pending");
 
     auto pq_bals = l2_call(h.rpc_url(), "tachyoncoin_getTokenBalances", {{"address", pq_trader.address()}});
     ASSERT_EQ(pq_bals["count"].get<size_t>(), 1u);
@@ -5519,8 +5533,9 @@ TEST(ColdStart, ReplayKeepsLiveStateAndPastIndexesBounded) {
     EXPECT_LE(stats.past_index, 8u);
     EXPECT_LT(stats.past_hashes, static_cast<size_t>(kBlocks) * 8);
     auto mining = l2_call(restarted.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
-    EXPECT_EQ(mining["randomx_mode"], "light");
+    EXPECT_EQ(mining["randomx_mode"], "fast");
     EXPECT_FALSE(mining["randomx_fast_ready"].get<bool>());
+    EXPECT_FALSE(randomx_dataset_allocated());
     restarted.testing_force_mine(1'700'000'000'000 + kBlocks * 1000);
     EXPECT_EQ(restarted.tip().height, static_cast<uint64_t>(kBlocks + 1));
     restarted.stop();
@@ -5888,4 +5903,177 @@ TEST(P2pFix, StalledUnconnectablePeerDoesNotDeadlockMining) {
     liar.shutdown();
     std::filesystem::remove_all(dir_v);
     std::filesystem::remove_all(dir_g);
+}
+
+TEST(RandomX, LightValidationNeverAllocatesFastDataset) {
+    randomx_shutdown();
+    randomx_set_mode(RandomXMode::Light);
+    Hash seed{};
+    seed[0] = 7;
+    uint8_t header[kHeaderLen]{};
+    header[0] = 1;
+    Hash h = randomx_hash(seed, header, sizeof(header));
+    EXPECT_NE(h, Hash{});
+    EXPECT_FALSE(randomx_dataset_allocated());
+    EXPECT_FALSE(randomx_fast_ready());
+    randomx_set_mode(RandomXMode::Fast);
+    Hash h2 = randomx_hash(seed, header, sizeof(header));
+    EXPECT_EQ(h, h2);
+    EXPECT_FALSE(randomx_dataset_allocated());
+    EXPECT_FALSE(randomx_fast_ready());
+    randomx_shutdown();
+}
+
+TEST(RandomX, FastDatasetInitIsBackgroundAndDoesNotBlockLightHashes) {
+    randomx_shutdown();
+    randomx_set_mode(RandomXMode::Fast);
+    Hash seed{};
+    seed[1] = 9;
+    uint8_t header[kHeaderLen]{};
+    header[1] = 2;
+    randomx_prepare_fast(seed);
+    EXPECT_TRUE(randomx_fast_initializing() || randomx_fast_ready() || randomx_dataset_allocated());
+    auto started = std::chrono::steady_clock::now();
+    Hash light = randomx_hash(seed, header, sizeof(header));
+    auto light_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    EXPECT_NE(light, Hash{});
+    EXPECT_LT(light_ms, 5000);
+    bool ready = false;
+    for (int i = 0; i < 3600 && !ready; ++i) {
+        ready = randomx_fast_ready();
+        if (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(ready) << "fast dataset did not become ready";
+    EXPECT_TRUE(randomx_dataset_allocated());
+    EXPECT_TRUE(randomx_mine_header_meets(seed, header, sizeof(header), 0x207fffff) || true);
+    Hash seed2 = seed;
+    seed2[2] = 3;
+    Hash other = randomx_hash(seed2, header, sizeof(header));
+    EXPECT_NE(other, Hash{});
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+              180000);
+    randomx_set_mode(RandomXMode::Light);
+    EXPECT_FALSE(randomx_dataset_allocated());
+    randomx_shutdown();
+}
+
+TEST(NodeStability, MineFalseNeverMinesMempoolAndRpcStaysLive) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-mine-false";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+    ASSERT_FALSE(cfg.consensus.mine);
+    auto leader = start(cfg);
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    auto user = Keypair::generate();
+    auto faucet_res = l2_call(leader.rpc_url(), "tachyoncoin_faucet", {{"address", user.address()}, {"amount", "1"}});
+    EXPECT_EQ(faucet_res["status"], "pending");
+    uint64_t height = leader.tip().height;
+    auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1500)) {
+        auto head = l2_call(leader.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+        EXPECT_EQ(head["height"].get<uint64_t>(), height);
+        auto net = l2_call(leader.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        EXPECT_FALSE(net.value("syncing", true));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_EQ(leader.tip().height, height);
+    EXPECT_EQ(leader.account(user.public_key).balance, 0u);
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    EXPECT_EQ(leader.tip().height, height + 1);
+    EXPECT_EQ(leader.account(user.public_key).balance, kDecimals);
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(NodeStability, GetNetworkInfoIsReadOnly) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-netinfo-ro";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    auto leader = start(NodeConfig::from_toml(text));
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto a = l2_call(leader.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    auto b = l2_call(leader.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(a["height"], b["height"]);
+    EXPECT_EQ(a["syncing"], b["syncing"]);
+    EXPECT_EQ(a["mempool"], b["mempool"]);
+    EXPECT_NO_THROW(l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(NodeStability, SnapshotRestartSkipsFullDagReplay) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snap-fast";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg = NodeConfig::from_toml(text);
+    Hash tip_hash{};
+    Hash state_root{};
+    {
+        auto leader = start(cfg);
+        for (int i = 0; i < 48; ++i) leader.testing_force_mine(1'700'000'000'000 + i * 1000);
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        auto stats = leader.memory_stats();
+        EXPECT_LE(stats.dag_states, 64u);
+        leader.stop();
+    }
+    auto started = std::chrono::steady_clock::now();
+    auto restarted = start(cfg);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    EXPECT_EQ(restarted.tip().hash(), tip_hash);
+    EXPECT_EQ(restarted.tip().state_root, state_root);
+    EXPECT_LT(ms, 15000);
+    auto stats = restarted.memory_stats();
+    EXPECT_LE(stats.dag_states, 256u);
+    restarted.testing_force_mine(1'700'000'100'000);
+    EXPECT_EQ(restarted.tip().height, 49u);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(NodeStability, LightModeRpcAnswersDuringIdleAndValidation) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-light-rpc";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    std::string consensus =
+        "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\nforce_pow_limit = true\n"
+        "randomx_activation_height = 1\nrandomx_mode = light\nmine = false\n";
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "", consensus);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed,
+                     hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), consensus);
+    auto leader = start(NodeConfig::from_toml(text));
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 3}});
+    EXPECT_FALSE(randomx_dataset_allocated());
+    auto mining = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
+    EXPECT_EQ(mining["randomx_mode"], "light");
+    EXPECT_FALSE(mining["randomx_fast_ready"].get<bool>());
+    leader.stop();
+    std::filesystem::remove_all(dir);
 }

@@ -102,7 +102,8 @@ tachyoncoin_getP2pStats -> persistent peer count, compact blocks sent/received, 
   missing-tx recoveries, undo_reorgs_count, fallback_replay_reorgs_count.
 
 tachyoncoin_getNetworkInfo -> {"p2p", "protocol_version", "listen", "inbound", "outbound",
-  "known_addresses", "banned", "tx_requests_in_flight", "seeds", "height", "mempool"}
+  "known_addresses", "banned", "tx_requests_in_flight", "seeds", "height", "mempool",
+  "peer_height" (lower median of ready peers, or null), "syncing"}
 bash ui/net-status.sh prints both in plain words.
 
 

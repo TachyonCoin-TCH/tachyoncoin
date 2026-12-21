@@ -275,10 +275,14 @@ public:
         std::vector<uint64_t> window;
     };
     mutable std::map<Hash, FeeCursor> fee_cursors;
-    // Best ready-peer height, or nullopt when no peer is ready. Used only to pause mining while
-    // this node is still catching up; consensus never reads it.
-    std::function<std::optional<uint64_t>()> best_ready_peer_height;
+    // Lower-median ready-peer height, or nullopt when no peer is ready. Used only to pause mining
+    // while this node is still catching up; consensus never reads it.
+    std::function<std::optional<uint64_t>()> network_peer_height;
     static constexpr uint64_t kMiningSyncTolerance = 2;
+    static constexpr int64_t kMiningSyncStallMs = 120000;
+    int64_t mining_sync_stall_ms = kMiningSyncStallMs;
+    int64_t last_peer_chain_progress_ms = 0;
+    bool mining_sync_stall_latched = false;
 
     explicit Node(NodeConfig c)
         : cfg(std::move(c)),
@@ -307,6 +311,7 @@ public:
         verify_genesis(genesis);
         bootstrap(std::move(genesis));
         last_seal_ms = now_ms();
+        last_peer_chain_progress_ms = static_cast<int64_t>(last_seal_ms);
     }
 
     Block load_genesis() {
@@ -1337,11 +1342,35 @@ public:
         return true;
     }
 
-    bool behind_connected_peers() const {
-        if (!best_ready_peer_height) return false;
-        auto best = best_ready_peer_height();
-        if (!best) return false;  // 0 ready peers: isolated / test mining is allowed
-        return tip().height + kMiningSyncTolerance < *best;
+    void note_peer_chain_progress() {
+        last_peer_chain_progress_ms = static_cast<int64_t>(now_ms());
+        mining_sync_stall_latched = false;
+    }
+
+    std::optional<uint64_t> ready_peer_height_estimate() const {
+        if (!network_peer_height) return std::nullopt;
+        return network_peer_height();
+    }
+
+    bool behind_connected_peers() {
+        auto best = ready_peer_height_estimate();
+        if (!best) {  // 0 ready peers: isolated / test mining is allowed
+            mining_sync_stall_latched = false;
+            return false;
+        }
+        if (!(tip().height + kMiningSyncTolerance < *best)) {
+            mining_sync_stall_latched = false;
+            return false;
+        }
+        // A higher median still pauses mining while connectable blocks are arriving.
+        // If the claimed chain never connects, latch a stall so one liar cannot halt mining forever.
+        if (mining_sync_stall_latched) return false;
+        const int64_t now = static_cast<int64_t>(now_ms());
+        if (last_peer_chain_progress_ms != 0 && now - last_peer_chain_progress_ms >= mining_sync_stall_ms) {
+            mining_sync_stall_latched = true;
+            return false;
+        }
+        return true;
     }
 
     void persist_dag_meta(const Hash& hash) {
@@ -2169,6 +2198,13 @@ public:
             bool& flag;
             ~ClearSkip() { flag = false; }
         } clear_skip{skip_pow_hash};
+        struct NotePeerProgress {
+            Node* node;
+            uint64_t before;
+            ~NotePeerProgress() {
+                if (node->tip().height > before) node->note_peer_chain_progress();
+            }
+        } note_progress{this, tip().height};
         // Every block that gets into all_blocks has passed the body check, so a stored block always
         // matches its hash. A mutated twin therefore never shadows the real block (the old code stored
         // side blocks after the PoW check only, so one could poison a branch and make a later reorg fail).
@@ -4294,6 +4330,9 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             net["mempool"] = node.mempool.size();
             net["undo_reorgs_count"] = node.undo_reorgs_count;
             net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
+            if (auto peer_h = node.ready_peer_height_estimate()) net["peer_height"] = *peer_h;
+            else net["peer_height"] = nullptr;
+            net["syncing"] = node.behind_connected_peers();
             result = net;
         } else if (method == "tachyoncoin_getP2pStats") {
             nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
@@ -4923,6 +4962,11 @@ void Handle::testing_ignore_peer_txs(bool ignore) {
 void Handle::testing_hold_block_sync(bool hold) {
     if (shared && shared->p2p) shared->p2p->testing_hold_block_sync(hold);
 }
+void Handle::testing_set_mining_sync_stall_ms(int64_t ms) {
+    if (!shared || !shared->node) return;
+    std::lock_guard lock(shared->mu);
+    shared->node->mining_sync_stall_ms = ms < 0 ? 0 : ms;
+}
 Handle::MemoryStats Handle::memory_stats() const {
     MemoryStats out;
     if (!shared || !shared->node) return out;
@@ -5141,17 +5185,9 @@ Handle start(NodeConfig cfg) {
         shared->p2p = std::make_unique<P2pNode>(std::move(pc));
         if (shared->node->cfg.testing_hold_block_sync) shared->p2p->testing_hold_block_sync(true);
         shared->p2p->start();
-        shared->node->best_ready_peer_height = [shared]() -> std::optional<uint64_t> {
+        shared->node->network_peer_height = [shared]() -> std::optional<uint64_t> {
             if (!shared->p2p) return std::nullopt;
-            bool any = false;
-            uint64_t best = 0;
-            for (const auto& p : shared->p2p->peers()) {
-                if (!p.ready) continue;
-                any = true;
-                if (p.height > best) best = p.height;
-            }
-            if (!any) return std::nullopt;
-            return best;
+            return median_ready_peer_height(shared->p2p->peers());
         };
     }
     handle.threads.emplace_back([fd, shared] { serve(fd, shared); });

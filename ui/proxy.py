@@ -353,8 +353,21 @@ def chain_snapshot(
     }
 
 
-SYNC_TOLERANCE = 2  # blocks; a node this close to the best peer is treated as caught up
+SYNC_TOLERANCE = 2  # blocks; a node this close to the network height is treated as caught up
+SYNC_STALL_SECS = 120  # if a higher claim never delivers connectable blocks, stop pausing mining
 SYNC_MSG = "SYNCING: waiting until this node has caught up with the network before mining."
+
+
+def network_peer_height(peers) -> int | None:
+    """Lower median of ready peer heights. One outlier cannot raise the estimate."""
+    hs = sorted(
+        as_int(p.get("height"))
+        for p in (peers or [])
+        if p.get("height") is not None and p.get("ready", True)
+    )
+    if not hs:
+        return None
+    return hs[(len(hs) - 1) // 2]
 
 ISOLATED_MSG = ("NOT CONNECTED: 0 peers. This node is mining its own private chain, and those blocks "
                 "and rewards are not on the TachyonCoin mainnet. Run ./check-miner.sh and see the Mine page.")
@@ -392,8 +405,12 @@ class Bridge:
         self.data_dir = data_dir
         self.wallet = Wallet.load_or_create(data_dir / "wallet.json")
         self.peers = None
-        self.peer_height = None  # best height reported by connected peers (None if unknown)
+        self.peer_height = None  # lower-median height of ready peers (None if unknown)
         self.local_height = None
+        self.node_syncing = None  # node's own syncing flag when the RPC reports it
+        self._sync_progress_at = time.time()
+        self._sync_seen_height = None
+        self._sync_stall_latched = False
         self._mu = threading.Lock()
         self.live_ok = False
         self.live = None
@@ -514,17 +531,45 @@ class Bridge:
             peers = self.peers
         return peers == 0 and configured_peers(self.data_dir)
 
+    def _note_sync_height_locked(self, local_h) -> None:
+        if local_h is None:
+            return
+        if self._sync_seen_height is None or local_h > self._sync_seen_height:
+            if not self._sync_stall_latched:
+                self._sync_progress_at = time.time()
+            elif not self.mining_live:
+                # Network blocks arrived after a stall: treat this as IBD again.
+                self._sync_stall_latched = False
+                self._sync_progress_at = time.time()
+            self._sync_seen_height = local_h
+
     def _syncing(self) -> bool:
-        """True on mainnet while connected peers are ahead of this node (still downloading the chain)."""
+        """True on mainnet while the node is still catching up with the network."""
         if self.setup.get("network") != "mainnet":
             return False
         with self._mu:
             peers, peer_h, local_h = self.peers, self.peer_height, self.local_height
+            node_syncing = self.node_syncing
+            stall_latched = self._sync_stall_latched
+            progress_at = self._sync_progress_at
         if not peers or local_h is None:
             return False
+        if node_syncing is not None:
+            return bool(node_syncing)
         if peer_h is None:
             return True  # peers connected but their height is not known yet: do not mine yet
-        return local_h + SYNC_TOLERANCE < peer_h
+        behind = local_h + SYNC_TOLERANCE < peer_h
+        if not behind:
+            with self._mu:
+                self._sync_stall_latched = False
+            return False
+        if stall_latched:
+            return False
+        if progress_at and time.time() - progress_at >= SYNC_STALL_SECS:
+            with self._mu:
+                self._sync_stall_latched = True
+            return False
+        return True
 
     def _sync_text(self) -> str:
         with self._mu:
@@ -967,23 +1012,32 @@ class Bridge:
         if self.setup.get("network") == "mainnet":
             display_address = configured_payout(self.data_dir) or self.wallet.address
         account = rpc_call(url, "tachyoncoin_getAccount", {"address": display_address}, timeout=5.0)
+        net = None
         try:
             net = rpc_call(url, "tachyoncoin_getNetworkInfo", timeout=5.0)
             peers = as_int(net.get("inbound")) + as_int(net.get("outbound"))
         except Exception:
             peers = None
         peer_height = None
-        if peers:
+        node_syncing = None
+        if isinstance(net, dict) and "peer_height" in net:
+            raw_peer_h = net.get("peer_height")
+            peer_height = None if raw_peer_h is None else as_int(raw_peer_h)
+            if "syncing" in net:
+                node_syncing = bool(net.get("syncing"))
+        elif peers:
             try:
                 pinfo = rpc_call(url, "tachyoncoin_getPeerInfo", timeout=5.0)
-                hs = [as_int(p.get("height")) for p in (pinfo.get("peers") or []) if p.get("height") is not None and p.get("ready", True)]
-                peer_height = max(hs) if hs else None
+                peer_height = network_peer_height(pinfo.get("peers") or [])
             except Exception:
                 peer_height = None
+        local_height = as_int(head.get("height"))
         with self._mu:
             self.peers = peers
             self.peer_height = peer_height
-            self.local_height = as_int(head.get("height"))
+            self.node_syncing = node_syncing
+            self.local_height = local_height
+            self._note_sync_height_locked(local_height)
         try:
             self._refresh_found(url)
         except Exception:

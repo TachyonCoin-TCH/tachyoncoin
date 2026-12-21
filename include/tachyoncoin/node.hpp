@@ -176,6 +176,7 @@ public:
     void testing_drop_undo(const Hash& block_hash);
     void testing_ignore_peer_txs(bool ignore);
     void testing_hold_block_sync(bool hold);
+    void testing_set_mining_sync_stall_ms(int64_t ms);
     uint64_t undo_reorgs_count() const;
     uint64_t fallback_replay_reorgs_count() const;
     struct MemoryStats {

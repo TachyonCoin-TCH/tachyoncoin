@@ -27,18 +27,22 @@ try:
     net = call("tachyoncoin_getNetworkInfo")
     npeers = net["inbound"] + net["outbound"]
     print("Peers:        ", npeers, "connected (" + str(net["outbound"]) + " out, " + str(net["inbound"]) + " in)")
-    try:
-        pinfo = call("tachyoncoin_getPeerInfo").get("peers", [])
-        hs = [int(p["height"]) for p in pinfo if p.get("height") is not None]
-    except BaseException:
-        hs = []
-    if hs:
-        best = max(hs)
-        lh = int(head["height"])
-        if lh + 2 < best:
-            print("Sync:          SYNCING", lh, "/", best, "(local height / best peer height). Wait until caught up before mining.")
+    lh = int(head["height"])
+    best = net.get("peer_height")
+    syncing = net.get("syncing")
+    if best is None:
+        try:
+            pinfo = call("tachyoncoin_getPeerInfo").get("peers", [])
+            hs = sorted(int(p["height"]) for p in pinfo if p.get("height") is not None and p.get("ready", True))
+            best = hs[(len(hs) - 1) // 2] if hs else None
+        except BaseException:
+            best = None
+    if best is not None:
+        best = int(best)
+        if syncing is True or (syncing is None and lh + 2 < best):
+            print("Sync:          SYNCING", lh, "/", best, "(local height / network peer height). Wait until caught up before mining.")
         else:
-            print("Sync:          caught up (local height", lh, ", best peer height", best, ")")
+            print("Sync:          caught up (local height", lh, ", network peer height", best, ")")
     elif npeers:
         print("Sync:          peer height unknown (peer runs an older node)")
     else:

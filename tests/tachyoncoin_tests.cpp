@@ -4907,6 +4907,136 @@ TEST(P2pFix, OrphanFloodBansPeerWhileHonestSyncStaysClean) {
     std::filesystem::remove_all(dir_b);
 }
 
+TEST(P2pFix, CatchUpSyncDoesNotBanSeedWhilePeerKeepsMining) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-ibd-live-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-ibd-live-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto seed = start(cfg);
+    l2_call(seed.rpc_url(), "tachyoncoin_generate", {{"blocks", 50}});
+    l2_call(seed.rpc_url(), "tachyoncoin_generate", {{"blocks", 50}});
+    ASSERT_GE(seed.tip().height, 100u);
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {seed.p2p_bound()};
+    auto behind = start(bcfg);
+    ASSERT_TRUE(wait_ms([&] { return peer_count(behind) >= 1; }, 10000));
+
+    // Keep the seed producing past the orphan-ban window (10 unresolved orphans * 10 points,
+    // scored after 16 s) while the behind node is still catching up from a low height.
+    auto started = std::chrono::steady_clock::now();
+    bool banned = false;
+    bool caught_up = false;
+    while (std::chrono::steady_clock::now() - started < std::chrono::seconds(45)) {
+        l2_call(seed.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        if (net.value("banned", 0) > 0 || peer_count(behind) == 0) {
+            banned = true;
+            break;
+        }
+        if (behind.tip().hash() == seed.tip().hash()) {
+            caught_up = true;
+            if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(20)) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    EXPECT_FALSE(banned) << "syncing node banned its seed while catching up; height=" << behind.tip().height
+                         << " seed=" << seed.tip().height << " ban_score=" << peer_ban_score(behind);
+    EXPECT_TRUE(caught_up || wait_ms([&] { return behind.tip().hash() == seed.tip().hash(); }, 20000))
+        << "behind height=" << behind.tip().height << " seed height=" << seed.tip().height;
+    EXPECT_EQ(peer_ban_score(behind), 0);
+    EXPECT_GE(peer_count(behind), 1u);
+    auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0);
+
+    seed.stop();
+    behind.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
+TEST(P2pFix, SyncedNodeBansPeerForUnresolvedOrphanParents) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-orphan-unresolved-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-orphan-unresolved-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto victim = start(cfg);
+    l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {victim.p2p_bound()};
+    auto honest = start(bcfg);
+    ASSERT_TRUE(wait_ms([&] { return honest.tip().hash() == victim.tip().hash(); }, 10000));
+    EXPECT_EQ(peer_ban_score(victim), 0);
+
+    int fd = p2p_connect_handshake(victim.p2p_bound(), victim.genesis().hash(), 43000);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(wait_ms([&] { return peer_count(victim) >= 2; }, 5000));
+    // Let the victim finish its getblocks keepalive so a synced node is not treated as catching up.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    auto magic = network_params(NetworkKind::Regtest).magic;
+    Block junk = victim.tip();
+    for (int i = 0; i < 20; ++i) {
+        junk.parent_hashes = {Hash{}};
+        junk.parent_hashes[0][0] = static_cast<uint8_t>(0xa0 + i);
+        junk.parent_hashes[0][1] = 0x3c;
+        junk.parent_hashes[0][2] = 0x5a;
+        junk.parent = junk.parent_hashes[0];
+        junk.height = 41000 + static_cast<uint64_t>(i);
+        junk.nonce = static_cast<uint32_t>(1000 + i);
+        ASSERT_TRUE(p2p_send(fd, magic, "block", junk.to_bytes()));
+    }
+
+    bool punished = wait_ms([&] {
+        auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return peer_ban_score(victim) > 0 || net.value("banned", 0) > 0;
+    }, 25000);
+    EXPECT_TRUE(punished) << "synced node did not score unresolvable orphan parents";
+    EXPECT_TRUE(wait_ms([&] {
+        auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return net.value("banned", 0) > 0 || peer_count(victim) < 2;
+    }, 10000)) << "unresolvable orphan parents were scored but the peer was not banned";
+    EXPECT_EQ(honest.tip().hash(), victim.tip().hash());
+    EXPECT_EQ(peer_ban_score(honest), 0);
+
+    ::close(fd);
+    victim.stop();
+    honest.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
 TEST(P2pFix, MiningPausesWhileBehindPeersAndAllowsIsolatedOrSyncedMining) {
     auto dir_a = std::filesystem::temp_directory_path() / "tch-mine-guard-a";
     auto dir_b = std::filesystem::temp_directory_path() / "tch-mine-guard-b";

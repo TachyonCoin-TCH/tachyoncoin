@@ -139,7 +139,7 @@ std::string node_text(const std::filesystem::path& dir, const std::string& liste
            "\"\n[fees]\nexecution_fee = 1\nanchor_vbytes = 202\nsat_per_vb = 50\nspread_txs = 4096\n"
            "[batch]\nmax_blocks = 8\nmax_txs = 128\nmax_interval_ms = 1000\n"
            "[consensus]\nhalving_interval = 10\ninitial_subsidy = 5000000000\nmax_supply = 3000000000000000\n"
-           "retarget_interval = 2016\ntarget_spacing_secs = 600\npow_limit_bits = 545259519\nmine = false\n"
+           "retarget_interval = 2016\ntarget_spacing_secs = 600\npow_limit_bits = 545259519\nmine = true\n"
            "[genesis]\nsequencer = \"" +
            seq.address() + "\"\nprover = \"" + prover.address() + "\"\nfaucet = \"" + faucet.address() + "\"\nfederation = \"" +
            fed.address() + "\"\nfee_collector = \"" + seq.address() + "\"\n[[genesis.allocations]]\naddress = \"" +

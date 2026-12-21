@@ -3,101 +3,242 @@
 
 #include "randomx.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace tachyoncoin {
 namespace {
 
+constexpr size_t kMaxSeedCaches = 2;
+
+struct SeedSlot {
+    Hash seed{};
+    randomx_cache* cache = nullptr;
+    uint64_t used = 0;
+    bool occupied = false;
+};
+
 std::mutex g_mu;
 RandomXMode g_mode = RandomXMode::Light;
 randomx_flags g_flags = RANDOMX_FLAG_DEFAULT;
-randomx_cache* g_cache = nullptr;
-randomx_dataset* g_dataset = nullptr;
-randomx_vm* g_vm = nullptr;
-Hash g_seed{};
+SeedSlot g_slots[kMaxSeedCaches];
+uint64_t g_clock = 1;
+Hash g_current_seed{};
 bool g_seed_set = false;
-bool g_fast_ready = false;
 
-randomx_flags detect_flags() {
-    randomx_flags flags = randomx_get_flags();
-    return flags;
+randomx_dataset* g_dataset = nullptr;
+Hash g_dataset_seed{};
+randomx_cache* g_dataset_cache = nullptr;
+std::atomic<bool> g_fast_ready{false};
+std::atomic<bool> g_fast_initing{false};
+std::atomic<bool> g_stop_init{false};
+std::thread g_init_thread;
+std::mutex g_init_mu;
+std::mutex g_prepare_mu;
+Hash g_init_target{};
+
+thread_local randomx_vm* tls_light_vm = nullptr;
+thread_local Hash tls_light_seed{};
+thread_local randomx_cache* tls_light_cache = nullptr;
+thread_local randomx_vm* tls_fast_vm = nullptr;
+thread_local Hash tls_fast_seed{};
+thread_local randomx_dataset* tls_fast_dataset = nullptr;
+
+randomx_flags detect_flags() { return randomx_get_flags(); }
+
+void destroy_tls_light() {
+    if (tls_light_vm) {
+        randomx_destroy_vm(tls_light_vm);
+        tls_light_vm = nullptr;
+    }
+    tls_light_cache = nullptr;
+    tls_light_seed = Hash{};
 }
 
-void destroy_vm_locked() {
-    if (g_vm) {
-        randomx_destroy_vm(g_vm);
-        g_vm = nullptr;
+void destroy_tls_fast() {
+    if (tls_fast_vm) {
+        randomx_destroy_vm(tls_fast_vm);
+        tls_fast_vm = nullptr;
     }
+    tls_fast_dataset = nullptr;
+    tls_fast_seed = Hash{};
+}
+
+void destroy_slot_locked(SeedSlot& slot) {
+    if (slot.cache) {
+        randomx_release_cache(slot.cache);
+        slot.cache = nullptr;
+    }
+    slot.occupied = false;
+    slot.seed = Hash{};
+    slot.used = 0;
 }
 
 void destroy_dataset_locked() {
+    g_fast_ready.store(false);
     if (g_dataset) {
         randomx_release_dataset(g_dataset);
         g_dataset = nullptr;
     }
-    g_fast_ready = false;
+    g_dataset_seed = Hash{};
+    g_dataset_cache = nullptr;
 }
 
-void destroy_cache_locked() {
-    destroy_vm_locked();
-    destroy_dataset_locked();
-    if (g_cache) {
-        randomx_release_cache(g_cache);
-        g_cache = nullptr;
+SeedSlot* find_slot_locked(const Hash& seed) {
+    for (auto& slot : g_slots) {
+        if (slot.occupied && slot.seed == seed) return &slot;
     }
-    g_seed_set = false;
+    return nullptr;
 }
 
-void ensure_locked(const Hash& seed) {
-    if (!g_cache) {
-        g_flags = detect_flags();
-        g_cache = randomx_alloc_cache(g_flags);
-        if (!g_cache) {
-            g_flags = RANDOMX_FLAG_DEFAULT;
-            g_cache = randomx_alloc_cache(g_flags);
-        }
-        if (!g_cache) throw Error("RandomX cache allocation failed");
-    }
-    if (!g_seed_set || g_seed != seed) {
-        destroy_vm_locked();
-        destroy_dataset_locked();
-        randomx_init_cache(g_cache, seed.data(), seed.size());
-        g_seed = seed;
+SeedSlot& ensure_slot_locked(const Hash& seed) {
+    if (auto* hit = find_slot_locked(seed)) {
+        hit->used = ++g_clock;
+        g_current_seed = seed;
         g_seed_set = true;
+        return *hit;
     }
-    const bool want_fast = g_mode == RandomXMode::Fast;
-    if (want_fast && !g_dataset) {
-        g_dataset = randomx_alloc_dataset(RANDOMX_FLAG_DEFAULT);
-        if (g_dataset) {
-            randomx_init_dataset(g_dataset, g_cache, 0, randomx_dataset_item_count());
-            g_fast_ready = true;
-        } else {
-            g_fast_ready = false;
+    SeedSlot* victim = nullptr;
+    for (auto& slot : g_slots) {
+        if (!slot.occupied) {
+            victim = &slot;
+            break;
         }
     }
-    if (!want_fast && g_dataset) {
-        destroy_vm_locked();
+    if (!victim) {
+        victim = &g_slots[0];
+        for (auto& slot : g_slots) {
+            if (g_dataset_cache && slot.cache == g_dataset_cache) continue;
+            if (!victim->occupied || slot.used < victim->used) victim = &slot;
+        }
+        if (g_dataset_cache && victim->cache == g_dataset_cache) {
+            for (auto& slot : g_slots) {
+                if (slot.cache != g_dataset_cache) {
+                    victim = &slot;
+                    break;
+                }
+            }
+        }
+        destroy_slot_locked(*victim);
+    }
+    if (!g_flags) g_flags = detect_flags();
+    victim->cache = randomx_alloc_cache(g_flags);
+    if (!victim->cache) {
+        g_flags = RANDOMX_FLAG_DEFAULT;
+        victim->cache = randomx_alloc_cache(g_flags);
+    }
+    if (!victim->cache) throw Error("RandomX cache allocation failed");
+    randomx_init_cache(victim->cache, seed.data(), seed.size());
+    victim->seed = seed;
+    victim->occupied = true;
+    victim->used = ++g_clock;
+    g_current_seed = seed;
+    g_seed_set = true;
+    return *victim;
+}
+
+randomx_vm* light_vm_locked(const Hash& seed) {
+    SeedSlot& slot = ensure_slot_locked(seed);
+    if (tls_light_vm && tls_light_cache == slot.cache && tls_light_seed == seed) return tls_light_vm;
+    destroy_tls_light();
+    randomx_flags vm_flags = g_flags ? g_flags : detect_flags();
+    tls_light_vm = randomx_create_vm(vm_flags, slot.cache, nullptr);
+    if (!tls_light_vm) tls_light_vm = randomx_create_vm(RANDOMX_FLAG_DEFAULT, slot.cache, nullptr);
+    if (!tls_light_vm) throw Error("RandomX VM creation failed");
+    tls_light_cache = slot.cache;
+    tls_light_seed = seed;
+    return tls_light_vm;
+}
+
+Hash light_hash(const Hash& seed, const uint8_t* data, size_t n) {
+    std::lock_guard lock(g_mu);
+    randomx_vm* vm = light_vm_locked(seed);
+    Hash out{};
+    randomx_calculate_hash(vm, data, n, out.data());
+    return out;
+}
+
+void init_dataset_range(randomx_dataset* dataset, randomx_cache* cache, unsigned long start, unsigned long count) {
+    randomx_init_dataset(dataset, cache, start, count);
+}
+
+void join_init_thread() {
+    std::thread worker;
+    {
+        std::lock_guard lock(g_init_mu);
+        g_stop_init.store(true);
+        if (g_init_thread.joinable()) worker = std::move(g_init_thread);
+    }
+    if (worker.joinable()) worker.join();
+    g_stop_init.store(false);
+    g_fast_initing.store(false);
+}
+
+void start_dataset_init_locked(const Hash& seed, randomx_cache* cache) {
+    if (g_mode != RandomXMode::Fast) return;
+    if (g_fast_ready.load() && g_dataset && g_dataset_seed == seed) return;
+    if (g_fast_initing.load() && g_init_target == seed) return;
+
+    std::thread previous;
+    {
+        std::lock_guard init_lock(g_init_mu);
+        g_stop_init.store(true);
+        if (g_init_thread.joinable()) previous = std::move(g_init_thread);
+    }
+    if (previous.joinable()) previous.join();
+    g_stop_init.store(false);
+
+    {
+        std::lock_guard lock(g_mu);
         destroy_dataset_locked();
+        g_dataset = randomx_alloc_dataset(RANDOMX_FLAG_DEFAULT);
+        if (!g_dataset) {
+            g_fast_ready.store(false);
+            return;
+        }
+        g_dataset_seed = seed;
+        g_dataset_cache = cache;
+        g_init_target = seed;
     }
-    if (!g_vm) {
-        randomx_flags vm_flags = g_flags;
-        if (g_dataset && want_fast) {
-            vm_flags |= RANDOMX_FLAG_FULL_MEM;
-            g_vm = randomx_create_vm(vm_flags, nullptr, g_dataset);
+
+    g_fast_initing.store(true);
+    randomx_dataset* dataset = g_dataset;
+    randomx_cache* init_cache = cache;
+    Hash init_seed = seed;
+    std::lock_guard init_lock(g_init_mu);
+    g_init_thread = std::thread([dataset, init_cache, init_seed] {
+        const unsigned long items = randomx_dataset_item_count();
+        unsigned threads = std::thread::hardware_concurrency();
+        if (threads == 0) threads = 1;
+        if (threads > 8) threads = 8;
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+        const unsigned long base = items / threads;
+        const unsigned long rem = items % threads;
+        unsigned long start = 0;
+        for (unsigned i = 0; i < threads; ++i) {
+            unsigned long count = base + (i < rem ? 1 : 0);
+            if (count == 0) continue;
+            pool.emplace_back(init_dataset_range, dataset, init_cache, start, count);
+            start += count;
         }
-        if (!g_vm) {
-            vm_flags = g_flags;
-            g_vm = randomx_create_vm(vm_flags, g_cache, nullptr);
-            g_fast_ready = false;
+        for (auto& t : pool) t.join();
+        if (g_stop_init.load()) {
+            g_fast_initing.store(false);
+            return;
         }
-        if (!g_vm) {
-            g_vm = randomx_create_vm(RANDOMX_FLAG_DEFAULT, g_cache, nullptr);
+        std::lock_guard lock(g_mu);
+        if (g_mode == RandomXMode::Fast && g_dataset == dataset && g_dataset_seed == init_seed) {
+            g_fast_ready.store(true);
         }
-        if (!g_vm) throw Error("RandomX VM creation failed");
-    }
+        g_fast_initing.store(false);
+    });
 }
 
 }  // namespace
@@ -123,24 +264,45 @@ uint64_t randomx_seed_height(uint64_t height, uint64_t activation_height) {
 }
 
 Hash randomx_hash(const Hash& seed, const uint8_t* data, size_t n) {
-    std::lock_guard lock(g_mu);
-    ensure_locked(seed);
-    Hash out{};
-    randomx_calculate_hash(g_vm, data, n, out.data());
-    return out;
+    return light_hash(seed, data, n);
 }
 
 bool randomx_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits) {
     return hash_meets_target(randomx_hash(seed, header, n), compact_to_target(bits));
 }
 
+bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits) {
+    Hash out{};
+    {
+        std::lock_guard lock(g_mu);
+        if (g_mode == RandomXMode::Fast && g_fast_ready.load() && g_dataset && g_dataset_seed == seed) {
+            if (!tls_fast_vm || tls_fast_dataset != g_dataset || tls_fast_seed != seed) {
+                destroy_tls_fast();
+                randomx_flags vm_flags = (g_flags ? g_flags : detect_flags()) | RANDOMX_FLAG_FULL_MEM;
+                tls_fast_vm = randomx_create_vm(vm_flags, nullptr, g_dataset);
+                if (tls_fast_vm) {
+                    tls_fast_dataset = g_dataset;
+                    tls_fast_seed = seed;
+                }
+            }
+            if (tls_fast_vm) {
+                randomx_calculate_hash(tls_fast_vm, header, n, out.data());
+            } else {
+                randomx_vm* vm = light_vm_locked(seed);
+                randomx_calculate_hash(vm, header, n, out.data());
+            }
+        } else {
+            randomx_vm* vm = light_vm_locked(seed);
+            randomx_calculate_hash(vm, header, n, out.data());
+        }
+    }
+    return hash_meets_target(out, compact_to_target(bits));
+}
+
 std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t bits, const Hash& seed) {
     if (n < kHeaderLen) return std::nullopt;
-    Hash target = compact_to_target(bits);
+    randomx_prepare_fast(seed);
     uint64_t pending = 0;
-    // Bounded RandomX attempt budget per call so miners and RPC callers never stall
-    // for hours on a single header: try at least 64 nonces, cap at 16,384 nonces or
-    // ~5 seconds of wall time.
     constexpr uint32_t kMinAttempts = 64u;
     constexpr uint32_t kMaxAttempts = 16'384u;
     constexpr int64_t kMaxSearchMs = 5000;
@@ -150,7 +312,7 @@ std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t b
         header[kNonceOffset + 1] = static_cast<uint8_t>(nonce >> 8);
         header[kNonceOffset + 2] = static_cast<uint8_t>(nonce >> 16);
         header[kNonceOffset + 3] = static_cast<uint8_t>(nonce >> 24);
-        bool hit = hash_meets_target(randomx_hash(seed, header, n), target);
+        bool hit = randomx_mine_header_meets(seed, header, n, bits);
         ++pending;
         if (hit) {
             hashes_tried_add(pending);
@@ -172,9 +334,12 @@ std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t b
 }
 
 void randomx_set_mode(RandomXMode mode) {
+    std::lock_guard prepare(g_prepare_mu);
+    if (mode == RandomXMode::Light) join_init_thread();
     std::lock_guard lock(g_mu);
     if (g_mode == mode) return;
-    destroy_vm_locked();
+    destroy_tls_light();
+    destroy_tls_fast();
     if (mode == RandomXMode::Light) destroy_dataset_locked();
     g_mode = mode;
 }
@@ -185,18 +350,44 @@ RandomXMode randomx_mode() {
 }
 
 bool randomx_fast_ready() {
+    return g_fast_ready.load() && randomx_dataset_allocated();
+}
+
+bool randomx_fast_initializing() { return g_fast_initing.load(); }
+
+bool randomx_dataset_allocated() {
     std::lock_guard lock(g_mu);
-    return g_fast_ready && g_dataset != nullptr;
+    return g_dataset != nullptr;
+}
+
+void randomx_prepare_fast(const Hash& seed) {
+    std::lock_guard prepare(g_prepare_mu);
+    randomx_cache* cache = nullptr;
+    {
+        std::lock_guard lock(g_mu);
+        if (g_mode != RandomXMode::Fast) return;
+        cache = ensure_slot_locked(seed).cache;
+        if (g_fast_ready.load() && g_dataset && g_dataset_seed == seed) return;
+        if (g_fast_initing.load() && g_init_target == seed) return;
+    }
+    start_dataset_init_locked(seed, cache);
 }
 
 Hash randomx_current_seed() {
     std::lock_guard lock(g_mu);
-    return g_seed_set ? g_seed : Hash{};
+    return g_seed_set ? g_current_seed : Hash{};
 }
 
 void randomx_shutdown() {
+    std::lock_guard prepare(g_prepare_mu);
+    join_init_thread();
     std::lock_guard lock(g_mu);
-    destroy_cache_locked();
+    destroy_tls_light();
+    destroy_tls_fast();
+    destroy_dataset_locked();
+    for (auto& slot : g_slots) destroy_slot_locked(slot);
+    g_seed_set = false;
+    g_current_seed = Hash{};
 }
 
 }  // namespace tachyoncoin

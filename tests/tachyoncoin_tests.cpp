@@ -1,6 +1,7 @@
 #include <sys/time.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
@@ -21,6 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <algorithm>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -5096,6 +5100,373 @@ TEST(P2pFix, MiningPausesWhileBehindPeersAndAllowsIsolatedOrSyncedMining) {
     std::filesystem::remove_all(dir_a);
     std::filesystem::remove_all(dir_b);
     std::filesystem::remove_all(dir_c);
+}
+
+namespace {
+
+struct FakeIbdSeed {
+    std::vector<std::vector<uint8_t>> raw_by_height;
+    std::map<Hash, std::vector<uint8_t>> by_hash;
+    Hash genesis{};
+    bool reverse_getdata = true;
+    bool announce_tips = true;
+    std::atomic<bool> stop{false};
+    int listen_fd = -1;
+    std::string bound;
+    std::thread worker;
+    std::mutex clients_mu;
+    std::vector<int> clients;
+
+    uint64_t tip_height() const { return raw_by_height.empty() ? 0 : raw_by_height.size() - 1; }
+
+    void load_chain(const Handle& node) {
+        raw_by_height.clear();
+        by_hash.clear();
+        genesis = node.genesis().hash();
+        for (uint64_t h = 0; h <= node.tip().height; ++h) {
+            auto raw = block_at(node, h).to_bytes();
+            Block block = Block::from_bytes(raw);
+            by_hash[block.hash()] = raw;
+            raw_by_height.push_back(std::move(raw));
+        }
+    }
+
+    void start() {
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(listen_fd, 0);
+        int yes = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        ASSERT_EQ(::listen(listen_fd, 8), 0);
+        socklen_t len = sizeof(addr);
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        bound = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+        worker = std::thread([this] { loop(); });
+    }
+
+    void shutdown() {
+        stop = true;
+        if (listen_fd >= 0) {
+            ::shutdown(listen_fd, SHUT_RDWR);
+            ::close(listen_fd);
+            listen_fd = -1;
+        }
+        {
+            std::lock_guard lock(clients_mu);
+            for (int fd : clients) ::shutdown(fd, SHUT_RDWR);
+        }
+        if (worker.joinable()) worker.join();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::lock_guard lock(clients_mu);
+        for (int fd : clients) ::close(fd);
+        clients.clear();
+    }
+
+    void loop() {
+        auto magic = network_params(NetworkKind::Regtest).magic;
+        while (!stop.load()) {
+            pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            if (listen_fd < 0 || ::poll(&pfd, 1, 100) <= 0) continue;
+            int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) continue;
+            {
+                std::lock_guard lock(clients_mu);
+                clients.push_back(fd);
+            }
+            std::thread([this, fd, magic] {
+                serve(fd, magic);
+                ::close(fd);
+            }).detach();
+        }
+    }
+
+    void serve(int fd, const std::array<uint8_t, 4>& magic) {
+        timeval tv{};
+        tv.tv_sec = 5;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string cmd;
+        std::vector<uint8_t> payload;
+        if (!p2p_read(fd, cmd, payload) || cmd != "version") return;
+        std::vector<uint8_t> version;
+        append_u32(version, 3);
+        append_u64(version, 1);
+        append_u64(version, 1);
+        append_u64(version, tip_height());
+        version.insert(version.end(), genesis.begin(), genesis.end());
+        if (!p2p_send(fd, magic, "version", version) || !p2p_send(fd, magic, "verack", {})) return;
+        int64_t last_announce = 0;
+        while (!stop.load()) {
+            if (announce_tips) {
+                auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+                if (now - last_announce >= 300 && !raw_by_height.empty()) {
+                    last_announce = now;
+                    Block tip = Block::from_bytes(raw_by_height.back());
+                    Hash h = tip.hash();
+                    std::vector<uint8_t> inv;
+                    append_u32(inv, 1);
+                    inv.insert(inv.end(), h.begin(), h.end());
+                    if (!p2p_send(fd, magic, "inv", inv)) return;
+                }
+            }
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int ready = ::poll(&pfd, 1, 200);
+            if (ready <= 0) continue;
+            if (!p2p_read(fd, cmd, payload)) return;
+            if (cmd == "ping" && payload.size() >= 8) {
+                if (!p2p_send(fd, magic, "pong", payload)) return;
+            } else if (cmd == "getblocks" && payload.size() >= 8) {
+                uint64_t have = 0;
+                for (int i = 0; i < 8; ++i) have |= static_cast<uint64_t>(payload[i]) << (8 * i);
+                std::vector<Hash> hashes;
+                for (uint64_t h = have + 1; h <= tip_height() && hashes.size() < 64; ++h)
+                    hashes.push_back(Block::from_bytes(raw_by_height[h]).hash());
+                std::vector<uint8_t> inv;
+                append_u32(inv, static_cast<uint32_t>(hashes.size()));
+                for (const auto& hash : hashes) inv.insert(inv.end(), hash.begin(), hash.end());
+                if (!p2p_send(fd, magic, "inv", inv)) return;
+            } else if (cmd == "getdata" && payload.size() >= 4) {
+                uint32_t n = payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24);
+                std::vector<Hash> hashes;
+                for (uint32_t i = 0; i < n && 4 + (i + 1) * 32 <= payload.size(); ++i) {
+                    Hash h{};
+                    std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
+                    hashes.push_back(h);
+                }
+                if (reverse_getdata) std::reverse(hashes.begin(), hashes.end());
+                for (const auto& h : hashes) {
+                    auto it = by_hash.find(h);
+                    if (it == by_hash.end()) continue;
+                    if (!p2p_send(fd, magic, "block", it->second)) return;
+                }
+            }
+        }
+    }
+};
+
+std::vector<Block> load_chain_blocks(const Handle& node) {
+    std::vector<Block> out;
+    for (uint64_t h = 0; h <= node.tip().height; ++h) out.push_back(block_at(node, h));
+    return out;
+}
+
+}  // namespace
+
+TEST(P2pFix, MultiPeerIbdWithLiveTipsDoesNotBanSeeds) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-ibd-multi-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-ibd-multi-b";
+    auto dir_c = std::filesystem::temp_directory_path() / "tch-ibd-multi-c";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto seed_a = start(cfg);
+    l2_call(seed_a.rpc_url(), "tachyoncoin_generate", {{"blocks", 50}});
+    l2_call(seed_a.rpc_url(), "tachyoncoin_generate", {{"blocks", 50}});
+    ASSERT_GE(seed_a.tip().height, 80u);
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {seed_a.p2p_bound()};
+    auto seed_b = start(bcfg);
+    ASSERT_TRUE(wait_ms([&] { return seed_b.tip().hash() == seed_a.tip().hash(); }, 20000));
+
+    auto ccfg = NodeConfig::from_toml(dag_toml(dir_c, seq, prover, faucet, fed, ghex, 1));
+    ccfg.p2p_enabled = true;
+    ccfg.p2p_listen = "127.0.0.1:0";
+    ccfg.mode = "follower";
+    ccfg.keys = {};
+    ccfg.connect_peers = {seed_a.p2p_bound(), seed_b.p2p_bound()};
+    auto behind = start(ccfg);
+    ASSERT_TRUE(wait_ms([&] { return peer_count(behind) >= 2; }, 10000));
+
+    auto started = std::chrono::steady_clock::now();
+    bool banned = false;
+    while (std::chrono::steady_clock::now() - started < std::chrono::seconds(40)) {
+        try {
+            l2_call(seed_a.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        } catch (const std::exception&) {
+            // Handshake can briefly advertise a peer height before getblocks catches up.
+        }
+        auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        if (net.value("banned", 0) > 0 || peer_count(behind) < 2) {
+            banned = true;
+            break;
+        }
+        if (behind.tip().hash() == seed_a.tip().hash() &&
+            std::chrono::steady_clock::now() - started >= std::chrono::seconds(8))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    EXPECT_FALSE(banned) << "multi-peer IBD banned a seed; height=" << behind.tip().height
+                         << " seed=" << seed_a.tip().height << " peers=" << peer_count(behind)
+                         << " ban_score=" << peer_ban_score(behind);
+    EXPECT_TRUE(wait_ms([&] { return behind.tip().hash() == seed_a.tip().hash(); }, 25000))
+        << "behind height=" << behind.tip().height << " seed height=" << seed_a.tip().height;
+    EXPECT_EQ(peer_ban_score(behind), 0);
+    EXPECT_GE(peer_count(behind), 2u);
+    auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0);
+    EXPECT_EQ(peer_ban_score(seed_a), 0);
+    EXPECT_EQ(peer_ban_score(seed_b), 0);
+
+    seed_a.stop();
+    seed_b.stop();
+    behind.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+}
+
+TEST(P2pFix, OutOfOrderIbdOrphanBurstDoesNotBanSeed) {
+    auto dir_src = std::filesystem::temp_directory_path() / "tch-ibd-ooo-src";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-ibd-ooo-b";
+    std::filesystem::remove_all(dir_src);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_src, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_src, seq, prover, faucet, fed, ghex, 1));
+    auto miner = start(cfg);
+    for (int i = 0; i < 4; ++i) l2_call(miner.rpc_url(), "tachyoncoin_generate", {{"blocks", 50}});
+    ASSERT_GE(miner.tip().height, 180u);
+
+    FakeIbdSeed seed_a;
+    FakeIbdSeed seed_b;
+    seed_a.load_chain(miner);
+    seed_b.load_chain(miner);
+    seed_a.reverse_getdata = true;
+    seed_b.reverse_getdata = true;
+    seed_a.announce_tips = true;
+    seed_b.announce_tips = true;
+    seed_a.start();
+    seed_b.start();
+    Hash tip = miner.tip().hash();
+    uint64_t tip_height = miner.tip().height;
+    miner.stop();
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {seed_a.bound, seed_b.bound};
+    auto behind = start(bcfg);
+
+    bool banned = false;
+    auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::seconds(45)) {
+        auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        if (net.value("banned", 0) > 0) {
+            banned = true;
+            break;
+        }
+        if (behind.tip().hash() == tip) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_FALSE(banned) << "syncing node banned an honest seed during out-of-order IBD; height="
+                         << behind.tip().height << " ban_score=" << peer_ban_score(behind);
+    EXPECT_TRUE(wait_ms([&] { return behind.tip().hash() == tip; }, 20000))
+        << "behind height=" << behind.tip().height << " target=" << tip_height;
+    EXPECT_EQ(behind.tip().height, tip_height);
+    EXPECT_EQ(peer_ban_score(behind), 0);
+    EXPECT_GE(peer_count(behind), 1u);
+    auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0);
+
+    behind.stop();
+    seed_a.shutdown();
+    seed_b.shutdown();
+    std::filesystem::remove_all(dir_src);
+    std::filesystem::remove_all(dir_b);
+}
+
+TEST(P2pFix, SyncedNodeBansInvalidBlocksAndKeepsHonestPeer) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-invalid-block-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-invalid-block-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto victim = start(cfg);
+    l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {victim.p2p_bound()};
+    auto honest = start(bcfg);
+    ASSERT_TRUE(wait_ms([&] { return honest.tip().hash() == victim.tip().hash(); }, 10000));
+    EXPECT_EQ(peer_ban_score(victim), 0);
+
+    int fd = p2p_connect_handshake(victim.p2p_bound(), victim.genesis().hash(), 4);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(wait_ms([&] { return peer_count(victim) >= 2; }, 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    auto magic = network_params(NetworkKind::Regtest).magic;
+    Block bad = victim.tip();
+    for (int i = 0; i < 12; ++i) {
+        bad.nonce = static_cast<uint32_t>(0x11111111u * (i + 1));
+        bad.timestamp_ms = victim.tip().timestamp_ms + 1000 + i;
+        ASSERT_TRUE(p2p_send(fd, magic, "block", bad.to_bytes()));
+    }
+
+    bool punished = wait_ms([&] {
+        auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return peer_ban_score(victim) > 0 || net.value("banned", 0) > 0;
+    }, 15000);
+    EXPECT_TRUE(punished) << "synced node did not score invalid blocks";
+    EXPECT_TRUE(wait_ms([&] {
+        auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return net.value("banned", 0) > 0 || peer_count(victim) < 2;
+    }, 10000)) << "invalid blocks were scored but the peer was not banned";
+    EXPECT_EQ(honest.tip().hash(), victim.tip().hash());
+    EXPECT_EQ(peer_ban_score(honest), 0);
+
+    ::close(fd);
+    victim.stop();
+    honest.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
 }
 
 TEST(ColdStart, ReplayKeepsLiveStateAndPastIndexesBounded) {

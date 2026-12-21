@@ -331,6 +331,7 @@ struct P2pNode::Impl {
         // session-thread-only state
         std::atomic<int64_t> cursor{-1};  // getblocks pagination cursor
         std::atomic<int64_t> cursor_ms{0};
+        std::atomic<bool> awaiting_inv{false};  // true after we send getblocks, until the inv reply
         // True while this peer is answering our getblocks pages with blocks we still need.
         // Live tip gossip during that catch-up is expected to look like orphans.
         std::atomic<bool> catching_up{false};
@@ -447,13 +448,16 @@ struct P2pNode::Impl {
     // Bounded DAG/linear orphan pool. A block whose parents are missing is stored here and the
     // missing parent hashes are requested with getdata. Caps keep a divergent-chain flood from
     // exhausting memory or spinning forever on parent walks.
-    static constexpr size_t kMaxOrphans = 128;
-    static constexpr size_t kMaxOrphanBytes = 16 * 1024 * 1024;
-    static constexpr int kMaxParentFetchDepth = 32;
-    static constexpr size_t kMaxParentAsks = 256;
+    static constexpr size_t kMaxOrphans = 512;
+    static constexpr size_t kMaxOrphanBytes = 64 * 1024 * 1024;
+    static constexpr int kMaxParentFetchDepth = 96;  // one getblocks page plus overlap from a second peer
+    static constexpr size_t kMaxParentAsks = 1024;
     static constexpr int64_t kParentAskTimeoutMs = 8000;
     static constexpr int64_t kOrphanTtlMs = 60000;
     static constexpr int64_t kIbdCatchUpTtlMs = 120000;  // drop a stale catch-up flag if paging stalls
+    static constexpr int64_t kBlockRequestTtlMs = 60000;
+    static constexpr int64_t kBlockRequestRetryMs = 8000;
+    static constexpr size_t kMaxBlockRequests = 4096;
     static constexpr uint64_t kLiveTipGossipWindow = 64;  // one getblocks page
     struct OrphanEntry {
         std::vector<uint8_t> raw;
@@ -477,7 +481,11 @@ struct P2pNode::Impl {
     std::deque<Hash> orphan_order;
     size_t orphan_bytes = 0;
     std::map<Hash, ParentAsk> parent_asks;
-    std::set<Hash> requested_blocks;  // hashes we asked for with getdata
+    struct BlockRequest {
+        int64_t asked_ms = 0;
+        uint64_t peer = 0;
+    };
+    std::map<Hash, BlockRequest> requested_blocks;  // hashes we asked for with getdata
 
     Impl() {
         std::random_device rd;
@@ -838,6 +846,7 @@ struct P2pNode::Impl {
         append_u64(ask, from);
         p->cursor = static_cast<int64_t>(from);
         p->cursor_ms = mono_ms();
+        p->awaiting_inv = true;
         send(p, "getblocks", ask);
     }
 
@@ -945,7 +954,7 @@ struct P2pNode::Impl {
             block.txs.push_back(*slot);
         }
         if (!cfg.on_block) return false;
-        BlockVerdict v = handle_block_bytes(p, block.to_bytes());
+        BlockVerdict v = handle_block_bytes(p, block.to_bytes(), true);
         return v == BlockVerdict::Ok || v == BlockVerdict::Orphan;
     }
 
@@ -954,14 +963,38 @@ struct P2pNode::Impl {
         return cfg.block_bytes && cfg.block_bytes(h).has_value();
     }
 
-    void note_block_requests(const std::vector<Hash>& hashes) {
-        std::lock_guard lock(omu);
-        for (const auto& h : hashes) {
-            requested_blocks.insert(h);
-            if (requested_blocks.size() > 4096) requested_blocks.erase(requested_blocks.begin());
+    void prune_block_requests_locked(int64_t now) {
+        for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
+            if (now - it->second.asked_ms > kBlockRequestTtlMs) it = requested_blocks.erase(it);
+            else ++it;
         }
+        while (requested_blocks.size() > kMaxBlockRequests) requested_blocks.erase(requested_blocks.begin());
     }
-
+    void note_block_requests(const std::vector<Hash>& hashes, uint64_t peer) {
+        std::lock_guard lock(omu);
+        int64_t now = mono_ms();
+        prune_block_requests_locked(now);
+        for (const auto& h : hashes) requested_blocks[h] = BlockRequest{now, peer};
+        prune_block_requests_locked(now);
+    }
+    bool block_request_in_flight(const Hash& h) {
+        std::lock_guard lock(omu);
+        int64_t now = mono_ms();
+        prune_block_requests_locked(now);
+        auto it = requested_blocks.find(h);
+        return it != requested_blocks.end() && now - it->second.asked_ms < kBlockRequestRetryMs;
+    }
+    bool take_block_request(const Hash& h) {
+        if (h == Hash{}) return false;
+        std::lock_guard lock(omu);
+        prune_block_requests_locked(mono_ms());
+        return requested_blocks.erase(h) != 0;
+    }
+    bool node_in_ibd() {
+        for (const auto& p : ready_peers())
+            if (peer_in_ibd(p)) return true;
+        return false;
+    }
     static std::vector<Hash> parents_of_raw(const std::vector<uint8_t>& raw) {
         Block block = Block::from_bytes(raw);
         if (!block.parent_hashes.empty()) return block.parent_hashes;
@@ -1030,7 +1063,7 @@ struct P2pNode::Impl {
             if (!peers_now.empty()) target = peers_now.front();
         }
         if (!target) return;
-        note_block_requests({parent});
+        note_block_requests({parent}, target->id);
         send_hash_list(target, "getdata", {parent}, 1);
     }
 
@@ -1170,7 +1203,8 @@ struct P2pNode::Impl {
         return false;
     }
 
-    BlockVerdict handle_block_bytes(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload) {
+    BlockVerdict handle_block_bytes(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload,
+                                    bool announced = false) {
         ++p->blocks;
         note_peer_height(p, payload);
         Hash hash{};
@@ -1178,6 +1212,7 @@ struct P2pNode::Impl {
             hash = Block::from_bytes(payload).hash();
         } catch (...) {
         }
+        bool solicited = take_block_request(hash);
         if (hash != Hash{} && have_block(hash)) return BlockVerdict::Ok;
         BlockVerdict v = BlockVerdict::Invalid;
         try {
@@ -1185,25 +1220,29 @@ struct P2pNode::Impl {
         } catch (...) {
         }
         if (v == BlockVerdict::Orphan) {
-            if (!allow_orphan(p)) return v;
+            bool catching_up = peer_in_ibd(p) || node_in_ibd();
+            // Blocks we asked for (IBD pages, parent fetches, inv replies) are expected to
+            // arrive out of order, especially with several peers paging at once. They must
+            // not spend the unsolicited-orphan flood budget or be dropped mid-sync.
+            // Compact-block tip announcements are expected only while this node is catching up.
+            bool expected = solicited || (announced && catching_up);
+            if (!expected && !allow_orphan(p)) return v;
             int depth = 0;
-            {
+            if (hash != Hash{}) {
                 std::lock_guard lock(omu);
-                if (hash != Hash{}) {
-                    auto it = parent_asks.find(hash);
-                    if (it != parent_asks.end()) depth = it->second.depth;
-                    requested_blocks.erase(hash);
-                }
+                auto it = parent_asks.find(hash);
+                if (it != parent_asks.end()) depth = it->second.depth;
             }
             // During IBD the peer's live tip is thousands of blocks ahead. Walking those
-            // parents cannot connect until getblocks delivers the intervening chain, and
-            // scoring the unresolved walk bans the seed we are syncing from.
-            if (peer_in_ibd(p) && far_ahead_of_local(payload)) {
+            // parents cannot connect until getblocks delivers the intervening chain.
+            // Solicited blocks are kept: we already asked for them, and paging may have
+            // moved on, so dropping them would stall catch-up.
+            if (!solicited && catching_up && far_ahead_of_local(payload)) {
                 log_line("info", "p2p: deferring far-ahead block from " + p->ip + " until IBD reaches it");
                 return v;
             }
             if (store_orphan(p, payload, depth)) request_missing_parents(p, payload, depth);
-            else if (!peer_in_ibd(p)) misbehave(p, 10, "unresolvable orphan block");
+            else if (!catching_up) misbehave(p, 10, "unresolvable orphan block");
             log_line("info", "p2p: orphan block from " + p->ip + "; requesting missing DAG parents");
         } else if (v == BlockVerdict::Ok) {
             if (hash != Hash{}) resolve_orphans_for(hash);
@@ -1272,13 +1311,13 @@ struct P2pNode::Impl {
                 it->second.tried.insert(next->id);
                 it->second.asked_peer = next->id;
             }
-            note_block_requests({hash});
+            note_block_requests({hash}, next->id);
             send_hash_list(next, "getdata", {hash}, 1);
         }
         for (const auto& item : unresolved) {
             auto p = peer_by_id(item.from_peer);
             if (!p) continue;
-            if (peer_in_ibd(p)) {
+            if (peer_in_ibd(p) || node_in_ibd()) {
                 // Catch-up orphans stay unscored. Recheck after IBD so a later stall can still ban.
                 std::lock_guard lock(omu);
                 auto it = orphans.find(item.hash);
@@ -1590,7 +1629,11 @@ struct P2pNode::Impl {
             } else if (name == "gettx" && p->ready.load()) {
                 handle_gettx(p, payload);
             } else if (name == "getblocks" && payload.size() >= 8 && cfg.hashes_after) {
-                auto hashes = cfg.hashes_after(read_u64(payload.data()));
+                uint64_t have = read_u64(payload.data());
+                // A getblocks request tells us how far this peer has synced. Use that instead of
+                // the height of blocks we merely served them.
+                if (have > p->est_height.load()) p->est_height = have;
+                auto hashes = cfg.hashes_after(have);
                 if (hashes.size() > 64) hashes.resize(64);
                 std::vector<uint8_t> inv;
                 append_u32(inv, static_cast<uint32_t>(hashes.size()));
@@ -1601,24 +1644,35 @@ struct P2pNode::Impl {
                 uint32_t n = read_u32(payload.data());
                 if (4ull + n * 32ull > payload.size()) continue;
                 std::vector<Hash> missing;
+                std::vector<Hash> needed;
                 for (uint32_t i = 0; i < n && i < 64; ++i) {
                     Hash h{};
                     std::memcpy(h.data(), payload.data() + 4 + i * 32, 32);
-                    if (!have_block(h)) missing.push_back(h);
+                    if (have_block(h)) continue;
+                    needed.push_back(h);
+                    // Another peer may already be delivering this hash. Re-request only after
+                    // the in-flight timeout so two seeds do not flood us with duplicate pages.
+                    if (!block_request_in_flight(h)) missing.push_back(h);
                 }
                 if (!missing.empty()) {
-                    note_block_requests(missing);
+                    note_block_requests(missing, p->id);
                     send_hash_list(p, "getdata", missing, 64);
                 }
                 // Pagination: a full page answering our getblocks means the peer has more after it.
-                // A one-hash inv is a live tip announcement, not the end of IBD paging.
-                if (p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
-                    if (n >= 64 || !missing.empty()) note_ibd_progress(p);
+                // Catch-up offers and live tip announcements are also "inv" messages; they must
+                // not advance the cursor or IBD can skip whole pages.
+                // A catch-up inv of hashes we already have must not consume the getblocks waiter.
+                bool our_page = false;
+                if (p->awaiting_inv.load() && (!needed.empty() || n < 64)) our_page = p->awaiting_inv.exchange(false);
+                if (our_page && p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
+                    if (!needed.empty() && n != 1) note_ibd_progress(p);
                     if (n >= 64) ask_blocks(p, static_cast<uint64_t>(p->cursor.load()) + 64);
                     else if (n != 1) {
                         p->cursor = -1;
-                        if (missing.empty()) p->catching_up = false;
+                        if (needed.empty()) p->catching_up = false;
                     }
+                } else if (!needed.empty() && n != 1) {
+                    note_ibd_progress(p);
                 }
             } else if (name == "getdata" && cfg.block_bytes) {
                 if (payload.size() < 4) continue;
@@ -1630,8 +1684,9 @@ struct P2pNode::Impl {
                     // the selected chain. Old nodes already answer getdata from all_blocks.
                     if (auto raw = cfg.block_bytes(h)) {
                         send(p, "block", *raw);
-                        if (cfg.block_height)
-                            if (auto bh = cfg.block_height(h); bh && *bh > p->est_height.load()) p->est_height = *bh;
+                        // Do not treat a download request as proof the peer already has this
+                        // height. Inflating est_height here made seeds gossip live tips to
+                        // peers that were still catching up.
                     }
                 }
             } else if (name == "block" && cfg.on_block && !hold_sync.load()) {
@@ -1939,6 +1994,9 @@ struct P2pNode::Impl {
                         if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
                         std::vector<uint8_t> ask;
                         append_u64(ask, mine > 32 ? mine - 32 : 0);
+                        p->cursor = static_cast<int64_t>(mine > 32 ? mine - 32 : 0);
+                        p->cursor_ms = now;
+                        p->awaiting_inv = true;
                         send(p, "getblocks", ask);
                     }
                 }

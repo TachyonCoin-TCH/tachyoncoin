@@ -41,7 +41,7 @@ TEST(Network, MainnetParams) {
     EXPECT_EQ(network_params(NetworkKind::Testnet).p2p_port, 19733);
     EXPECT_EQ(network_params(NetworkKind::Regtest).p2p_port, 29733);
     EXPECT_EQ(default_seed_nodes(NetworkKind::Mainnet),
-              (std::vector<std::string>{"157.151.174.233:9733", "96.234.150.13:9733"}));
+              (std::vector<std::string>{"67.217.243.187:9733", "67.217.243.187:9743"}));
     EXPECT_TRUE(default_seed_nodes(NetworkKind::Testnet).empty());
     EXPECT_TRUE(default_seed_nodes(NetworkKind::Regtest).empty());
     auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-parse\"\n"

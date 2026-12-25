@@ -963,13 +963,13 @@ class Bridge:
 
     def _poll(self) -> None:
         while not self._stop.is_set():
-            with self._mu:
-                busy = self._generating
-            if not busy:
-                try:
-                    self._refresh()
-                except Exception as exc:  # noqa: BLE001 — keep the last good chain on a blip
-                    self._note_failure(str(exc))
+            # GB-70: keep refreshing while a generate call is in flight. Local RPC
+            # stays responsive during solo mining, and skipping the poll froze the
+            # miner screen height for minutes while blocks were still being found.
+            try:
+                self._refresh()
+            except Exception as exc:  # noqa: BLE001 — keep the last good chain on a blip
+                self._note_failure(str(exc))
             self._stop.wait(0.9)
 
     def _note_failure(self, message: str) -> None:

@@ -38,6 +38,7 @@ bool randomx_header_meets(const Hash& seed, const uint8_t* header, size_t n, uin
 // Mining hashes. Fast mode uses the dataset when it is ready for `seed`;
 // otherwise mining falls back to light mode while the dataset initializes.
 std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t bits, const Hash& seed);
+Hash randomx_mine_hash(const Hash& seed, const uint8_t* data, size_t n);
 bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits);
 
 void randomx_set_mode(RandomXMode mode);

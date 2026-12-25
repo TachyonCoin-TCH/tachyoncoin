@@ -26,6 +26,14 @@ struct SeedSlot {
 
 std::mutex g_mu;
 RandomXMode g_mode = RandomXMode::Light;
+// GB-70: lock-free mirrors for status RPCs. tachyoncoin_getmininginfo holds the
+// node mutex and used to block on g_mu here, while mining threads held g_mu
+// across each RandomX hash and re-took it immediately. The status call could
+// starve while holding the node mutex, so every other RPC, the slot loop and
+// P2P block acceptance queued behind it (local RPC timeouts, NODE OFFLINE,
+// and orphan-parent timeouts that banned the IONOS seed).
+std::atomic<RandomXMode> g_mode_pub{RandomXMode::Light};
+std::atomic<bool> g_dataset_allocated_pub{false};
 randomx_flags g_flags = RANDOMX_FLAG_DEFAULT;
 SeedSlot g_slots[kMaxSeedCaches];
 uint64_t g_clock = 1;
@@ -82,6 +90,7 @@ void destroy_slot_locked(SeedSlot& slot) {
 
 void destroy_dataset_locked() {
     g_fast_ready.store(false);
+    g_dataset_allocated_pub.store(false);
     if (g_dataset) {
         randomx_release_dataset(g_dataset);
         g_dataset = nullptr;
@@ -198,6 +207,7 @@ void start_dataset_init_locked(const Hash& seed, randomx_cache* cache) {
         std::lock_guard lock(g_mu);
         destroy_dataset_locked();
         g_dataset = randomx_alloc_dataset(RANDOMX_FLAG_DEFAULT);
+        g_dataset_allocated_pub.store(g_dataset != nullptr);
         if (!g_dataset) {
             g_fast_ready.store(false);
             return;
@@ -271,8 +281,9 @@ bool randomx_header_meets(const Hash& seed, const uint8_t* header, size_t n, uin
     return hash_meets_target(randomx_hash(seed, header, n), compact_to_target(bits));
 }
 
-bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits) {
+Hash randomx_mine_hash(const Hash& seed, const uint8_t* data, size_t n) {
     Hash out{};
+    randomx_vm* vm = nullptr;
     {
         std::lock_guard lock(g_mu);
         if (g_mode == RandomXMode::Fast && g_fast_ready.load() && g_dataset && g_dataset_seed == seed) {
@@ -286,17 +297,21 @@ bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n
                 }
             }
             if (tls_fast_vm) {
-                randomx_calculate_hash(tls_fast_vm, header, n, out.data());
+                vm = tls_fast_vm;
             } else {
-                randomx_vm* vm = light_vm_locked(seed);
-                randomx_calculate_hash(vm, header, n, out.data());
+                vm = light_vm_locked(seed);
             }
         } else {
-            randomx_vm* vm = light_vm_locked(seed);
-            randomx_calculate_hash(vm, header, n, out.data());
+            vm = light_vm_locked(seed);
         }
+        // Hash with the thread-local VM while g_mu protects cache/dataset lifetime.
+        randomx_calculate_hash(vm, data, n, out.data());
     }
-    return hash_meets_target(out, compact_to_target(bits));
+    return out;
+}
+
+bool randomx_mine_header_meets(const Hash& seed, const uint8_t* header, size_t n, uint32_t bits) {
+    return hash_meets_target(randomx_mine_hash(seed, header, n), compact_to_target(bits));
 }
 
 std::optional<uint32_t> mine_nonce_randomx(uint8_t* header, size_t n, uint32_t bits, const Hash& seed) {
@@ -337,27 +352,31 @@ void randomx_set_mode(RandomXMode mode) {
     std::lock_guard prepare(g_prepare_mu);
     if (mode == RandomXMode::Light) join_init_thread();
     std::lock_guard lock(g_mu);
-    if (g_mode == mode) return;
+    if (g_mode == mode) {
+        g_mode_pub.store(mode);
+        return;
+    }
     destroy_tls_light();
     destroy_tls_fast();
     if (mode == RandomXMode::Light) destroy_dataset_locked();
     g_mode = mode;
+    g_mode_pub.store(mode);
 }
 
 RandomXMode randomx_mode() {
-    std::lock_guard lock(g_mu);
-    return g_mode;
+    // GB-70: never take g_mu here; callers may hold the node mutex.
+    return g_mode_pub.load();
 }
 
 bool randomx_fast_ready() {
-    return g_fast_ready.load() && randomx_dataset_allocated();
+    return g_fast_ready.load() && g_dataset_allocated_pub.load();
 }
 
 bool randomx_fast_initializing() { return g_fast_initing.load(); }
 
 bool randomx_dataset_allocated() {
-    std::lock_guard lock(g_mu);
-    return g_dataset != nullptr;
+    // GB-70: lock-free so status queries cannot stall behind mining hashes.
+    return g_dataset_allocated_pub.load();
 }
 
 void randomx_prepare_fast(const Hash& seed) {

@@ -1,8 +1,8 @@
 # Peers your node joins on start. One HOST:PORT per line. Lines starting with # are ignored.
 #
 # The public seed peers of the TachyonCoin network (primary first, then backup):
-157.151.174.233:9733
-96.234.150.13:9733
+67.217.243.187:9733
+67.217.243.187:9743
 #
 # Add more always-on public nodes below, one per line, as they are announced.
 # Your node also learns other peers from the ones it connects to and remembers them in

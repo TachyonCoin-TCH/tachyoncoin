@@ -945,6 +945,23 @@ public:
         return found == fee_cursors.end() ? FeeCursor{} : found->second;
     }
 
+    void retain_tip_indexes_during_rebuild() const {
+        std::set<Hash> keep = dag_tips;
+        for (const auto& t : dag_tips) {
+            auto gd = ghostdag.find(t);
+            if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) keep.insert(gd->second.selected_parent);
+        }
+        if (virtual_tip != Hash{}) keep.insert(virtual_tip);
+        auto prune = [&](auto& idx) {
+            for (auto it = idx.begin(); it != idx.end();) {
+                if (!keep.count(it->first) && it->first != genesis_hash) it = idx.erase(it);
+                else ++it;
+            }
+        };
+        prune(past_index);
+        prune(past_tx_index);
+    }
+
     void retain_tip_indexes() {
         std::set<Hash> keep = dag_tips;
         for (const auto& t : dag_tips) {
@@ -1076,6 +1093,29 @@ public:
             if (gd == ghostdag.end()) throw Error("missing GHOSTDAG data while rebuilding state");
             if (gd->second.selected_parent != Hash{}) ensure_dag_state(gd->second.selected_parent);
             dag_states[*rit] = execute_dag_block(bit->second, gd->second, true);
+            // GB-66: a missing side-parent state can replay thousands of ancestors.
+            // Drop rebuilt states outside the live window as we go, but keep the
+            // block just rebuilt, its selected parent, and the state being requested
+            // so the reference returned below stays valid and the next step can reuse
+            // the parent instead of replaying it again.
+            {
+                const uint64_t horizon = live_horizon_height();
+                const uint64_t keep_from = horizon > kLiveStateWindow ? horizon - kLiveStateWindow : 0;
+                std::set<Hash> keep = dag_tips;
+                keep.insert(genesis_hash);
+                keep.insert(hash);
+                keep.insert(*rit);
+                if (virtual_tip != Hash{}) keep.insert(virtual_tip);
+                if (gd->second.selected_parent != Hash{}) keep.insert(gd->second.selected_parent);
+                if (!blocks.empty()) keep.insert(tip().hash());
+                for (auto it = dag_states.begin(); it != dag_states.end();) {
+                    auto bit2 = all_blocks.find(it->first);
+                    const bool recent = bit2 != all_blocks.end() && bit2->second.height >= keep_from;
+                    if (!recent && !keep.count(it->first)) it = dag_states.erase(it);
+                    else ++it;
+                }
+                retain_tip_indexes_during_rebuild();
+            }
         }
         auto out = dag_states.find(hash);
         if (out == dag_states.end()) throw Error("failed to rebuild DAG state");
@@ -2767,6 +2807,7 @@ public:
                                                                   : merkle_root(tx_hashes);
         }
         const Hash rx_seed = phase2 ? randomx_seed_for(height, parent) : Hash{};
+        bool mined_pow_checked = false;
         const Hash expected_tip = tip().hash();
         {
             struct UnlockGuard {
@@ -2780,6 +2821,20 @@ public:
             } unlock_guard(lock);
             if (phase2) mine_block_randomx(block, rx_seed);
             else mine_block(block);
+            // GB-70: check the mined header while the node mutex is still released.
+            // accept_dag_block() re-hashed it with the light VM while holding the node
+            // mutex. light_hash waits on g_mu, which mining threads hold across each
+            // RandomX hash, so local RPC stalled behind that verification.
+            try {
+                if (phase2) {
+                    auto pre = block.pow_preimage();
+                    mined_pow_checked = randomx_header_meets(rx_seed, pre.data(), pre.size(), block.bits);
+                } else {
+                    mined_pow_checked = block.meets_pow();
+                }
+            } catch (...) {
+                mined_pow_checked = false;
+            }
         }
         if (!dag_active(height) && tip().hash() != expected_tip) {
             log_line("info", "discarded stale mined block at height " + std::to_string(height));
@@ -2790,8 +2845,16 @@ public:
         block.sign(*sequencer);
         std::set<Hash> included_now;
         for (const auto& tx : block.txs) included_now.insert(tx.hash());
-        if (dag_active(height)) accept_dag_block(block);
-        else check_and_apply(block, received, true);
+        const bool prev_skip_pow = skip_pow_hash;
+        if (mined_pow_checked) skip_pow_hash = true;
+        try {
+            if (dag_active(height)) accept_dag_block(block);
+            else check_and_apply(block, received, true);
+        } catch (...) {
+            skip_pow_hash = prev_skip_pow;
+            throw;
+        }
+        skip_pow_hash = prev_skip_pow;
         std::vector<MempoolTx> next_pool;
         for (auto& m : mempool) {
             Hash h = m.tx.hash();
@@ -2812,6 +2875,278 @@ public:
         produce(now, lock, true);
         if (tip().height == before) throw Error("the miner did not extend the chain");
         return tip().hash();
+    }
+
+    struct BlockTemplateEntry {
+        Block block;
+        Hash rx_seed{};
+        bool phase2 = false;
+        uint64_t rx_seed_height = 0;
+        std::map<Hash, uint64_t> received;
+        std::vector<Hash> remove_mempool;
+        uint64_t created_ms = 0;
+    };
+    static constexpr size_t kMaxBlockTemplates = 32;
+    std::deque<std::string> template_order;
+    std::map<std::string, BlockTemplateEntry> block_templates;
+    uint64_t template_seq = 0;
+
+    nlohmann::json build_block_template(uint64_t now, std::optional<Pubkey> miner_override) {
+        // Allow both leader and follower nodes (protected by rpc_token) to serve PoW block templates.
+        if (behind_connected_peers()) throw Error("mining paused: node is behind connected peers");
+        uint64_t slot = cfg.slot_ms == 0 ? now : now / cfg.slot_ms;
+        std::map<Hash, uint64_t> received;
+        std::vector<Transaction> pool;
+        for (const auto& m : mempool) {
+            received[m.tx.hash()] = m.received_ms;
+            pool.push_back(m.tx);
+        }
+        const uint64_t next_h = tip().height + 1;
+        const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
+        const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
+        const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
+        const bool phase2 = randomx_active(next_h);
+        const uint64_t need_fee = current_min_fee();
+        auto prepared = prepare_block(state, pool, cfg.chain_id, need_fee, parsed.federation, cfg.max_txs_per_slot, pq_active,
+                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active);
+        std::vector<Hash> remove;
+        for (const auto& [hash, reason] : prepared.rejected) {
+            if (hash != Hash{}) {
+                if (!receipts.count(hash)) rejections[hash] = reason;
+                remove.push_back(hash);
+            }
+        }
+        Hash parent = tip().hash();
+        uint64_t height = tip().height + 1;
+        std::vector<Hash> parents;
+        if (dag_active(height)) {
+            std::vector<std::pair<Hash, Hash>> ranked;
+            for (const auto& t : dag_tips) {
+                Hash w{};
+                auto git = ghostdag.find(t);
+                if (git != ghostdag.end()) w = git->second.blue_work;
+                auto bit = all_blocks.find(t);
+                if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+                ranked.push_back({w, t});
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            Hash selected = pick_virtual_tip();
+            if (!dag_tips.count(selected)) selected = ranked.empty() ? parent : ranked.front().second;
+            parents.push_back(selected);
+            auto view = dag_view();
+            for (const auto& [w, h] : ranked) {
+                (void)w;
+                if (h == selected) continue;
+                if (parents.size() >= kMaxDagParents) break;
+                std::vector<Hash> trial = parents;
+                trial.push_back(h);
+                try {
+                    (void)ghostdag_run(view, trial, cfg.consensus.ghostdag_k);
+                    parents = std::move(trial);
+                } catch (...) {
+                }
+            }
+            parent = selected_parent_hash(view, parents);
+            height = all_blocks.at(parent).height + 1;
+        }
+        std::vector<Hash> tx_hashes;
+        uint64_t fees = 0;
+        for (const auto& tx : prepared.txs) {
+            tx_hashes.push_back(tx.hash());
+            fees += tx.fee;
+        }
+        auto emission = cfg.consensus.emission();
+        Pubkey payer = miner_override ? *miner_override : (cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer);
+        Block block;
+        block.chain_id = cfg.chain_id;
+        block.height = height;
+        block.parent = parent;
+        block.parent_hashes = parents;
+        block.slot = slot;
+        block.timestamp_ms = now;
+        block.waves = prepared.waves;
+        block.miner = payer;
+        block.txs = prepared.txs;
+        block.bits = expected_bits(height, parent);
+        block.nonce = 0;
+        uint64_t coinbase = 0;
+        State mined;
+        if (dag_active(height)) {
+            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+            State pre = ensure_dag_state(preview.selected_parent);
+            auto seen = past_tx_hashes(preview.selected_parent);
+            auto preview_merge = [&](const Hash& mh, bool blue) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                uint64_t mfees = 0;
+                for (const auto& tx : it->second.txs) {
+                    if (!seen.insert(tx.hash()).second) continue;
+                    if (try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent),
+                                     parsed.federation, height >= cfg.consensus.pq_activation_height,
+                                     height >= cfg.consensus.defi_activation_height, it->second.height,
+                                     height >= cfg.consensus.stark_activation_height))
+                        mfees += tx.fee;
+                }
+                auto git = ghostdag.find(mh);
+                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
+                uint64_t sub = dag_blue_subsidy(emission, score, cfg.consensus.dag_activation_height, pre.tch_minted, blue);
+                uint64_t cb = it->second.coinbase;
+                if (cb > sub + mfees) cb = sub + mfees;
+                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, cb, mfees, sub, cfg.consensus.max_supply);
+            };
+            for (const auto& b : preview.mergeset_blues)
+                if (b != preview.selected_parent) preview_merge(b, true);
+            for (const auto& r : preview.mergeset_reds) preview_merge(r, false);
+            prepared = prepare_block(pre, pool, cfg.chain_id, min_fee_for(height, parent), parsed.federation,
+                                     cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
+                                     height >= cfg.consensus.defi_activation_height, height,
+                                     phase2 ? cfg.consensus.max_block_weight : 0, phase2,
+                                     height >= cfg.consensus.stark_activation_height);
+            tx_hashes.clear();
+            fees = 0;
+            for (const auto& tx : prepared.txs) {
+                tx_hashes.push_back(tx.hash());
+                fees += tx.fee;
+            }
+            block.txs = prepared.txs;
+            block.waves = prepared.waves;
+            uint64_t subsidy = dag_blue_subsidy(emission, preview.blue_score, cfg.consensus.dag_activation_height,
+                                                pre.tch_minted, true);
+            coinbase = subsidy + fees;
+            block.coinbase = coinbase;
+            block.tx_root = dag_tx_root(block, tx_hashes);
+            mined = execute_dag_block(block, preview, true);
+            block.state_root = mined.root();
+        } else {
+            coinbase = subsidy_coinbase(state, fees, height, emission);
+            mined = apply_coinbase(prepared.state, payer, coinbase, fees, height, emission);
+            block.coinbase = coinbase;
+            block.state_root = mined.root();
+            block.tx_root = (height >= cfg.consensus.fork1_height) ? fork1_tx_root(block, tx_hashes)
+                                                                  : merkle_root(tx_hashes);
+        }
+        const bool block_phase2 = randomx_active(height);
+        const Hash rx_seed = block_phase2 ? randomx_seed_for(height, parent) : Hash{};
+        const uint64_t rx_seed_h =
+            block_phase2 ? randomx_seed_height(height, cfg.consensus.randomx_activation_height) : 0;
+        auto pre = block.pow_preimage();
+        std::vector<uint8_t> id_buf = pre;
+        uint64_t seq = ++template_seq;
+        for (int i = 0; i < 8; ++i) id_buf.push_back(static_cast<uint8_t>(seq >> (8 * i)));
+        Hash id_hash = sha256(id_buf);
+        std::string template_id = hex_encode(id_hash.data(), 16);
+
+        BlockTemplateEntry entry;
+        entry.block = block;
+        entry.rx_seed = rx_seed;
+        entry.phase2 = block_phase2;
+        entry.rx_seed_height = rx_seed_h;
+        entry.received = std::move(received);
+        entry.remove_mempool = std::move(remove);
+        entry.created_ms = now;
+        block_templates[template_id] = std::move(entry);
+        template_order.push_back(template_id);
+        while (template_order.size() > kMaxBlockTemplates) {
+            block_templates.erase(template_order.front());
+            template_order.pop_front();
+        }
+
+        Hash target = compact_to_target(block.bits);
+        char bits_hex_buf[16];
+        std::snprintf(bits_hex_buf, sizeof(bits_hex_buf), "%08x", block.bits);
+        return {
+            {"template_id", template_id},
+            {"height", block.height},
+            {"prev_hash", hex_encode(block.parent)},
+            {"bits", block.bits},
+            {"bits_hex", std::string(bits_hex_buf)},
+            {"target_hex", hex_encode(target)},
+            {"pow_algorithm", block_phase2 ? "randomx" : "sha256d"},
+            {"randomx_seed_hex", block_phase2 ? hex_encode(rx_seed) : ""},
+            {"randomx_seed_height", rx_seed_h},
+            {"header_hex", hex_encode(pre.data(), pre.size())},
+            {"nonce_offset", kNonceOffset},
+            {"nonce_size", 4},
+            {"timestamp_offset", 172},
+            {"miner", encode_address(block.miner)},
+            {"reward_base", std::to_string(block.coinbase)},
+            {"tx_count", block.txs.size()},
+            {"timestamp_ms", block.timestamp_ms},
+            {"dag_active", dag_active(block.height)},
+        };
+    }
+
+    std::pair<nlohmann::json, Hash> submit_block_template(const std::string& template_id, uint64_t nonce_val,
+                                                          std::optional<uint64_t> timestamp_ms_opt) {
+        // Allow both leader and follower nodes (protected by rpc_token) to accept valid PoW block submissions.
+        if (nonce_val > 0xffffffffULL) throw Error("nonce must fit in uint32");
+        auto it = block_templates.find(template_id);
+        if (it == block_templates.end()) throw Error("unknown or expired template_id");
+        BlockTemplateEntry entry = it->second;
+        Block block = entry.block;
+        block.nonce = static_cast<uint32_t>(nonce_val);
+        if (timestamp_ms_opt) block.timestamp_ms = *timestamp_ms_opt;
+
+        auto pre = block.pow_preimage();
+        bool pow_ok = entry.phase2 ? randomx_header_meets(entry.rx_seed, pre.data(), pre.size(), block.bits)
+                                   : header_meets(pre.data(), pre.size(), block.bits);
+        if (!pow_ok) throw Error("submitted block does not meet PoW target");
+
+        if (!dag_active(block.height) && tip().hash() != block.parent) {
+            throw Error("stale block template: chain tip has advanced");
+        }
+        Hash bhash = block.hash();
+        if (all_blocks.count(bhash)) throw Error("duplicate block");
+        if (sequencer) block.sign(*sequencer);
+
+        std::set<Hash> included_now;
+        for (const auto& tx : block.txs) included_now.insert(tx.hash());
+        bool extended = accept_block(block, true);
+
+        std::vector<MempoolTx> next_pool;
+        for (auto& m : mempool) {
+            Hash h = m.tx.hash();
+            if (included_now.count(h)) continue;
+            if (std::find(entry.remove_mempool.begin(), entry.remove_mempool.end(), h) != entry.remove_mempool.end())
+                continue;
+            next_pool.push_back(std::move(m));
+        }
+        mempool = std::move(next_pool);
+        for (const auto& h : entry.remove_mempool)
+            if (!included_now.count(h)) store.delete_mempool(h);
+
+        log_line("info", "accepted pool block " + std::to_string(block.height) + " hash " + hex_encode(bhash) +
+                             " txs " + std::to_string(block.txs.size()) + mem_report());
+        trim_heap_throttled();
+        nlohmann::json res = {
+            {"accepted", true},
+            {"extended", extended},
+            {"block_hash", hex_encode(bhash)},
+            {"height", block.height},
+            {"coinbase", std::to_string(block.coinbase)},
+            {"miner", encode_address(block.miner)},
+        };
+        return {res, bhash};
+    }
+
+    std::pair<nlohmann::json, Hash> submit_raw_block(const std::string& block_hex) {
+        auto raw = hex_decode(block_hex);
+        Block block = Block::from_bytes(raw);
+        Hash bhash = block.hash();
+        if (all_blocks.count(bhash)) throw Error("duplicate block");
+        bool extended = accept_block(block, false);
+        nlohmann::json res = {
+            {"accepted", true},
+            {"extended", extended},
+            {"block_hash", hex_encode(bhash)},
+            {"height", block.height},
+            {"coinbase", std::to_string(block.coinbase)},
+            {"miner", encode_address(block.miner)},
+        };
+        return {res, bhash};
     }
 
     void maybe_seal(uint64_t now) {
@@ -3874,6 +4209,77 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             nlohmann::json hashes = nlohmann::json::array();
             for (uint64_t i = 0; i < count; ++i) hashes.push_back(hex_encode(node.force_mine(now_ms() + i * 1000, &lock)));
             result = {{"blocks", hashes}};
+        } else if (method == "tachyoncoin_getBlockTemplate") {
+            require_admin_token(node, params);
+            std::optional<Pubkey> miner_override;
+            auto mv = arg(params, "miner", 0);
+            if (mv.is_string() && !mv.get<std::string>().empty()) {
+                miner_override = decode_address(mv.get<std::string>());
+            }
+            result = node.build_block_template(now_ms(), miner_override);
+        } else if (method == "tachyoncoin_submitBlock") {
+            require_admin_token(node, params);
+            auto bh = arg(params, "block_hex", 99);
+            if (bh.is_string() && !bh.get<std::string>().empty()) {
+                auto [res, accepted_hash] = node.submit_raw_block(bh.get<std::string>());
+                if (shared.p2p) shared.p2p->announce_block(accepted_hash);
+                shared.cv.notify_all();
+                result = std::move(res);
+            } else {
+                auto tid = arg(params, "template_id", 0);
+                if (!tid.is_string() || tid.get<std::string>().empty())
+                    throw Error("submitBlock requires template_id (or block_hex)");
+                auto nv = arg(params, "nonce", 1);
+                uint64_t nonce_val = 0;
+                if (nv.is_number_unsigned()) nonce_val = nv.get<uint64_t>();
+                else if (nv.is_number_integer()) {
+                    int64_t si = nv.get<int64_t>();
+                    if (si < 0) throw Error("nonce must be non-negative");
+                    nonce_val = static_cast<uint64_t>(si);
+                } else if (nv.is_string()) {
+                    std::string ns = nv.get<std::string>();
+                    int base = (ns.size() > 2 && ns[0] == '0' && (ns[1] == 'x' || ns[1] == 'X')) ? 16 : 10;
+                    nonce_val = std::stoull(ns, nullptr, base);
+                } else {
+                    throw Error("submitBlock requires nonce");
+                }
+                std::optional<uint64_t> ts_opt;
+                auto tsv = arg(params, "timestamp_ms", 2);
+                if (tsv.is_number_unsigned()) ts_opt = tsv.get<uint64_t>();
+                else if (tsv.is_string() && !tsv.get<std::string>().empty()) ts_opt = std::stoull(tsv.get<std::string>());
+                auto [res, accepted_hash] = node.submit_block_template(tid.get<std::string>(), nonce_val, ts_opt);
+                if (shared.p2p) shared.p2p->announce_block(accepted_hash);
+                shared.cv.notify_all();
+                result = std::move(res);
+            }
+        } else if (method == "tachyoncoin_verifyPow") {
+            auto hh = arg(params, "header_hex", 0);
+            if (!hh.is_string() || hh.get<std::string>().empty()) throw Error("verifyPow requires header_hex");
+            auto hdr = hex_decode(hh.get<std::string>());
+            std::string algo = "sha256d";
+            auto av = arg(params, "pow_algorithm", 1);
+            if (av.is_string() && !av.get<std::string>().empty()) algo = av.get<std::string>();
+            Hash target{};
+            auto tv = arg(params, "target_hex", 2);
+            auto bv = arg(params, "bits", 3);
+            if (tv.is_string() && !tv.get<std::string>().empty()) {
+                target = parse_hash(tv.get<std::string>());
+            } else if (bv.is_number_unsigned()) {
+                target = compact_to_target(bv.get<uint32_t>());
+            } else {
+                throw Error("verifyPow requires target_hex or bits");
+            }
+            Hash h{};
+            if (algo == "randomx") {
+                auto sv = arg(params, "randomx_seed_hex", 4);
+                if (!sv.is_string() || sv.get<std::string>().empty()) throw Error("verifyPow randomx requires randomx_seed_hex");
+                Hash seed = parse_hash(sv.get<std::string>());
+                h = randomx_hash(seed, hdr.data(), hdr.size());
+            } else {
+                h = sha256d(hdr.data(), hdr.size());
+            }
+            bool ok = hash_meets_target(h, target);
+            result = {{"valid", ok}, {"meets_target", ok}, {"hash_hex", hex_encode(h)}};
         } else if (method == "tachyoncoin_estimatefee" || method == "tachyoncoin_estimateFee") {
             const uint64_t floor = node.current_min_fee();
             std::vector<uint64_t> rates;

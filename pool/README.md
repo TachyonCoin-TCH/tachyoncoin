@@ -1,0 +1,75 @@
+# Tachyon Coin Stratum mining pool
+
+`tachyon_pool.py` is a zero-sync Stratum pool server for Tachyon Coin (TCH).
+Miners connect with `tachyoncoin-pool-miner` and do not need to download the
+chain. The pool asks a local node for block templates, verifies every share
+with the node's real proof-of-work code (RandomX after the RandomX activation,
+SHA-256d before it) through `libtachyon_pow.so`, submits solved blocks back to
+the node, accounts rewards with PPLNS in SQLite, and pays miners automatically.
+
+The Python server uses only the standard library.
+
+## Build
+
+From the repository root:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)" --target tachyoncoin-node tachyoncoin-wallet tachyon_pow tachyoncoin-pool-miner
+sudo install -m 755 build/libtachyon_pow.so /usr/local/lib/libtachyon_pow.so
+```
+
+## Node RPC methods used by the pool
+
+These methods are protected by the node's `rpc_token` where noted:
+
+- `tachyoncoin_getBlockTemplate` (requires `rpc_token`): returns a candidate
+  block header, target, RandomX seed and template id. Works on leader and
+  follower nodes.
+- `tachyoncoin_submitBlock` (requires `rpc_token`): accepts a solved template
+  (`template_id` + `nonce`) or a raw `block_hex`. A follower node without the
+  sequencer key can accept a valid submission; the block is signed only when
+  the sequencer key is configured.
+- `tachyoncoin_verifyPow`: checks a header against a target.
+
+Keep the node RPC on `127.0.0.1` and keep `rpc_token` out of the repository.
+
+## Run the pool
+
+```sh
+python3 pool/tachyon_pool.py \
+  --rpc-url http://127.0.0.1:9732 \
+  --rpc-token "$POOL_RPC_TOKEN" \
+  --pool-address tch1... \
+  --pool-wallet /var/lib/tachyoncoin/pool/pool-wallet.json \
+  --wallet-bin /usr/local/bin/tachyoncoin-wallet \
+  --pow-lib /usr/local/lib/libtachyon_pow.so \
+  --db /var/lib/tachyoncoin/pool/pool.sqlite3 \
+  --stratum-host 0.0.0.0 --stratum-port 3333 \
+  --api-host 127.0.0.1 --api-port 8090 \
+  --fee-pct 1.0 --min-payout 1.0 --confirmations 6
+```
+
+Defaults: PPLNS with a 1% pool fee, minimum payout 1 TCH, payouts after 6
+confirmations, share difficulty multiplier 4. Pass `--dry-run-payouts` to
+record payouts without sending them. The pool wallet file holds a private key;
+keep it readable only by the pool user.
+
+## Read-only stats API
+
+The API listens on `127.0.0.1:8090` by default and only answers `GET`:
+
+- `/api/pool/stats` pool miners, workers, hashrate, blocks found, fee and payout settings
+- `/api/pool/blocks` recent blocks found by the pool
+- `/api/pool/payouts` recent payouts
+- `/api/pool/miner/<tch1 address>` stats for one miner
+
+## Mine to the pool
+
+```sh
+./build/tachyoncoin-pool-miner --pool HOST:3333 --address tch1... --worker rig1 --threads 4 --mode light
+```
+
+`--mode fast` uses the RandomX dataset (about 2.5 GB RAM) and is faster;
+`--mode light` (default) uses about 256 MB. Payouts go to the `tch1...`
+address you pass.

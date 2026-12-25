@@ -11,7 +11,7 @@ Please read "Before you start" once. TachyonCoin is new, experimental software w
 - If you already use the web wallet, you can mine to it instead: `./start-miner.sh tch1YOUR_ADDRESS`.
 - **Never share your wallet key file or your 24 words with anyone**, including anyone who says they are from TachyonCoin. Nobody needs them to help you mine.
 - The reference miner uses one CPU thread. Mining slows your computer a little. You can stop it at any time.
-- **Network status:** mining is open. Your node joins the real chain through the public seeds that are already listed in `SEEDS.txt` in this folder (`157.151.174.233:9733` first, then `96.234.150.13:9733`). Your node also learns other peers from the ones it meets, remembers them in `~/.tachyoncoin/peers.json`, and passes pending payments on to every peer it is connected to. If `SEEDS.txt` ever has no address, the start script refuses to mine, so you do not accidentally build a private chain whose blocks would be thrown away later.
+- **Network status:** mining is open. Your node joins the real chain through the public seeds that are already listed in `SEEDS.txt` in this folder (`67.217.243.187:9733` first, then `67.217.243.187:9743`). Your node also learns other peers from the ones it meets, remembers them in `~/.tachyoncoin/peers.json`, and passes pending payments on to every peer it is connected to. If `SEEDS.txt` ever has no address, the start script refuses to mine, so you do not accidentally build a private chain whose blocks would be thrown away later.
 
 ## Easiest way: one line
 

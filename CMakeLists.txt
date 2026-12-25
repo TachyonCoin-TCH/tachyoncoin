@@ -39,6 +39,7 @@ add_library(tachyoncoin_mldsa44 STATIC
 target_compile_definitions(tachyoncoin_mldsa44 PRIVATE DILITHIUM_MODE=2)
 target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44 ${SODIUM_INCLUDE_DIRS})
 target_link_libraries(tachyoncoin_mldsa44 PUBLIC ${SODIUM_LIBRARIES})
+set_property(TARGET tachyoncoin_mldsa44 PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 # RandomX v1.2.1, vendored like third_party/mldsa44. Portable interpreter plus
 # x86-64 JIT when the host is amd64. Light mode uses the 256 MB cache; fast mode
@@ -130,8 +131,16 @@ target_link_libraries(tachyoncoin-node PRIVATE tachyoncoin)
 add_executable(tachyoncoin-wallet src/main_wallet.cpp)
 target_link_libraries(tachyoncoin-wallet PRIVATE tachyoncoin)
 
+set_property(TARGET tachyoncoin PROPERTY POSITION_INDEPENDENT_CODE ON)
+
+add_library(tachyon_pow SHARED src/pow_c_api.cpp)
+target_link_libraries(tachyon_pow PRIVATE tachyoncoin)
+
 add_executable(tachyon-miner src/main_miner.cpp)
 target_link_libraries(tachyon-miner PRIVATE tachyoncoin)
+
+add_executable(tachyoncoin-pool-miner src/main_pool_miner.cpp)
+target_link_libraries(tachyoncoin-pool-miner PRIVATE tachyoncoin)
 
 add_executable(tachyoncoin-demo src/main_demo.cpp)
 target_link_libraries(tachyoncoin-demo PRIVATE tachyoncoin)

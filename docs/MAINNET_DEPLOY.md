@@ -92,7 +92,7 @@ Copy the `tch1` addresses into `config/tachyoncoin.mainnet.conf`. Put `keys.sequ
 
 ## Seeds
 
-`dnsseed`, `seednode`, `addnode`, and `connect` are empty in the sample config. The node binary dials the built-in mainnet seeds `157.151.174.233:9733` first and `96.234.150.13:9733` second. Fill the config fields when you have extra hosts you control. `--addnode HOST:PORT` keeps retrying. `--connect HOST:PORT` dials once.
+`dnsseed`, `seednode`, `addnode`, and `connect` are empty in the sample config. The node binary dials the built-in mainnet seeds `67.217.243.187:9733` first and `67.217.243.187:9743` second. Fill the config fields when you have extra hosts you control. `--addnode HOST:PORT` keeps retrying. `--connect HOST:PORT` dials once.
 
 ## Start by hand
 

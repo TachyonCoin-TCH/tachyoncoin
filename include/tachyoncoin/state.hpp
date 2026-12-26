@@ -15,6 +15,9 @@ inline const Pubkey kSystemDefiKey = {0x54, 0x41, 0x43, 0x48, 0x02, 0, 0, 0, 0, 
 inline const Pubkey kSystemStarkKey = {0x54, 0x41, 0x43, 0x48, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                        0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
+inline constexpr size_t kMaxMultisigProposalsPerVault = 64;
+inline constexpr size_t kMaxMultisigProposalsGlobal = 1000;
+
 enum class CovenantKind : uint8_t { Inherit = 1, Clawback = 2, Multisig = 3, Htlc = 4 };
 const char* covenant_kind_str(CovenantKind k);
 
@@ -140,6 +143,7 @@ struct State {
     std::map<Id20, DexPool> dex_pools;
     std::map<std::pair<Id20, Pubkey>, uint64_t> lp_balances;
     std::map<Id20, RollupInstance> rollups;
+    std::set<std::pair<Id20, uint64_t>> rollup_nullifiers;
     ShieldedTree shielded_tree;
     std::set<uint64_t> shielded_roots;
     std::set<uint64_t> shielded_nullifiers;

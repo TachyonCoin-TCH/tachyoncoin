@@ -70,6 +70,7 @@ struct RollupWithdrawWitness {
     uint64_t recipient_acc = 0;
     uint64_t amount = 0;
     uint64_t secret = 0;
+    uint64_t nonce = 0;
 };
 
 struct ShieldedSpendWitness {
@@ -86,6 +87,8 @@ struct ShieldedSpendWitness {
     uint64_t owner_out1 = 0;
     uint64_t fee = 0;
     uint64_t withdraw_amount = 0;
+    uint64_t receiver_field = 0;
+    uint64_t domain_tag = 0;
 };
 
 struct StarkProof {
@@ -98,11 +101,16 @@ std::vector<uint64_t> fibonacci_public_inputs(uint64_t a0, uint64_t a1);
 std::vector<uint64_t> rollup_batch_public_inputs(uint64_t old_acc, uint64_t new_acc, uint64_t da_mix,
                                                  uint64_t tx_count);
 std::vector<uint64_t> rollup_withdraw_public_inputs(uint64_t state_acc, uint64_t recipient_acc, uint64_t amount,
-                                                    uint64_t nullifier);
+                                                    uint64_t authority, uint64_t nullifier);
 std::vector<uint64_t> shielded_spend_public_inputs(uint64_t merkle_root, uint64_t nullifier, uint64_t commit_out0,
-                                                   uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount);
+                                                   uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount,
+                                                   uint64_t receiver_field = 0, uint64_t domain_tag = 0);
 
-uint64_t rollup_fold_batch(uint64_t old_acc, uint64_t da_mix, const std::vector<uint64_t>& steps);
+uint64_t shielded_domain_tag(std::string_view chain_id, bool is_unshield);
+uint64_t rollup_withdraw_nullifier(uint64_t state_acc, uint64_t recipient_acc, uint64_t amount, uint64_t secret,
+                                   uint64_t nonce);
+uint64_t rollup_fold_batch(uint64_t old_acc, uint64_t da_mix, const std::vector<uint64_t>& steps,
+                           uint64_t tx_count = 0);
 uint64_t note_commitment(uint64_t owner, uint64_t amount, uint64_t blinding);
 uint64_t note_nullifier(uint64_t sk, uint64_t commitment, uint64_t leaf_index);
 uint64_t owner_from_sk(uint64_t sk);
@@ -119,6 +127,10 @@ bool stark_verify(AirKind air, const std::vector<uint64_t>& public_inputs, const
 
 std::vector<uint8_t> stark_proof_to_bytes(const StarkProof& proof);
 StarkProof stark_proof_from_bytes(const std::vector<uint8_t>& bytes);
+// Test-only: generate a raw STARK proof from an arbitrary trace without self-verify so tests can
+// verify that forged/malicious traces are rejected by stark_verify.
+StarkProof testing_stark_prove_raw(AirKind air, const std::vector<uint64_t>& pub,
+                                   const std::vector<std::vector<uint64_t>>& trace);
 
 class ShieldedTree {
 public:

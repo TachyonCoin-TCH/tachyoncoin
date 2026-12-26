@@ -1,7 +1,8 @@
 """Local miner wallet for ./start-miner.sh (no web wallet needed).
 
 Keys are generated on this computer and saved in ~/.tachyoncoin/miner-wallet.json
-(mode 0600). Nothing is uploaded anywhere. The secret key is never printed unless
+(mode 0600). If TACHYON_WALLET_PASSWORD is set, the key is encrypted on disk
+(scrypt + AES-256-GCM); existing plaintext wallet files still load. Nothing is uploaded anywhere. The secret key is never printed unless
 --show-secret is given.
 
   minerwallet.py resolve HOME UI_DIR            choose the payout for a no-argument start; prints "ADDR MODE"
@@ -18,20 +19,22 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wallet import Wallet  # noqa: E402
+from wallet import (  # noqa: E402
+    Wallet,
+    WalletPasswordError,
+    file_is_encrypted_wallet,
+    is_encrypted_wallet,
+    seed_from_wallet_data,
+    wallet_password,
+    wallet_payload,
+    write_private_file,
+)
 
 ADDR_RE = re.compile(r"tch1[0-9a-f]{72}")
 
 
 def write_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(text)
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    os.chmod(path, 0o600)
+    write_private_file(path, text)
 
 
 def read_json(path: Path):
@@ -47,10 +50,15 @@ def load_wallet_file(path: Path):
         return None
     try:
         data = json.loads(path.read_text())
-        wallet = Wallet(bytes.fromhex(data["secret_hex"]), path)
+        wallet = Wallet(seed_from_wallet_data(data, None, path), path)
         if data.get("address") != wallet.address:
             raise ValueError("address mismatch")
+        # Upgrade a legacy plaintext miner wallet once a password is configured.
+        if wallet_password() and not is_encrypted_wallet(data) and path.name != "payout.json":
+            save_local(path, wallet)
         return wallet
+    except WalletPasswordError as exc:
+        sys.exit(str(exc) + ". It was not changed, and no new wallet was made.")
     except Exception:
         sys.exit("The wallet file " + str(path) + " is damaged or incomplete. Restore it from your backup. "
                  "It was not changed, and no new wallet was made.")
@@ -69,11 +77,13 @@ def node_payout_key(home: Path):
 
 
 def save_local(path: Path, wallet: Wallet) -> None:
-    write_private(path, json.dumps({
-        "secret_hex": wallet.seed.hex(),
-        "public_hex": wallet.public.hex(),
-        "address": wallet.address,
-    }, indent=2) + "\n")
+    keep_encrypted = path.exists() and file_is_encrypted_wallet(path)
+    try:
+        payload = wallet_payload(wallet.seed, wallet.public.hex(), wallet.address,
+                                 None, keep_encrypted=keep_encrypted, path=path)
+    except WalletPasswordError as exc:
+        sys.exit(str(exc) + ". Nothing was changed.")
+    write_private(path, json.dumps(payload, indent=2) + "\n")
 
 
 def save_choice(home: Path, address: str, mode: str) -> None:
@@ -102,7 +112,7 @@ def sync_screen_wallet(home: Path, ui_dir: Path, wallet: Wallet | None) -> None:
 def key_holder(home: Path, ui_dir: Path, address: str) -> Path | None:
     for cand in (home / "miner-wallet.json", home / "mainnet-keys" / "payout.json", ui_dir / "wallet.json"):
         data = read_json(cand) if cand.exists() else None
-        if data and data.get("address") == address and data.get("secret_hex"):
+        if data and data.get("address") == address and (data.get("secret_hex") or is_encrypted_wallet(data)):
             return cand
     return None
 
@@ -172,7 +182,14 @@ def describe(home: Path, ui_dir: Path, show_secret: bool = False) -> str:
         if show_secret:
             data = read_json(holder)
             out.append("")
-            out.append("Secret key (keep private): " + str(data.get("secret_hex")))
+            if is_encrypted_wallet(data):
+                try:
+                    secret = seed_from_wallet_data(data, None, holder).hex()
+                except WalletPasswordError as exc:
+                    secret = "(encrypted: " + str(exc) + ")"
+                out.append("Secret key (keep private): " + secret)
+            else:
+                out.append("Secret key (keep private): " + str(data.get("secret_hex")))
     else:
         out.append("Key file:       not on this computer. The key for this address is in the wallet")
         out.append("                where the address was made (for example the web wallet's 24 words).")

@@ -221,6 +221,13 @@ void write_state(std::vector<uint8_t>& out, const State& st) {
     const auto& leaves = st.shielded_tree.leaves();
     append_u32(out, static_cast<uint32_t>(leaves.size()));
     for (auto leaf : leaves) append_u64(out, leaf);
+    if (!st.rollup_nullifiers.empty()) {
+        append_u32(out, static_cast<uint32_t>(st.rollup_nullifiers.size()));
+        for (const auto& [rid, nul] : st.rollup_nullifiers) {
+            append_id(out, rid);
+            append_u64(out, nul);
+        }
+    }
 }
 
 State read_state(Reader& r) {
@@ -287,6 +294,14 @@ State read_state(Reader& r) {
     leaves.reserve(nl);
     for (uint32_t i = 0; i < nl; ++i) leaves.push_back(r.u64());
     st.shielded_tree.restore(std::move(leaves));
+    if (!r.done()) {
+        auto nrn = r.u32();
+        if (nrn > 10'000'000) throw Error("malformed snapshot: too many rollup nullifiers");
+        for (uint32_t i = 0; i < nrn; ++i) {
+            Id20 rid = r.arr20();
+            st.rollup_nullifiers.emplace(rid, r.u64());
+        }
+    }
     return st;
 }
 

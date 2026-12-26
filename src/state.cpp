@@ -432,16 +432,25 @@ DexSwapQuote compute_swap_quote(uint64_t reserve_in, uint64_t reserve_out, uint6
     if (reserve_in == 0 || reserve_out == 0) throw Error("pool has zero reserves");
     if (amount_in == 0) throw Error("swap amount_in must be positive");
     if (reserve_in > UINT64_MAX - amount_in) throw Error("reserve overflow");
+    constexpr u128 kMaxU128 = ~u128{0};
     u128 in_with_fee = static_cast<u128>(amount_in) * (1000 - kDexFeeBps / 10);  // 997
+    if (in_with_fee > kMaxU128 / static_cast<u128>(reserve_out)) throw Error("swap quote u128 overflow");
     u128 num = in_with_fee * static_cast<u128>(reserve_out);
-    u128 den = static_cast<u128>(reserve_in) * 1000 + in_with_fee;
+    u128 res_in_scaled = static_cast<u128>(reserve_in) * 1000;
+    if (res_in_scaled > kMaxU128 - in_with_fee) throw Error("swap quote denominator overflow");
+    u128 den = res_in_scaled + in_with_fee;
     u128 out_128 = num / den;
     if (out_128 == 0 || out_128 >= reserve_out) throw Error("insufficient pool liquidity for swap");
     uint64_t out = static_cast<uint64_t>(out_128);
-    u128 ideal_after_fee = (in_with_fee * static_cast<u128>(reserve_out)) / (static_cast<u128>(reserve_in) * 1000);
+    u128 ideal_after_fee = num / res_in_scaled;
     uint64_t impact_bps = 0;
     if (ideal_after_fee > out_128) {
-        impact_bps = static_cast<uint64_t>(((ideal_after_fee - out_128) * 10000) / ideal_after_fee);
+        u128 diff = ideal_after_fee - out_128;
+        if (diff > kMaxU128 / 10000) {
+            impact_bps = 10000;
+        } else {
+            impact_bps = static_cast<uint64_t>((diff * 10000) / ideal_after_fee);
+        }
     }
     DexSwapQuote q;
     q.amount_in = amount_in;
@@ -690,6 +699,34 @@ void apply_defi_inplace(State& state, const Transaction& tx, uint64_t block_heig
                 fail("sender is not a multisig signer");
             }
             if (amount > c.balance) fail("insufficient multisig balance");
+            // Bound multisig proposal maps so BlockUndo and State::root() stay bounded.
+            auto prune_executed = [](Covenant& cov) {
+                for (auto pit = cov.proposals.begin(); pit != cov.proposals.end();) {
+                    if (pit->second.executed) pit = cov.proposals.erase(pit);
+                    else ++pit;
+                }
+            };
+            if (c.proposals.size() >= kMaxMultisigProposalsPerVault) prune_executed(c);
+            if (c.proposals.size() >= kMaxMultisigProposalsPerVault)
+                fail("too many active multisig proposals for vault");
+            size_t total_proposals = 0;
+            for (const auto& [cid_k, cov] : state.covenants) {
+                (void)cid_k;
+                total_proposals += cov.proposals.size();
+            }
+            if (total_proposals >= kMaxMultisigProposalsGlobal) {
+                for (auto& [cid_k, cov] : state.covenants) {
+                    (void)cid_k;
+                    if (cov.kind == CovenantKind::Multisig) prune_executed(cov);
+                }
+                total_proposals = 0;
+                for (const auto& [cid_k, cov] : state.covenants) {
+                    (void)cid_k;
+                    total_proposals += cov.proposals.size();
+                }
+                if (total_proposals >= kMaxMultisigProposalsGlobal)
+                    fail("too many active multisig proposals globally");
+            }
             debit_sender(0);
             uint64_t pid = c.next_proposal_id++;
             MultisigProposal p;
@@ -889,6 +926,8 @@ void apply_defi_inplace(State& state, const Transaction& tx, uint64_t block_heig
             auto it = state.dex_pools.find(ca);
             if (it == state.dex_pools.end()) fail("dex pool not found");
             auto& pool = it->second;
+            if (pool.tch_reserve == 0 || pool.token_reserve == 0 || pool.total_lp_shares == 0)
+                fail("pool has zero reserves");
             u128 lp_tch = (static_cast<u128>(tch_amt) * pool.total_lp_shares) / pool.tch_reserve;
             u128 lp_tok = (static_cast<u128>(tok_amt) * pool.total_lp_shares) / pool.token_reserve;
             u128 lp_128 = std::min(lp_tch, lp_tok);
@@ -1125,6 +1164,13 @@ Hash stark_leaf(const State& state) {
     append_u64(buf, state.shielded_roots.size());
     for (uint64_t r : state.shielded_roots) append_u64(buf, r);
     for (uint64_t leaf : state.shielded_tree.leaves()) append_u64(buf, leaf);
+    if (!state.rollup_nullifiers.empty()) {
+        append_u64(buf, state.rollup_nullifiers.size());
+        for (const auto& [rid, nul] : state.rollup_nullifiers) {
+            buf.insert(buf.end(), rid.begin(), rid.end());
+            append_u64(buf, nul);
+        }
+    }
     Hash inner = sha256(buf);
     uint8_t leaf[15 + 32 + 32];
     std::memcpy(leaf, "TACH.sysleaf.v1", 15);
@@ -1167,7 +1213,8 @@ bool State::has_defi_state() const {
            !dex_pools.empty() || !lp_balances.empty();
 }
 bool State::has_stark_state() const {
-    return !rollups.empty() || shielded_escrow != 0 || shielded_tree.next_index() != 0 || !shielded_nullifiers.empty();
+    return !rollups.empty() || !rollup_nullifiers.empty() || shielded_escrow != 0 ||
+           shielded_tree.next_index() != 0 || !shielded_nullifiers.empty();
 }
 uint64_t State::rollup_escrow_total() const {
     uint64_t sum = 0;
@@ -1338,16 +1385,20 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
         case StarkOp::RollupWithdraw: {
             Id20 id = r.arr20();
             uint64_t amount = r.u64();
+            uint64_t nullifier = r.u64();
             auto proof = read_proof();
             if (!r.done()) fail("trailing withdraw bytes");
             if (amount == 0) fail("withdraw amount is zero");
+            if (nullifier >= kGoldilocksModulus) fail("non-canonical rollup withdrawal nullifier");
             auto it = state.rollups.find(id);
             if (it == state.rollups.end()) fail("rollup not found");
+            if (state.rollup_nullifiers.count({id, nullifier})) fail("rollup withdrawal nullifier already spent");
             if (it->second.escrow < amount) fail("withdraw exceeds rollup escrow");
             auto pub = rollup_withdraw_public_inputs(hash_to_field(it->second.state_root), hash_to_field(tx.receiver),
-                                                     amount, it->second.authority);
+                                                     amount, it->second.authority, nullifier);
             verify_or_fail(AirKind::RollupWithdraw, pub, proof);
             debit_fee();
+            state.rollup_nullifiers.emplace(id, nullifier);
             it->second.escrow -= amount;
             if (tx.receiver == tx.sender) {
                 if (sender.balance > UINT64_MAX - amount) fail("balance overflow");
@@ -1364,10 +1415,20 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
         }
         case StarkOp::Shield: {
             uint64_t amount = r.u64();
-            uint64_t commitment = r.u64();
+            uint64_t owner_hash = r.u64();
+            uint64_t blinding = r.u64();
+            std::optional<uint64_t> expected_commitment;
+            if (!r.done()) expected_commitment = r.u64();
             if (!r.done()) fail("trailing shield bytes");
             if (amount == 0) fail("shield amount is zero");
-            if (commitment >= kGoldilocksModulus) fail("non-canonical note commitment");
+            if (amount > ((1ULL << 60) - 1)) fail("shield amount exceeds 60-bit range");
+            if (owner_hash >= kGoldilocksModulus || blinding >= kGoldilocksModulus)
+                fail("non-canonical shield note preimage");
+            uint64_t commitment = note_commitment(owner_hash, amount, blinding);
+            if (expected_commitment && *expected_commitment != commitment)
+                fail("shield commitment does not match deposited amount");
+            if (state.shielded_tree.next_index() >= (1u << kShieldedTreeDepth))
+                fail("shielded tree is full");
             if (amount > UINT64_MAX - tx.fee) fail("balance overflow");
             if (sender.balance < amount + tx.fee) fail("insufficient TCH balance");
             if (state.shielded_escrow > UINT64_MAX - amount) fail("shielded escrow overflow");
@@ -1389,7 +1450,10 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (!r.done()) fail("trailing transfer bytes");
             if (!state.shielded_roots.count(root)) fail("unknown shielded commitment root");
             if (state.shielded_nullifiers.count(nul)) fail("shielded nullifier already spent");
-            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0);
+            if (state.shielded_tree.next_index() + 2 > (1u << kShieldedTreeDepth))
+                fail("shielded tree is full");
+            uint64_t domain = shielded_domain_tag(tx.chain_id, false);
+            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
             verify_or_fail(AirKind::ShieldedSpend, pub, proof);
             debit_fee();
             save_sender();
@@ -1410,17 +1474,21 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (!state.shielded_roots.count(root)) fail("unknown shielded commitment root");
             if (state.shielded_nullifiers.count(nul)) fail("shielded nullifier already spent");
             if (state.shielded_escrow < amount) fail("unshield exceeds shielded escrow");
-            // Dummy output commitments are bound by the proof; public withdraw amount is the unshield credit.
             uint64_t c0 = 0, c1 = 0;
-            // The proof public inputs include the two output commitments chosen by the spender.
-            // They are the first 16 bytes after the fixed prefix? Stored in the proof itself.
             StarkProof parsed = stark_proof_from_bytes(proof);
-            if (parsed.public_inputs.size() != 6) fail("unshield proof public inputs");
+            if (parsed.public_inputs.size() != 8) fail("unshield proof public inputs");
             if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) fail("unshield public input mismatch");
             if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
                 fail("unshield amount mismatch");
+            uint64_t expected_recv = hash_to_field(tx.receiver);
+            uint64_t expected_domain = shielded_domain_tag(tx.chain_id, true);
+            if (parsed.public_inputs[6] != expected_recv) fail("unshield receiver binding mismatch");
+            if (parsed.public_inputs[7] != expected_domain) fail("unshield domain tag mismatch");
             c0 = parsed.public_inputs[2];
             c1 = parsed.public_inputs[3];
+            uint64_t needed_leaves = (c0 != 0 ? 1u : 0u) + (c1 != 0 ? 1u : 0u);
+            if (state.shielded_tree.next_index() + needed_leaves > (1u << kShieldedTreeDepth))
+                fail("shielded tree is full");
             verify_or_fail(AirKind::ShieldedSpend, parsed.public_inputs, proof);
             debit_fee();
             state.shielded_nullifiers.insert(nul);
@@ -1687,11 +1755,15 @@ bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_
     try {
         static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
         if (tx.is_defi()) {
-            apply_defi_inplace(state, tx, block_height);
+            State staged = state;
+            apply_defi_inplace(staged, tx, block_height);
+            state = std::move(staged);
             return true;
         }
         if (tx.is_stark()) {
-            apply_stark_inplace(state, tx, block_height);
+            State staged = state;
+            apply_stark_inplace(staged, tx, block_height);
+            state = std::move(staged);
             return true;
         }
         auto up = apply_one(state, tx);

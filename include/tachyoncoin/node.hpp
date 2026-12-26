@@ -37,6 +37,10 @@ struct ConsensusConfig {
     uint64_t randomx_activation_height = kRandomXActivationHeight;  // Phase 2: RandomX PoW and fee market
     uint64_t stark_activation_height = kStarkActivationHeight;  // Phase 3: native STARK verifier, rollups, shielded pool
     uint64_t dag_activation_height = kDagActivationHeight;  // Phase 4: GHOSTDAG BlockDAG
+    // Security v2 hardening (full-blue-set GHOSTDAG k-cluster, canonical DAG parent lists,
+    // 15-minute future timestamp cap). Mainnet activates at 35000 so historical blocks replay cleanly;
+    // regtest/unit tests default to 1.
+    uint64_t security_v2_activation_height = 35000;
     uint32_t ghostdag_k = kGhostdagK;
     uint32_t randomx_start_bits = 0;  // 0 = network default (easy on regtest, calibrated on mainnet)
     uint32_t randomx_pow_limit_bits = 0;  // 0 = network default

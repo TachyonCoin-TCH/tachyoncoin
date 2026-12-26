@@ -1750,13 +1750,22 @@ TEST(RpcHardening, AdminTokenStillOptionalAndChecked) {
     EXPECT_NO_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}, {"token", "0123456789abcdef"}}));
     h.stop();
     std::filesystem::remove_all(dir);
-    // Empty token keeps working (the gateway and miner UI rely on this).
+    // On mainnet, an empty rpc_token refuses unauthenticated admin RPC methods (#17).
     auto dir2 = std::filesystem::temp_directory_path() / "tch-rpc-token2";
     std::filesystem::remove_all(dir2);
     auto h2 = start(fork_leader(seq, prover, dir2.string(), 6048));
-    EXPECT_NO_THROW(l2_call(h2.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
+    EXPECT_THROW(l2_call(h2.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
     h2.stop();
     std::filesystem::remove_all(dir2);
+    // On regtest, empty rpc_token remains allowed for local development.
+    auto dir3 = std::filesystem::temp_directory_path() / "tch-rpc-token3";
+    std::filesystem::remove_all(dir3);
+    auto c3 = fork_leader(seq, prover, dir3.string(), 6048);
+    c3.network = NetworkKind::Regtest;
+    auto h3 = start(c3);
+    EXPECT_NO_THROW(l2_call(h3.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
+    h3.stop();
+    std::filesystem::remove_all(dir3);
 }
 
 #include <openssl/evp.h>
@@ -1936,6 +1945,7 @@ TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto vault2 = PqKeypair::generate();
 
     auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.network = NetworkKind::Regtest;
     c.consensus.pq_activation_height = 5;
     auto h = start(c);
 
@@ -2495,6 +2505,7 @@ TEST(Defi, EndToEndLiveLocalNodeAndRestartPersistence) {
     auto pq_trader = PqKeypair::generate();
 
     auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.network = NetworkKind::Regtest;
     c.consensus.pq_activation_height = 4;
     c.consensus.defi_activation_height = 6;
     auto h = start(c);
@@ -2983,7 +2994,8 @@ TEST(Phase3, ConstantsAndActivationDefaults) {
     State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
     std::vector<uint8_t> data;
     put_u64_le(data, 10);
-    put_u64_le(data, 12345);
+    put_u64_le(data, owner_from_sk(12345));
+    put_u64_le(data, 77);
     auto tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, data, 1, 0, "tachyoncoin");
     tx.sign(alice);
     const bool pre = 14699 >= kStarkActivationHeight;
@@ -3027,7 +3039,8 @@ TEST(Phase3, PreActivationRejectsStarkTransactions) {
     EXPECT_FALSE(s.has_stark_state());
     std::vector<uint8_t> data;
     put_u64_le(data, 10);
-    put_u64_le(data, 12345);
+    put_u64_le(data, owner_from_sk(12345));
+    put_u64_le(data, 77);
     auto tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, data, 1, 0, "tachyoncoin");
     tx.sign(alice);
     auto raw = tx.to_bytes();
@@ -3097,10 +3110,12 @@ TEST(Phase3, RollupLifecycleEscrowAndInvalidProof) {
     ww.recipient_acc = hash_to_field(user.public_key);
     ww.amount = 2 * kDecimals;
     ww.secret = secret;
+    ww.nonce = 1;
     auto wproof = stark_prove_rollup_withdraw(ww);
     std::vector<uint8_t> wd;
     wd.insert(wd.end(), id.begin(), id.end());
     put_u64_le(wd, 2 * kDecimals);
+    put_u64_le(wd, wproof.public_inputs[4]);
     put_u32_le(wd, static_cast<uint32_t>(wproof.bytes.size()));
     wd.insert(wd.end(), wproof.bytes.begin(), wproof.bytes.end());
     auto wtx = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, wd, 1, 2, "tachyoncoin", user.public_key);
@@ -3127,6 +3142,7 @@ TEST(Phase3, ShieldedPoolLifecycleDoubleSpendAndRestart) {
     auto prover = Keypair::generate();
     auto bob = Keypair::generate();
     auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.network = NetworkKind::Regtest;
     c.consensus.stark_activation_height = 2;
     auto h = start(c);
 
@@ -3138,9 +3154,12 @@ TEST(Phase3, ShieldedPoolLifecycleDoubleSpendAndRestart) {
     uint64_t sk = 1234567;
     uint64_t amount = 3 * kDecimals;
     uint64_t blinding = 42;
-    uint64_t commitment = note_commitment(owner_from_sk(sk), amount, blinding);
+    uint64_t owner_h = owner_from_sk(sk);
+    uint64_t commitment = note_commitment(owner_h, amount, blinding);
     std::vector<uint8_t> shield;
     put_u64_le(shield, amount);
+    put_u64_le(shield, owner_h);
+    put_u64_le(shield, blinding);
     put_u64_le(shield, commitment);
     auto early = Transaction::stark_tx(seq.public_key, StarkOp::Shield, shield, fee, 0, cid);
     early.sign(seq);
@@ -3182,6 +3201,8 @@ TEST(Phase3, ShieldedPoolLifecycleDoubleSpendAndRestart) {
     sw.amount_out1 = 0;
     sw.blinding_out1 = 8;
     sw.owner_out1 = owner_from_sk(1);
+    sw.receiver_field = 0;
+    sw.domain_tag = shielded_domain_tag(cid, false);
     auto sproof = stark_prove_shielded_spend(sw, st.shielded_tree.root());
     std::vector<uint8_t> xfer;
     put_u64_le(xfer, sproof.public_inputs[0]);
@@ -3214,6 +3235,8 @@ TEST(Phase3, ShieldedPoolLifecycleDoubleSpendAndRestart) {
     uw.amount_out1 = 0;
     uw.withdraw_amount = amount;
     uw.fee = 0;
+    uw.receiver_field = hash_to_field(bob.public_key);
+    uw.domain_tag = shielded_domain_tag(cid, true);
     auto uproof = stark_prove_shielded_spend(uw, st.shielded_tree.root());
     std::vector<uint8_t> unshield;
     put_u64_le(unshield, uproof.public_inputs[0]);
@@ -4127,9 +4150,12 @@ TEST(Phase1, UndoLogReorgMatchesFullReplayAcrossStateDomains) {
 
     uint64_t sk = 424242;
     uint64_t amount = 2 * kDecimals;
-    uint64_t commitment = note_commitment(owner_from_sk(sk), amount, 7);
+    uint64_t owner_h = owner_from_sk(sk);
+    uint64_t commitment = note_commitment(owner_h, amount, 7);
     std::vector<uint8_t> shield;
     phase1_put_u64(shield, amount);
+    phase1_put_u64(shield, owner_h);
+    phase1_put_u64(shield, 7);
     phase1_put_u64(shield, commitment);
     auto stx = Transaction::stark_tx(seq.public_key, StarkOp::Shield, shield, std::max<uint64_t>(fee, 1000000),
                                      M1.account(seq.public_key).nonce, cid);
@@ -6075,5 +6101,532 @@ TEST(NodeStability, LightModeRpcAnswersDuringIdleAndValidation) {
     EXPECT_EQ(mining["randomx_mode"], "light");
     EXPECT_FALSE(mining["randomx_fast_ready"].get<bool>());
     leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+
+#include "tachyoncoin/undo.hpp"
+
+// ============================================================================
+// Security Audit Regression Tests (Critical #1-#3, High #4-#11, Medium #13-#19, Low #20-#30)
+// ============================================================================
+
+TEST(SecurityAudit, Critical1_ZeroSelectorForgedStarkRejected) {
+    // Attempt to forge RollupWithdraw with all row-mode selectors C_SR=C_SO=C_SN=C_SM=0.
+    {
+        std::vector<std::vector<uint64_t>> forged(64, std::vector<uint64_t>(23, 0));
+        uint64_t fake_state = 111, fake_recip = 222, fake_amt = 999999, fake_auth = 333, fake_nul = 444;
+        for (size_t i = 0; i < 64; ++i) {
+            forged[i][10] = fake_amt;  // C_AMT
+        }
+        forged[63][0] = fake_auth;   // C_S0
+        forged[63][1] = fake_state;  // C_S1
+        forged[63][11] = fake_recip; // C_AUX
+        forged[63][12] = fake_nul;   // C_OUT0
+        auto pub = rollup_withdraw_public_inputs(fake_state, fake_recip, fake_amt, fake_auth, fake_nul);
+        auto proof = testing_stark_prove_raw(AirKind::RollupWithdraw, pub, forged);
+        std::string err;
+        EXPECT_FALSE(stark_verify(AirKind::RollupWithdraw, pub, proof.bytes, &err));
+    }
+
+    // Attempt to forge ShieldedSpend with all selectors zeroed and arbitrary withdraw_amount.
+    {
+        std::vector<std::vector<uint64_t>> forged(256, std::vector<uint64_t>(28, 0));
+        uint64_t fake_root = 1001, fake_nul = 2002, fake_c0 = 3003, fake_c1 = 4004;
+        uint64_t fake_fee = 0, fake_withdraw = 5000000, fake_recv = 777, fake_dom = 888;
+        for (size_t i = 0; i < 256; ++i) {
+            forged[i][10] = fake_withdraw;  // C_AMT
+            forged[i][12] = fake_c0;        // C_OUT0
+            forged[i][13] = fake_c1;        // C_OUT1
+        }
+        forged[255][0] = fake_root;
+        forged[255][1] = fake_nul;
+        forged[255][11] = fake_withdraw;
+        forged[255][24] = fake_recv;
+        forged[255][25] = fake_dom;
+        auto pub = shielded_spend_public_inputs(fake_root, fake_nul, fake_c0, fake_c1,
+                                                fake_fee, fake_withdraw, fake_recv, fake_dom);
+        auto proof = testing_stark_prove_raw(AirKind::ShieldedSpend, pub, forged);
+        std::string err;
+        EXPECT_FALSE(stark_verify(AirKind::ShieldedSpend, pub, proof.bytes, &err));
+    }
+
+    // Verify 60-bit range cap on ShieldedSpend public withdraw_amount is enforced by verifier.
+    {
+        ShieldedTree tree;
+        uint64_t sk = 91, amt = 1000, blind = 13;
+        tree.append(note_commitment(owner_from_sk(sk), amt, blind));
+        ShieldedSpendWitness sw;
+        sw.sk = sk;
+        sw.amount_in = amt;
+        sw.blinding_in = blind;
+        sw.leaf_index = 0;
+        sw.siblings = tree.path(0);
+        sw.amount_out0 = 0;
+        sw.amount_out1 = 0;
+        sw.withdraw_amount = amt;
+        sw.receiver_field = 123;
+        sw.domain_tag = 456;
+        auto valid = stark_prove_shielded_spend(sw, tree.root());
+        std::string err;
+        EXPECT_TRUE(stark_verify(AirKind::ShieldedSpend, valid.public_inputs, valid.bytes, &err)) << err;
+        auto bad_pub = valid.public_inputs;
+        bad_pub[5] = amt + 1;  // tamper withdraw_amount
+        EXPECT_FALSE(stark_verify(AirKind::ShieldedSpend, bad_pub, valid.bytes, &err));
+        bad_pub[5] = (1ULL << 60);  // out of 60-bit range
+        EXPECT_FALSE(stark_verify(AirKind::ShieldedSpend, bad_pub, valid.bytes, &err));
+    }
+}
+
+TEST(SecurityAudit, Critical2_RollupWithdrawReplayRejectedAndUndoRoundTrip) {
+    auto op = Keypair::generate();
+    auto user = Keypair::generate();
+    State s = State::apply_genesis({{op.public_key, 50 * kDecimals}, {user.public_key, 20 * kDecimals}});
+
+    uint64_t secret = 777;
+    uint64_t authority = rescue_hash2(secret, 0x57495448ULL);
+    Hash root0 = root_from_acc(42);
+    std::vector<uint8_t> reg;
+    reg.insert(reg.end(), root0.begin(), root0.end());
+    put_u64_le(reg, authority);
+    auto rtx = Transaction::stark_tx(op.public_key, StarkOp::RollupRegister, reg, 1, 0, "tachyoncoin");
+    rtx.sign(op);
+    s = execute(s, {rtx}, "tachyoncoin", 1, op.public_key, true, true, 10, true).state;
+    Id20 id = s.rollups.begin()->first;
+
+    std::vector<uint8_t> dep;
+    dep.insert(dep.end(), id.begin(), id.end());
+    put_u64_le(dep, 10 * kDecimals);
+    auto dtx = Transaction::stark_tx(user.public_key, StarkOp::RollupDeposit, dep, 1, 0, "tachyoncoin");
+    dtx.sign(user);
+    s = execute(s, {dtx}, "tachyoncoin", 1, op.public_key, true, true, 11, true).state;
+
+    State before_wd = s;
+    RollupWithdrawWitness ww;
+    ww.state_acc = hash_to_field(root0);
+    ww.recipient_acc = hash_to_field(user.public_key);
+    ww.amount = 2 * kDecimals;
+    ww.secret = secret;
+    ww.nonce = 1;
+    auto wp1 = stark_prove_rollup_withdraw(ww);
+    std::vector<uint8_t> wd1;
+    wd1.insert(wd1.end(), id.begin(), id.end());
+    put_u64_le(wd1, 2 * kDecimals);
+    put_u64_le(wd1, wp1.public_inputs[4]);
+    put_u32_le(wd1, static_cast<uint32_t>(wp1.bytes.size()));
+    wd1.insert(wd1.end(), wp1.bytes.begin(), wp1.bytes.end());
+    auto wtx1 = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, wd1, 1, 1, "tachyoncoin", user.public_key);
+    wtx1.sign(op);
+    s = execute(s, {wtx1}, "tachyoncoin", 1, op.public_key, true, true, 12, true).state;
+    EXPECT_EQ(s.rollups.at(id).escrow, 8 * kDecimals);
+    EXPECT_EQ(s.rollup_nullifiers.count({id, wp1.public_inputs[4]}), 1u);
+
+    // Replaying the same withdrawal proof/nullifier must be rejected.
+    auto replay = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, wd1, 1, 2, "tachyoncoin", user.public_key);
+    replay.sign(op);
+    EXPECT_THROW(execute(s, {replay}, "tachyoncoin", 1, op.public_key, true, true, 13, true), Error);
+
+    // A distinct nonce produces a distinct nullifier and succeeds.
+    ww.nonce = 2;
+    auto wp2 = stark_prove_rollup_withdraw(ww);
+    EXPECT_NE(wp2.public_inputs[4], wp1.public_inputs[4]);
+    std::vector<uint8_t> wd2;
+    wd2.insert(wd2.end(), id.begin(), id.end());
+    put_u64_le(wd2, 2 * kDecimals);
+    put_u64_le(wd2, wp2.public_inputs[4]);
+    put_u32_le(wd2, static_cast<uint32_t>(wp2.bytes.size()));
+    wd2.insert(wd2.end(), wp2.bytes.begin(), wp2.bytes.end());
+    auto wtx2 = Transaction::stark_tx(op.public_key, StarkOp::RollupWithdraw, wd2, 1, 2, "tachyoncoin", user.public_key);
+    wtx2.sign(op);
+    State s2 = execute(s, {wtx2}, "tachyoncoin", 1, op.public_key, true, true, 13, true).state;
+    EXPECT_EQ(s2.rollups.at(id).escrow, 6 * kDecimals);
+
+    // State snapshot serialization and BlockUndo preserve/undo rollup_nullifiers.
+    State roundtrip = State::from_bytes(s2.to_bytes());
+    EXPECT_EQ(roundtrip.root(), s2.root());
+    EXPECT_EQ(roundtrip.rollup_nullifiers, s2.rollup_nullifiers);
+
+    BlockUndo u = capture_undo(before_wd, s, Hash{1}, Hash{0}, 11, Hash{0}, {}, 1, 0, 0, {});
+    BlockUndo u_dec = BlockUndo::from_bytes(u.to_bytes());
+    State undone = s;
+    apply_undo(undone, u_dec, true);
+    EXPECT_EQ(undone.root(), before_wd.root());
+    EXPECT_TRUE(undone.rollup_nullifiers.empty());
+}
+
+TEST(SecurityAudit, Critical3_ShieldMismatchedAmountCommitmentRejected) {
+    auto alice = Keypair::generate();
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
+    uint64_t owner_h = owner_from_sk(1234);
+    uint64_t blinding = 5678;
+    // Try depositing 1 base unit while claiming a commitment for 1000000 base units.
+    uint64_t fake_commit = note_commitment(owner_h, 1'000'000, blinding);
+    std::vector<uint8_t> bad_shield;
+    put_u64_le(bad_shield, 1);
+    put_u64_le(bad_shield, owner_h);
+    put_u64_le(bad_shield, blinding);
+    put_u64_le(bad_shield, fake_commit);
+    auto bad_tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, bad_shield, 1, 0, "tachyoncoin");
+    bad_tx.sign(alice);
+    EXPECT_THROW(execute(s, {bad_tx}, "tachyoncoin", 1, alice.public_key, true, true, 100, true), Error);
+
+    // Legitimate shield computes commitment on-chain from deposited amount.
+    std::vector<uint8_t> good_shield;
+    put_u64_le(good_shield, 500);
+    put_u64_le(good_shield, owner_h);
+    put_u64_le(good_shield, blinding);
+    auto good_tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, good_shield, 1, 0, "tachyoncoin");
+    good_tx.sign(alice);
+    State after = execute(s, {good_tx}, "tachyoncoin", 1, alice.public_key, true, true, 100, true).state;
+    EXPECT_EQ(after.shielded_escrow, 500u);
+    ASSERT_EQ(after.shielded_tree.leaves().size(), 1u);
+    EXPECT_EQ(after.shielded_tree.leaves()[0], note_commitment(owner_h, 500, blinding));
+}
+
+TEST(SecurityAudit, High7_UnshieldSwappedReceiverRejected) {
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto mallory = Keypair::generate();
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
+
+    uint64_t sk = 55555, amt = 3 * kDecimals, blinding = 99;
+    std::vector<uint8_t> shield;
+    put_u64_le(shield, amt);
+    put_u64_le(shield, owner_from_sk(sk));
+    put_u64_le(shield, blinding);
+    auto stx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, shield, 1, 0, "tachyoncoin");
+    stx.sign(alice);
+    s = execute(s, {stx}, "tachyoncoin", 1, alice.public_key, true, true, 100, true).state;
+
+    ShieldedSpendWitness uw;
+    uw.sk = sk;
+    uw.amount_in = amt;
+    uw.blinding_in = blinding;
+    uw.leaf_index = 0;
+    uw.siblings = s.shielded_tree.path(0);
+    uw.withdraw_amount = amt;
+    uw.receiver_field = hash_to_field(bob.public_key);
+    uw.domain_tag = shielded_domain_tag("tachyoncoin", true);
+    auto uproof = stark_prove_shielded_spend(uw, s.shielded_tree.root());
+
+    std::vector<uint8_t> unshield;
+    put_u64_le(unshield, uproof.public_inputs[0]);
+    put_u64_le(unshield, uproof.public_inputs[1]);
+    put_u64_le(unshield, amt);
+    put_u32_le(unshield, static_cast<uint32_t>(uproof.bytes.size()));
+    unshield.insert(unshield.end(), uproof.bytes.begin(), uproof.bytes.end());
+
+    // Front-running attempt: swap tx.receiver from bob to mallory -> MUST be rejected.
+    auto stolen = Transaction::stark_tx(alice.public_key, StarkOp::Unshield, unshield, 1, 1, "tachyoncoin", mallory.public_key);
+    stolen.sign(alice);
+    EXPECT_THROW(execute(s, {stolen}, "tachyoncoin", 1, alice.public_key, true, true, 101, true), Error);
+
+    // Original receiver bob succeeds.
+    auto honest = Transaction::stark_tx(alice.public_key, StarkOp::Unshield, unshield, 1, 1, "tachyoncoin", bob.public_key);
+    honest.sign(alice);
+    State after = execute(s, {honest}, "tachyoncoin", 1, alice.public_key, true, true, 101, true).state;
+    EXPECT_EQ(after.account(bob.public_key).balance, amt);
+}
+
+TEST(SecurityAudit, High8_RollupBatchBindsTxCount) {
+    RollupBatchWitness w;
+    w.old_acc = 11;
+    w.da_mix = 29;
+    w.steps.assign(31, 7);
+    auto proof = stark_prove_rollup_batch(w, 12);
+    std::string err;
+    EXPECT_TRUE(stark_verify(AirKind::RollupBatch, proof.public_inputs, proof.bytes, &err)) << err;
+    auto tampered = proof.public_inputs;
+    tampered[3] = 13;  // tamper tx_count
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, tampered, proof.bytes, &err));
+}
+
+TEST(SecurityAudit, High9_GhostdagFullBlueSetKCluster) {
+    // Construct a small DAG with k = 1:
+    //   G -> A, G -> B1, G -> C
+    //   SP has parents {A, B1} so B(SP) = {G, A, B1}, with A and B1 in each other's anticone.
+    //   Now a block M has parents {SP, C}.
+    //   In M's mergeset, C is in anticone(SP) AND anticone(B1) AND anticone(A) -> 3 blues in B(SP) > k=1.
+    //   With full_blue_k_cluster=true, C MUST be colored RED (even though |anticone(C) ∩ {SP}| = 1 <= k).
+    std::map<Hash, DagBlockRef> blks;
+    std::map<Hash, GhostdagData> gds;
+    DagView view;
+    view.block = [&](const Hash& h) -> std::optional<DagBlockRef> {
+        auto it = blks.find(h);
+        return it == blks.end() ? std::optional<DagBlockRef>{} : it->second;
+    };
+    view.ghostdag = [&](const Hash& h) -> std::optional<GhostdagData> {
+        auto it = gds.find(h);
+        return it == gds.end() ? std::optional<GhostdagData>{} : it->second;
+    };
+    auto add_blk = [&](uint8_t tag, const std::vector<Hash>& parents, uint64_t height) {
+        Hash h{};
+        h[0] = tag;
+        blks[h] = DagBlockRef{h, parents, kRegtestPowLimitBits, height * 1000, height};
+        if (parents.empty()) {
+            GhostdagData g;
+            g.blue_score = 0;
+            g.blue_work = block_work(kRegtestPowLimitBits);
+            g.is_blue = true;
+            gds[h] = g;
+        } else {
+            gds[h] = ghostdag_run(view, parents, 1, true);
+        }
+        return h;
+    };
+    Hash G = add_blk(1, {}, 0);
+    Hash A = add_blk(2, {G}, 1);
+    Hash B1 = add_blk(3, {G}, 1);
+    Hash C = add_blk(4, {G}, 1);
+    Hash SP = add_blk(5, {A, B1}, 2);
+    // Verify legacy mode (mergeset-only) would color C blue, while full_blue_k_cluster colors C red.
+    GhostdagData legacy_gd = ghostdag_run(view, {SP, C}, 1, false);
+    GhostdagData full_gd = ghostdag_run(view, {SP, C}, 1, true);
+    EXPECT_EQ(legacy_gd.mergeset_reds.size(), 0u);
+    ASSERT_EQ(full_gd.mergeset_reds.size(), 1u);
+    EXPECT_EQ(full_gd.mergeset_reds[0], C);
+}
+
+TEST(SecurityAudit, High10_TryApplyTxAtomicRollbackOnFailure) {
+    auto alice = Keypair::generate();
+    State s = State::apply_genesis({{alice.public_key, 100 * kDecimals}});
+    Hash root_before = s.root();
+
+    // Create a failing STARK Shield tx (mismatched expected_commitment).
+    std::vector<uint8_t> bad_shield;
+    put_u64_le(bad_shield, 10);
+    put_u64_le(bad_shield, owner_from_sk(1));
+    put_u64_le(bad_shield, 2);
+    put_u64_le(bad_shield, 999999999ULL);  // wrong commitment
+    auto tx = Transaction::stark_tx(alice.public_key, StarkOp::Shield, bad_shield, 1, 0, "tachyoncoin");
+    tx.sign(alice);
+    EXPECT_FALSE(try_apply_tx(s, tx, "tachyoncoin", 1, alice.public_key, true, true, 100, true));
+    EXPECT_EQ(s.root(), root_before);
+    EXPECT_EQ(s.account(alice.public_key).nonce, 0u);
+    EXPECT_EQ(s.account(alice.public_key).balance, 100 * kDecimals);
+}
+
+TEST(SecurityAudit, High11_DexSwapQuoteU128OverflowAndZeroReserveGuard) {
+    State s;
+    Id20 ca{};
+    ca[0] = 0x42;
+    DexPool pool;
+    pool.pool_id = ca;
+    pool.token_ca = ca;
+    pool.tch_reserve = UINT64_MAX / 2;
+    pool.token_reserve = UINT64_MAX;
+    pool.total_lp_shares = 10000;
+    s.dex_pools[ca] = pool;
+    // amount_in * 997 * reserve_out exceeds 2^128 - 1 -> must throw instead of wrapping.
+    EXPECT_THROW(s.quote_dex_swap(ca, 0, UINT64_MAX / 2), Error);
+
+    // Zero reserve guard in DexAddLiquidity (#30).
+    auto alice = Keypair::generate();
+    s.accounts[alice.public_key] = Account{100 * kDecimals, 0, 0};
+    s.token_balances[{ca, alice.public_key}] = 1000;
+    s.dex_pools[ca].tch_reserve = 0;
+    auto add_tx = Transaction::dex_add_liquidity(alice.public_key, ca, 100, 100, 1, 1, 0, "tachyoncoin");
+    add_tx.sign(alice);
+    EXPECT_THROW(execute(s, {add_tx}, "tachyoncoin", 1, alice.public_key, true, true, 100, true), Error);
+}
+
+TEST(SecurityAudit, Medium13_MultisigProposalCapEnforced) {
+    auto s1 = Keypair::generate();
+    auto s2 = Keypair::generate();
+    auto recip = Keypair::generate();
+    State st = State::apply_genesis({{s1.public_key, 100 * kDecimals}, {s2.public_key, 10 * kDecimals}});
+
+    auto create = Transaction::cov_multisig_create(s1.public_key, 50 * kDecimals, 2,
+                                                   {s1.public_key, s2.public_key}, 1, 0, "tachyoncoin");
+    create.sign(s1);
+    st = execute(st, {create}, "tachyoncoin", 1, s1.public_key, true, true, 10, true).state;
+    Id20 vid = st.covenants.begin()->first;
+
+    uint64_t nonce = 1;
+    for (size_t i = 0; i < kMaxMultisigProposalsPerVault; ++i) {
+        auto p = Transaction::cov_multisig_propose(s1.public_key, vid, recip.public_key, 100, 1, nonce++, "tachyoncoin");
+        p.sign(s1);
+        st = execute(st, {p}, "tachyoncoin", 1, s1.public_key, true, true, 11 + i, true).state;
+    }
+    // One over the per-vault cap must be rejected.
+    auto over = Transaction::cov_multisig_propose(s1.public_key, vid, recip.public_key, 100, 1, nonce, "tachyoncoin");
+    over.sign(s1);
+    EXPECT_THROW(execute(st, {over}, "tachyoncoin", 1, s1.public_key, true, true, 200, true), Error);
+
+    // Approving/executing proposal 1 frees a slot via executed-proposal pruning on the next propose.
+    auto approve = Transaction::cov_multisig_approve(s2.public_key, vid, 1, 1, 0, "tachyoncoin");
+    approve.sign(s2);
+    st = execute(st, {approve}, "tachyoncoin", 1, s1.public_key, true, true, 201, true).state;
+    EXPECT_NO_THROW(st = execute(st, {over}, "tachyoncoin", 1, s1.public_key, true, true, 202, true).state);
+}
+
+TEST(SecurityAudit, Medium15_CanonicalDagParentsEnforced) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-audit-canon-parents";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto cfg = fork_leader(seq, prover, dir.string(), 1);
+    cfg.network = NetworkKind::Regtest;
+    cfg.consensus.dag_activation_height = 1;
+    cfg.consensus.security_v2_activation_height = 1;
+    auto h = start(cfg);
+
+    // Mine two parallel children of genesis to get two distinct hashes.
+    Block g = h.genesis();
+    Block a = g;
+    a.height = 1; a.slot = 1; a.parent = g.hash(); a.parent_hashes = {g.hash()};
+    a.timestamp_ms = g.timestamp_ms + 1000;
+    a.coinbase = dag_blue_subsidy(cfg.consensus.emission(), 1, 1, 0, true);
+    State sa = apply_coinbase_subsidy(h.state(), a.miner, a.coinbase, 0, a.coinbase, cfg.consensus.max_supply);
+    a.state_root = sa.root();
+    a.tx_root = dag_tx_root(a, {});
+    remine(a);
+    EXPECT_EQ(h.testing_accept(a), "extended");
+
+    // Duplicate parent hash must be rejected.
+    Block dup = a;
+    dup.height = 2; dup.slot = 2; dup.parent = a.hash();
+    dup.parent_hashes = {a.hash(), a.hash()};
+    dup.timestamp_ms = a.timestamp_ms + 1000;
+    dup.tx_root = dag_tx_root(dup, {});
+    remine(dup);
+    EXPECT_NE(h.testing_accept(dup).find("canonically sorted"), std::string::npos);
+
+    // Unsorted parent hashes must be rejected.
+    Block b = g;
+    b.height = 1; b.slot = 2; b.parent = g.hash(); b.parent_hashes = {g.hash()};
+    b.timestamp_ms = g.timestamp_ms + 1500;
+    b.coinbase = dag_blue_subsidy(cfg.consensus.emission(), 1, 1, 0, true);
+    State sb = apply_coinbase_subsidy(State::apply_genesis({}), b.miner, b.coinbase, 0, b.coinbase, cfg.consensus.max_supply);
+    b.state_root = sb.root();
+    b.tx_root = dag_tx_root(b, {});
+    remine(b);
+    (void)h.testing_accept(b);
+
+    Hash hi = a.hash() > b.hash() ? a.hash() : b.hash();
+    Hash lo = a.hash() > b.hash() ? b.hash() : a.hash();
+    Block uns = a;
+    uns.height = 2; uns.slot = 3; uns.parent = hi;
+    uns.parent_hashes = {hi, lo};  // intentionally reverse-sorted
+    uns.timestamp_ms = b.timestamp_ms + 1000;
+    uns.tx_root = dag_tx_root(uns, {});
+    remine(uns);
+    EXPECT_NE(h.testing_accept(uns).find("canonically sorted"), std::string::npos);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAudit, Medium16_Slash16SubnetDiversityCap) {
+    std::vector<std::string> existing = {"198.51.1.1"};
+    std::vector<std::string> candidates = {
+        "198.51.1.2", "198.51.1.3", "198.51.2.1", "198.51.3.1",
+        "203.0.113.1", "203.0.113.2", "203.0.113.3",
+        "192.0.2.1", "192.0.2.2", "192.0.2.3",
+    };
+    auto chosen = select_diverse_outbound_ips(existing, candidates, 8, 2);
+    // Count how many chosen IPs are in 198.51.0.0/16 (existing already has 1, so at most 1 more).
+    int c198 = 0, c203 = 0, c192 = 0;
+    for (const auto& ip : chosen) {
+        if (ip.rfind("198.51.", 0) == 0) ++c198;
+        if (ip.rfind("203.0.", 0) == 0) ++c203;
+        if (ip.rfind("192.0.", 0) == 0) ++c192;
+    }
+    EXPECT_LE(c198, 1);
+    EXPECT_LE(c203, 2);
+    EXPECT_LE(c192, 2);
+    // First two chosen should be from the fresh /16 subnets (203.0 and 192.0) before adding a 2nd in 198.51.
+    ASSERT_GE(chosen.size(), 2u);
+    EXPECT_TRUE(chosen[0].rfind("203.0.", 0) == 0);
+    EXPECT_TRUE(chosen[1].rfind("192.0.", 0) == 0);
+}
+
+TEST(SecurityAudit, Medium17_MainnetEmptyRpcTokenBlocksAllAdminRpcs) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-audit-mainnet-token";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate();
+    auto cfg = fork_leader(seq, prover, dir.string(), 6048);
+    cfg.network = NetworkKind::Mainnet;
+    cfg.rpc_token.clear();
+    auto h = start(cfg);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()), std::exception);
+    EXPECT_THROW(l2_call(h.rpc_url(), "tachyoncoin_submitBlock", {{"block", "00"}}), std::exception);
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAudit, Low20_CompactToTargetShiftAndNegativeBit) {
+    // size = 2: 0x02123400 -> word = 0x123400 >> 8 = 0x001234 -> target[30]=0x12, target[31]=0x34.
+    Hash t2 = compact_to_target(0x02123400);
+    EXPECT_EQ(t2[29], 0x00);
+    EXPECT_EQ(t2[30], 0x12);
+    EXPECT_EQ(t2[31], 0x34);
+    EXPECT_EQ(target_to_compact(t2), 0x02123400u);
+
+    // size = 1: 0x01120000 -> word = 0x120000 >> 16 = 0x000012 -> target[31]=0x12.
+    Hash t1 = compact_to_target(0x01120000);
+    EXPECT_EQ(t1[30], 0x00);
+    EXPECT_EQ(t1[31], 0x12);
+    EXPECT_EQ(target_to_compact(t1), 0x01120000u);
+
+    // Negative bit 0x00800000 must be rejected (returns zero target).
+    EXPECT_EQ(compact_to_target(0x1e80ffff), Hash{});
+    EXPECT_EQ(compact_to_target(0x03800001), Hash{});
+}
+
+
+TEST(SecurityAudit, High4_P2pGetBlockTxnDuplicateAndOversizedRejected) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-audit-p2p-gbt";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate(), prover = Keypair::generate(), alice = Keypair::generate();
+    auto cfg = fork_leader(seq, prover, dir.string(), 1);
+    cfg.network = NetworkKind::Regtest;
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto h = start(cfg);
+
+    // Mine a block with 1 transaction so block.txs.size() == 1.
+    auto tx = Transaction::transfer(seq.public_key, alice.public_key, 1000, h.min_fee(), 0, cfg.chain_id);
+    tx.sign(seq);
+    h.admit(tx);
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    Block blk = h.tip();
+    ASSERT_EQ(blk.txs.size(), 1u);
+    Hash bh = blk.hash();
+
+    int fd = p2p_connect_handshake(h.p2p_bound(), h.genesis().hash(), 1);
+    ASSERT_GE(fd, 0);
+    auto magic = network_params(NetworkKind::Regtest).magic;
+
+    // Malicious getblocktxn asking for index 0 twice (duplicate amplification attack).
+    std::vector<uint8_t> dup_req;
+    dup_req.insert(dup_req.end(), bh.begin(), bh.end());
+    append_u32(dup_req, 2);
+    append_u32(dup_req, 0);
+    append_u32(dup_req, 0);
+    ASSERT_TRUE(p2p_send(fd, magic, "getblocktxn", dup_req));
+
+    // Malicious getblocktxn asking for n=5 > block.txs.size().
+    std::vector<uint8_t> over_req;
+    over_req.insert(over_req.end(), bh.begin(), bh.end());
+    append_u32(over_req, 5);
+    for (uint32_t i = 0; i < 5; ++i) append_u32(over_req, 0);
+    ASSERT_TRUE(p2p_send(fd, magic, "getblocktxn", over_req));
+
+    // Wait briefly for the node to process and record ban score penalties.
+    int max_ban = 0;
+    for (int i = 0; i < 30; ++i) {
+        auto pi = l2_call(h.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+        if (pi.contains("peers") && pi["peers"].is_array()) {
+            for (const auto& p : pi["peers"]) {
+                if (p.contains("ban_score")) max_ban = std::max(max_ban, p["ban_score"].get<int>());
+            }
+        }
+        if (max_ban >= 40) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_GE(max_ban, 40);
+    ::close(fd);
+    h.stop();
     std::filesystem::remove_all(dir);
 }

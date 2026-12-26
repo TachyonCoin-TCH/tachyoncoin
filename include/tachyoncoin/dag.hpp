@@ -72,7 +72,8 @@ std::vector<Hash> mergeset_blocks_full(const DagView& view, const Hash& selected
 
 // Genuine GHOSTDAG: selected parent by blue work, mergeset coloring with
 // parameter k, blue_score and blue_work as in the PHANTOM/GHOSTDAG papers.
-GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents, uint32_t k);
+GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents, uint32_t k,
+                          bool full_blue_k_cluster = true);
 
 // Deterministic total order of past(tip) ∪ {tip}: selected-parent chain with
 // each block's mergeset expanded in GHOSTDAG order.

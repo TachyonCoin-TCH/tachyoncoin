@@ -112,12 +112,14 @@ Limbs div_pow2_256(Limbs divisor) {
 }  // namespace
 
 Hash compact_to_target(uint32_t bits) {
+    // Reject negative compact targets (sign bit 0x00800000 set).
+    if ((bits & 0x00800000u) != 0) return Hash{};
     size_t size = (bits >> 24) & 0xff;
     uint32_t word = bits & 0x007fffff;
     Hash target{};
     if (size <= 3 || word == 0 || size > 32) {
         if (size > 0 && size <= 3 && word != 0) {
-            uint32_t mantissa = word << (8 * (3 - static_cast<int>(size)));
+            uint32_t mantissa = word >> (8 * (3 - static_cast<int>(size)));
             target[28] = static_cast<uint8_t>(mantissa >> 24);
             target[29] = static_cast<uint8_t>(mantissa >> 16);
             target[30] = static_cast<uint8_t>(mantissa >> 8);

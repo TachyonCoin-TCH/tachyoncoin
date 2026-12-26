@@ -59,6 +59,43 @@ def target_difficulty(target_bytes: bytes) -> float:
     return float(1 << 256) / float(t + 1)
 
 
+# Errors that prove the transfer was never broadcast: local wallet/argument errors,
+# failures while reading account/fee/head (before signing), or an explicit rejection
+# by the node / mempool. Anything else (timeouts, resets, unknown errors) is ambiguous.
+_PRE_BROADCAST_MARKERS = (
+    "cannot read",
+    "could not open",
+    "no such file",
+    "is required",
+    "bad amount",
+    "invalid address",
+    "insufficient",
+    "not enough",
+    "fee too low",
+    "fee is too low",
+    "rejected",
+    "nonce too",
+    "bad nonce",
+    "invalid signature",
+    "duplicate",
+    "already in",
+    "mempool full",
+    "connection refused",
+    "unknown method",
+)
+
+
+def _definite_pre_broadcast_failure(returncode: int, stderr: str, stdout: str) -> bool:
+    if returncode == 0:
+        return False
+    if returncode == 2:  # wallet CLI usage error: nothing was sent
+        return True
+    text = (stderr + "\n" + stdout).lower()
+    if "timed out" in text or "timeout" in text or "reset by peer" in text or "broken pipe" in text:
+        return False
+    return any(m in text for m in _PRE_BROADCAST_MARKERS)
+
+
 class PowVerifier:
     """In-process C++ PoW verifier backed by libtachyon_pow.so."""
 
@@ -171,6 +208,18 @@ class PoolLedger:
             );
             """
         )
+        # Payout ledger extensions (audit Medium #14): each payout row records the full
+        # amount debited from pending_base, the network fee withheld, and when it was last
+        # updated. status is one of 'in_flight', 'sent', 'failed'.
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(payouts)")}
+        if "debit_base" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN debit_base INTEGER")
+        if "fee_base" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN fee_base INTEGER NOT NULL DEFAULT 0")
+        if "updated_ts" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN updated_ts INTEGER")
+        if "note" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN note TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def touch_miner(self, address: str, ts: int):
@@ -289,12 +338,115 @@ class PoolLedger:
         self.conn.commit()
 
     def payable_balances(self, min_payout_base: int) -> List[sqlite3.Row]:
+        # Never start a second payout for an address that still has an unresolved
+        # in-flight payout (crash/timeout); that row must be reconciled first.
         return list(
             self.conn.execute(
-                "SELECT address, pending_base, paid_base FROM balances WHERE pending_base >= ?",
+                """
+                SELECT address, pending_base, paid_base FROM balances
+                WHERE pending_base >= ?
+                  AND address NOT IN (SELECT address FROM payouts WHERE status = 'in_flight')
+                """,
                 (min_payout_base,),
             )
         )
+
+    def begin_payout(self, ts: int, address: str, debit_base: int, fee_base: int) -> Optional[int]:
+        """Atomically debit pending_base and record an 'in_flight' payout in ONE transaction.
+
+        Returns the payout row id, or None if nothing was reserved (balance too small,
+        or an in-flight payout already exists for this address).
+        """
+        send_base = debit_base - fee_base
+        if debit_base <= 0 or send_base <= 0:
+            return None
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            busy = conn.execute(
+                "SELECT 1 FROM payouts WHERE address = ? AND status = 'in_flight' LIMIT 1", (address,)
+            ).fetchone()
+            row = conn.execute("SELECT pending_base FROM balances WHERE address = ?", (address,)).fetchone()
+            if busy or row is None or int(row["pending_base"]) < debit_base:
+                conn.execute("ROLLBACK")
+                return None
+            conn.execute(
+                "UPDATE balances SET pending_base = pending_base - ? WHERE address = ?",
+                (debit_base, address),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO payouts(ts, address, amount_base, tx_hash, status, debit_base, fee_base, updated_ts, note)
+                VALUES(?, ?, ?, '', 'in_flight', ?, ?, ?, '')
+                """,
+                (ts, address, send_base, debit_base, fee_base, ts),
+            )
+            pid = int(cur.lastrowid)
+            conn.execute("COMMIT")
+            return pid
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def finish_payout_sent(self, payout_id: int, tx_hash: str, ts: int):
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT address, debit_base, amount_base, status FROM payouts WHERE id = ?", (payout_id,)
+            ).fetchone()
+            if row is None or row["status"] != "in_flight":
+                conn.execute("ROLLBACK")
+                return
+            debit = int(row["debit_base"] if row["debit_base"] is not None else row["amount_base"])
+            conn.execute(
+                "UPDATE payouts SET status = 'sent', tx_hash = ?, updated_ts = ? WHERE id = ?",
+                (tx_hash, ts, payout_id),
+            )
+            conn.execute(
+                "UPDATE balances SET paid_base = paid_base + ? WHERE address = ?",
+                (debit, row["address"]),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def fail_payout_refund(self, payout_id: int, ts: int, note: str):
+        """Refund ONLY for a definite pre-broadcast failure."""
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT address, debit_base, amount_base, status FROM payouts WHERE id = ?", (payout_id,)
+            ).fetchone()
+            if row is None or row["status"] != "in_flight":
+                conn.execute("ROLLBACK")
+                return
+            debit = int(row["debit_base"] if row["debit_base"] is not None else row["amount_base"])
+            conn.execute(
+                "UPDATE payouts SET status = 'failed', updated_ts = ?, note = ? WHERE id = ?",
+                (ts, note[:300], payout_id),
+            )
+            conn.execute(
+                "UPDATE balances SET pending_base = pending_base + ? WHERE address = ?",
+                (debit, row["address"]),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def note_payout_unresolved(self, payout_id: int, ts: int, note: str):
+        """Leave the payout 'in_flight' (never auto-refund) and record why."""
+        self.conn.execute(
+            "UPDATE payouts SET updated_ts = ?, note = ? WHERE id = ? AND status = 'in_flight'",
+            (ts, note[:300], payout_id),
+        )
+        self.conn.commit()
+
+    def in_flight_payouts(self) -> List[sqlite3.Row]:
+        return list(self.conn.execute("SELECT * FROM payouts WHERE status = 'in_flight' ORDER BY id ASC"))
 
     def record_payout(self, ts: int, address: str, amount_base: int, tx_hash: str, status: str):
         self.conn.execute(
@@ -361,6 +513,7 @@ class PoolLedger:
                 "address": r["address"],
                 "amount_base": str(r["amount_base"]),
                 "amount_tch": format_tch(r["amount_base"]),
+                "fee_base": str(r["fee_base"] or 0),
                 "tx_hash": r["tx_hash"],
                 "status": r["status"],
             }
@@ -634,16 +787,25 @@ class TachyonPoolServer:
                         await client.send_json({"id": req_id, "result": False, "error": [-32001, "stale or unknown job"]})
                         continue
 
+                    # Audit High #5: check AND reserve the nonce synchronously (no await in
+                    # between) so concurrent submissions of the same (job_id, nonce) from
+                    # several connections cannot all pass the duplicate check.
                     if nonce in job.seen_nonces:
                         self.ledger.record_invalid_share(int(time.time()), client.address)
                         await client.send_json({"id": req_id, "result": False, "error": [-32002, "duplicate share"]})
                         continue
+                    job.seen_nonces.add(nonce)
 
                     # Patch 4-byte LE nonce at nonce_offset and verify real PoW via libtachyon_pow.so
                     hdr = bytearray(job.header_bytes)
                     struct.pack_into("<I", hdr, job.nonce_offset, nonce)
                     is_rx = job.pow_algorithm == "randomx"
-                    h = await asyncio.to_thread(self.pow.compute_hash, bytes(hdr), is_rx, job.rx_seed_bytes)
+                    try:
+                        h = await asyncio.to_thread(self.pow.compute_hash, bytes(hdr), is_rx, job.rx_seed_bytes)
+                    except Exception:
+                        # Verification itself failed (not the miner's fault): release the reservation.
+                        job.seen_nonces.discard(nonce)
+                        raise
 
                     if not self.pow.meets_target(h, job.share_target):
                         self.ledger.record_invalid_share(int(time.time()), client.address)
@@ -703,8 +865,19 @@ class TachyonPoolServer:
             LOG.info("Stratum client disconnected: %s", peer)
 
     async def template_poll_loop(self):
+        last_tip_hash = ""
+        last_tpl_ts = 0.0
         while not self.stop_event.is_set():
-            await self.refresh_template(force_broadcast=False)
+            try:
+                head = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getChainHead", {})
+                tip_hash = str(head.get("block_hash", ""))
+                now = time.time()
+                if self.current_job is None or tip_hash != last_tip_hash or (now - last_tpl_ts) >= 25.0:
+                    await self.refresh_template(force_broadcast=(tip_hash != last_tip_hash and last_tip_hash != ""))
+                    last_tip_hash = tip_hash
+                    last_tpl_ts = time.time()
+            except Exception as exc:
+                LOG.warning("head poll failed: %s", exc)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=self.args.poll_interval)
             except asyncio.TimeoutError:
@@ -755,43 +928,114 @@ class TachyonPoolServer:
         # 2. Pay out balances >= min_payout_base
         if not self.args.pool_wallet or not os.path.exists(self.args.pool_wallet):
             return
+        self._warn_in_flight_payouts()
         for row in self.ledger.payable_balances(min_payout_base):
             addr = row["address"]
             amt_base = int(row["pending_base"])
             if amt_base < min_payout_base:
                 continue
-            # Leave room for tx fee if paying out from pool wallet
-            amt_tch = format_tch(amt_base)
             if self.args.dry_run_payouts:
-                LOG.info("[DRY-RUN PAYOUT] Would pay %s TCH to %s", amt_tch, addr)
+                LOG.info("[DRY-RUN PAYOUT] Would pay %s TCH to %s", format_tch(amt_base), addr)
                 continue
-            cmd = [
-                self.args.wallet_bin,
-                "transfer",
-                "--wallet",
-                self.args.pool_wallet,
-                "--rpc",
-                self.args.rpc_url,
-                "--to",
-                addr,
-                "--amount",
-                amt_tch,
-            ]
+            await self._pay_one(addr, amt_base, now_ts)
+
+    def _warn_in_flight_payouts(self):
+        rows = self.ledger.in_flight_payouts()
+        if not rows:
+            return
+        now = time.time()
+        if now - getattr(self, "_last_inflight_warn", 0.0) < 300.0:
+            return
+        self._last_inflight_warn = now
+        for r in rows:
+            LOG.warning(
+                "RECONCILE NEEDED: payout #%s to %s (%s TCH) is still 'in_flight' since ts=%s%s. "
+                "It is NOT retried and NOT refunded automatically; check the chain for the transfer, "
+                "then mark it 'sent' or refund it manually.",
+                r["id"], r["address"], format_tch(int(r["amount_base"])), r["ts"],
+                (" note=" + r["note"]) if r["note"] else "",
+            )
+
+    async def _network_min_fee(self) -> Optional[int]:
+        try:
+            fees = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getFeeSchedule", {})
+            fee = int(str(fees["min_fee"]))
+            return fee if fee >= 0 else None
+        except Exception as exc:
+            LOG.warning("getFeeSchedule failed, skipping payouts this cycle: %s", exc)
+            return None
+
+    async def _pay_one(self, addr: str, amt_base: int, now_ts: int):
+        # The wallet CLI pays the network min_fee on top of --amount, out of the pool wallet.
+        # Withhold that fee from the miner's payout so the pool wallet is debited exactly the
+        # amount removed from pending_base (ledger stays in sync with the pool wallet).
+        fee_base = await self._network_min_fee()
+        if fee_base is None:
+            return
+        send_base = amt_base - fee_base
+        if send_base <= 0:
+            LOG.warning("Payout to %s skipped: %s TCH does not cover the network fee", addr, format_tch(amt_base))
+            return
+        # Audit Medium #14: reserve funds BEFORE invoking wallet_bin, atomically.
+        payout_id = self.ledger.begin_payout(now_ts, addr, amt_base, fee_base)
+        if payout_id is None:
+            return
+        amt_tch = format_tch(send_base)
+        cmd = [
+            self.args.wallet_bin,
+            "transfer",
+            "--wallet",
+            self.args.pool_wallet,
+            "--rpc",
+            self.args.rpc_url,
+            "--to",
+            addr,
+            "--amount",
+            amt_tch,
+        ]
+        try:
             proc = await asyncio.to_thread(
                 subprocess.run, cmd, capture_output=True, text=True, timeout=30
             )
-            if proc.returncode == 0:
-                tx_hash = ""
-                try:
-                    out = json.loads(proc.stdout)
-                    tx_hash = out.get("tx_hash", "") or out.get("hash", "")
-                except Exception:
-                    tx_hash = proc.stdout.strip()[:64]
-                self.ledger.record_payout(now_ts, addr, amt_base, tx_hash or "submitted", "sent")
-                LOG.info("PAID %s TCH to %s (tx=%s)", amt_tch, addr, tx_hash)
-                await self.refresh_template(force_broadcast=True)
-            else:
-                LOG.warning("Payout to %s (%s TCH) failed: %s", addr, amt_tch, proc.stderr.strip())
+        except subprocess.TimeoutExpired:
+            self.ledger.note_payout_unresolved(payout_id, int(time.time()), "wallet_bin timeout")
+            LOG.warning(
+                "RECONCILE NEEDED: payout #%d to %s (%s TCH) timed out; left 'in_flight' (not refunded, not retried)",
+                payout_id, addr, amt_tch,
+            )
+            return
+        except OSError as exc:
+            # The wallet binary could not be started, so nothing was broadcast.
+            self.ledger.fail_payout_refund(payout_id, int(time.time()), f"wallet_bin not started: {exc}")
+            LOG.warning("Payout #%d to %s failed before broadcast (refunded): %s", payout_id, addr, exc)
+            return
+        except Exception as exc:
+            self.ledger.note_payout_unresolved(payout_id, int(time.time()), f"unexpected error: {exc}")
+            LOG.warning("RECONCILE NEEDED: payout #%d to %s errored (%s); left 'in_flight'", payout_id, addr, exc)
+            return
+
+        if proc.returncode == 0:
+            tx_hash = ""
+            try:
+                out = json.loads(proc.stdout)
+                tx_hash = out.get("tx_hash", "") or out.get("hash", "")
+            except Exception:
+                tx_hash = proc.stdout.strip()[:64]
+            self.ledger.finish_payout_sent(payout_id, tx_hash or "submitted", int(time.time()))
+            LOG.info("PAID %s TCH to %s (tx=%s, fee withheld=%s TCH)", amt_tch, addr, tx_hash, format_tch(fee_base))
+            await self.refresh_template(force_broadcast=True)
+            return
+
+        err = (proc.stderr or "").strip()
+        if _definite_pre_broadcast_failure(proc.returncode, err, proc.stdout or ""):
+            self.ledger.fail_payout_refund(payout_id, int(time.time()), f"exit {proc.returncode}: {err}")
+            LOG.warning("Payout #%d to %s (%s TCH) rejected before broadcast (refunded): %s", payout_id, addr, amt_tch, err)
+        else:
+            self.ledger.note_payout_unresolved(payout_id, int(time.time()), f"exit {proc.returncode}: {err}")
+            LOG.warning(
+                "RECONCILE NEEDED: payout #%d to %s (%s TCH) failed ambiguously (exit %d: %s); left 'in_flight'",
+                payout_id, addr, amt_tch, proc.returncode, err,
+            )
 
     def stats_payload(self) -> dict:
         active_addrs = {c.address for c in self.clients if c.authorized}
@@ -877,12 +1121,12 @@ class TachyonPoolServer:
         elif rel.startswith("pool/"):
             rel = rel[len("pool/") :]
         target = (root / rel).resolve()
-        if not str(target).startswith(str(root)) or not target.is_file():
+        if not target.is_relative_to(root) or not target.is_file():
             # Also check parent assets dir if provided
             if self.args.site_assets_dir and rel.startswith("assets/"):
                 aroot = Path(self.args.site_assets_dir).resolve()
                 atarget = (aroot / rel[len("assets/") :]).resolve()
-                if str(atarget).startswith(str(aroot)) and atarget.is_file():
+                if atarget.is_relative_to(aroot) and atarget.is_file():
                     target = atarget
                 else:
                     await self._send_http(writer, 404, b"Not found", "text/plain")

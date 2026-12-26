@@ -46,6 +46,14 @@ struct PeerInfo {
     uint64_t height = 0;  // best estimate of the peer's chain height (from its version message); RPC info only
 };
 
+// Select up to max_select candidate IPv4 addresses while capping non-loopback
+// outbound peers to at most max_per_slash16 per /16 subnet and preferring new /16s.
+inline constexpr int kMaxOutboundPerSlash16 = 2;
+std::vector<std::string> select_diverse_outbound_ips(const std::vector<std::string>& existing_outbound_ips,
+                                                     const std::vector<std::string>& candidate_ips,
+                                                     size_t max_select,
+                                                     int max_per_slash16 = kMaxOutboundPerSlash16);
+
 // Lower median of ready peer heights. A single outlier cannot raise the estimate,
 // so one forked or lying peer cannot pause mining for a node that is otherwise caught up.
 inline std::optional<uint64_t> median_ready_peer_height(const std::vector<PeerInfo>& peers) {

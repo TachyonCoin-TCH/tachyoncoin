@@ -328,6 +328,10 @@ BlockUndo capture_undo(const State& before, const State& after, const Hash& bloc
         if (!before.shielded_nullifiers.count(v)) u.shielded_nullifiers.added.push_back(v);
     for (auto v : before.shielded_nullifiers)
         if (!after.shielded_nullifiers.count(v)) u.shielded_nullifiers.removed.push_back(v);
+    for (const auto& v : after.rollup_nullifiers)
+        if (!before.rollup_nullifiers.count(v)) u.rollup_nullifiers.added.push_back(v);
+    for (const auto& v : before.rollup_nullifiers)
+        if (!after.rollup_nullifiers.count(v)) u.rollup_nullifiers.removed.push_back(v);
     return u;
 }
 
@@ -368,6 +372,8 @@ void apply_undo(State& state, const BlockUndo& undo, bool verify_root) {
     for (auto v : undo.shielded_roots.removed) state.shielded_roots.insert(v);
     for (auto v : undo.shielded_nullifiers.added) state.shielded_nullifiers.erase(v);
     for (auto v : undo.shielded_nullifiers.removed) state.shielded_nullifiers.insert(v);
+    for (const auto& v : undo.rollup_nullifiers.added) state.rollup_nullifiers.erase(v);
+    for (const auto& v : undo.rollup_nullifiers.removed) state.rollup_nullifiers.insert(v);
     if (state.shielded_tree.next_index() != undo.prev_shielded_leaves) {
         auto leaves = state.shielded_tree.leaves();
         if (undo.prev_shielded_leaves > leaves.size()) throw Error("undo shielded tree grew");
@@ -448,6 +454,18 @@ std::vector<uint8_t> BlockUndo::to_bytes() const {
     write_u64s(out, shielded_roots.removed);
     write_u64s(out, shielded_nullifiers.added);
     write_u64s(out, shielded_nullifiers.removed);
+    if (!rollup_nullifiers.added.empty() || !rollup_nullifiers.removed.empty()) {
+        append_u32(out, static_cast<uint32_t>(rollup_nullifiers.added.size()));
+        for (const auto& [rid, nul] : rollup_nullifiers.added) {
+            append_id(out, rid);
+            append_u64(out, nul);
+        }
+        append_u32(out, static_cast<uint32_t>(rollup_nullifiers.removed.size()));
+        for (const auto& [rid, nul] : rollup_nullifiers.removed) {
+            append_id(out, rid);
+            append_u64(out, nul);
+        }
+    }
     return out;
 }
 
@@ -540,6 +558,20 @@ BlockUndo BlockUndo::from_bytes(const std::vector<uint8_t>& bytes) {
     u.shielded_roots.removed = read_u64s(r, 100000);
     u.shielded_nullifiers.added = read_u64s(r, 100000);
     u.shielded_nullifiers.removed = read_u64s(r, 100000);
+    if (!r.done()) {
+        auto na_rn = r.u32();
+        if (na_rn > 100000) throw Error("malformed undo: too many rollup nullifiers");
+        for (uint32_t i = 0; i < na_rn; ++i) {
+            Id20 rid = r.arr20();
+            u.rollup_nullifiers.added.emplace_back(rid, r.u64());
+        }
+        auto nr_rn = r.u32();
+        if (nr_rn > 100000) throw Error("malformed undo: too many rollup nullifiers");
+        for (uint32_t i = 0; i < nr_rn; ++i) {
+            Id20 rid = r.arr20();
+            u.rollup_nullifiers.removed.emplace_back(rid, r.u64());
+        }
+    }
     if (!r.done()) throw Error("malformed undo: trailing bytes");
     return u;
 }

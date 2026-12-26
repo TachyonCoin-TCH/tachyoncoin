@@ -224,7 +224,7 @@ struct PastCache {
     }
 };
 
-bool blue_candidate_ok(PastCache& cache, const Hash& candidate, const std::vector<Hash>& blues, uint32_t k) {
+bool blue_candidate_ok_legacy(PastCache& cache, const Hash& candidate, const std::vector<Hash>& blues, uint32_t k) {
     uint32_t cand_anti = 0;
     for (const auto& b : blues) {
         if (cache.anticone(candidate, b)) ++cand_anti;
@@ -238,6 +238,56 @@ bool blue_candidate_ok(PastCache& cache, const Hash& candidate, const std::vecto
             if (cache.anticone(b, o)) ++anti;
         }
         if (anti > k) return false;
+    }
+    return true;
+}
+
+bool blue_candidate_ok_full(PastCache& cache, const DagView& view, const Hash& selected_parent,
+                            const Hash& candidate, const std::vector<Hash>& mergeset_blues, uint32_t k) {
+    std::vector<Hash> blues = mergeset_blues;
+    std::set<Hash> seen_blues(blues.begin(), blues.end());
+    std::vector<Hash> cand_anticone;
+    for (const auto& b : mergeset_blues) {
+        if (cache.anticone(candidate, b)) cand_anticone.push_back(b);
+    }
+    if (cand_anticone.size() > k) return false;
+
+    Hash cursor = selected_parent;
+    std::set<Hash> visited_chain;
+    while (cursor != Hash{} && visited_chain.insert(cursor).second) {
+        bool covers_all = cache.ancestor(cursor, candidate);
+        if (covers_all) {
+            for (const auto& b : cand_anticone) {
+                if (!cache.ancestor(cursor, b)) {
+                    covers_all = false;
+                    break;
+                }
+            }
+        }
+        if (covers_all) break;
+
+        auto gd = view.ghostdag(cursor);
+        if (!gd) break;
+        for (const auto& mb : gd->mergeset_blues) {
+            if (seen_blues.insert(mb).second) {
+                blues.push_back(mb);
+                if (cache.anticone(candidate, mb)) {
+                    cand_anticone.push_back(mb);
+                    if (cand_anticone.size() > k) return false;
+                }
+            }
+        }
+        if (gd->selected_parent == Hash{}) break;
+        cursor = gd->selected_parent;
+    }
+    for (const auto& b : cand_anticone) {
+        uint32_t anti = 1;  // candidate itself
+        for (const auto& o : blues) {
+            if (o == b) continue;
+            if (cache.anticone(b, o)) {
+                if (++anti > k) return false;
+            }
+        }
     }
     return true;
 }
@@ -282,7 +332,8 @@ size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents) 
     return mergeset_blocks(view, selected, parents).size();
 }
 
-GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_in, uint32_t k) {
+GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_in, uint32_t k,
+                          bool full_blue_k_cluster) {
     auto parents = parents_in;
     if (parents.empty()) throw Error("GHOSTDAG requires at least one parent");
     if (parents.size() > kMaxDagParents) throw Error("too many DAG parents");
@@ -295,7 +346,10 @@ GhostdagData ghostdag_run(const DagView& view, const std::vector<Hash>& parents_
     auto mergeset = order_mergeset(view, mergeset_of(view, out.selected_parent, parents));
     PastCache cache(view);
     for (const auto& cand : mergeset) {
-        if (blue_candidate_ok(cache, cand, out.mergeset_blues, k)) out.mergeset_blues.push_back(cand);
+        bool ok = full_blue_k_cluster
+                      ? blue_candidate_ok_full(cache, view, out.selected_parent, cand, out.mergeset_blues, k)
+                      : blue_candidate_ok_legacy(cache, cand, out.mergeset_blues, k);
+        if (ok) out.mergeset_blues.push_back(cand);
         else out.mergeset_reds.push_back(cand);
     }
     out.blue_score = sp.blue_score + out.mergeset_blues.size();

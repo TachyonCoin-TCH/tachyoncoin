@@ -251,19 +251,113 @@ AirSpec spec_for(AirKind air) {
         case AirKind::Fibonacci:
             return {air, 32, 2, 512, 64};
         case AirKind::RollupBatch:
-            return {air, 32, 2, 512, 64};
+            return {air, 32, 4, 1024, 128};
         case AirKind::RollupWithdraw:
             return {air, 64, 23, 8192, 1024};
         case AirKind::ShieldedSpend:
-            return {air, 256, 24, 16384, 2048};
+            return {air, 256, 28, 16384, 2048};
     }
     throw Error("unknown air");
 }
 
 enum : uint32_t {
     C_S0 = 0, C_S1, C_S0SQ, C_S04, C_S06, C_S1SQ, C_S14, C_S16, C_BIT, C_OP, C_AMT, C_AUX, C_OUT0, C_OUT1,
-    C_SR, C_SO, C_SN, C_SM, C_RC0, C_RC1, C_B0, C_B1, C_B2, C_H
+    C_SR, C_SO, C_SN, C_SM, C_RC0, C_RC1, C_B0, C_B1, C_B2, C_H,
+    C_BIT0, C_BIT1, C_ACC0, C_ACC1
 };
+inline constexpr uint64_t kMaxShieldedAmount = (1ULL << 60) - 1;
+
+// Preprocessed deterministic selector polynomials pinned to exact row indices.
+// Both prover and verifier interpolate these fixed schedules over the trace domain
+// and commit to their digest in stark_vk_commitment(), making unconstrained witness
+// selector forgery (e.g. zeroing C_SR/C_SO/C_SN/C_SM) impossible.
+struct PreprocessedSchedule {
+    std::vector<uint64_t> sr, so, sn, sm, b0, b1, b2, range;
+    Hash digest{};
+};
+
+PreprocessedSchedule build_preprocessed_schedule(AirKind air) {
+    PreprocessedSchedule ps;
+    const uint32_t n = spec_for(air).trace_len;
+    std::vector<uint64_t> v_sr(n, 0), v_so(n, 0), v_sn(n, 0), v_sm(n, 0);
+    std::vector<uint64_t> v_b0(n, 0), v_b1(n, 0), v_b2(n, 0), v_range(n, 0);
+    auto mark_hash = [&](uint32_t& row) {
+        for (uint32_t r = 0; r < kRescueRounds; ++r) {
+            v_sr[row] = 1;
+            v_b0[row] = r & 1;
+            v_b1[row] = (r >> 1) & 1;
+            v_b2[row] = (r >> 2) & 1;
+            ++row;
+        }
+        v_so[row] = 1;
+        ++row;
+    };
+    if (air == AirKind::RollupWithdraw) {
+        uint32_t row = 0;
+        mark_hash(row);  // 0..8: authority
+        mark_hash(row);  // 9..17: mid
+        mark_hash(row);  // 18..26: mid2
+        mark_hash(row);  // 27..35: nullifier
+        while (row < n) {
+            v_sn[row] = 1;
+            ++row;
+        }
+    } else if (air == AirKind::ShieldedSpend) {
+        uint32_t row = 0;
+        mark_hash(row);  // 0..8: owner
+        mark_hash(row);  // 9..17: mid
+        mark_hash(row);  // 18..26: cin
+        for (uint32_t d = 0; d < kShieldedTreeDepth; ++d) {
+            v_sm[row] = 1;
+            ++row;
+            mark_hash(row);
+        }
+        mark_hash(row);  // 187..195: nmid
+        mark_hash(row);  // 196..204: nullifier
+        mark_hash(row);  // 205..213: out0 mid
+        mark_hash(row);  // 214..222: out0 commit
+        ++row;           // 223: OP_BIND0 (all selectors 0)
+        mark_hash(row);  // 224..232: out1 mid
+        mark_hash(row);  // 233..241: out1 commit
+        ++row;           // 242: OP_BIND1 (all selectors 0)
+        while (row < n) {
+            v_sn[row] = 1;
+            ++row;
+        }
+        for (uint32_t i = 0; i < 60 && i < n; ++i) v_range[i] = 1;
+    }
+    ps.sr = interpolate(v_sr);
+    ps.so = interpolate(v_so);
+    ps.sn = interpolate(v_sn);
+    ps.sm = interpolate(v_sm);
+    ps.b0 = interpolate(v_b0);
+    ps.b1 = interpolate(v_b1);
+    ps.b2 = interpolate(v_b2);
+    ps.range = interpolate(v_range);
+    std::vector<uint8_t> buf{'T', 'A', 'C', 'H', '.', 's', 't', 'a', 'r', 'k', '.', 'p', 'r', 'e', '.', 'v', '2'};
+    buf.push_back(static_cast<uint8_t>(air));
+    auto feed = [&](const std::vector<uint64_t>& v) {
+        for (uint64_t x : v) {
+            for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>(x >> (8 * i)));
+        }
+    };
+    feed(v_sr); feed(v_so); feed(v_sn); feed(v_sm); feed(v_b0); feed(v_b1); feed(v_b2); feed(v_range);
+    ps.digest = sha256(buf);
+    return ps;
+}
+
+const PreprocessedSchedule& preprocessed_for(AirKind air) {
+    if (air == AirKind::RollupWithdraw) {
+        static const PreprocessedSchedule s = build_preprocessed_schedule(AirKind::RollupWithdraw);
+        return s;
+    }
+    if (air == AirKind::ShieldedSpend) {
+        static const PreprocessedSchedule s = build_preprocessed_schedule(AirKind::ShieldedSpend);
+        return s;
+    }
+    static const PreprocessedSchedule empty{};
+    return empty;
+}
 enum : uint64_t { OP_NOP = 0, OP_ROUND = 1, OP_HASH_OUT = 2, OP_MUX = 3, OP_BIND0 = 4, OP_BIND1 = 5 };
 
 using Trace = std::vector<std::vector<uint64_t>>;
@@ -292,16 +386,24 @@ Trace build_fib_trace(uint64_t a0, uint64_t a1) {
     return t;
 }
 
-Trace build_rollup_trace(const RollupBatchWitness& w) {
+// Operator-attested deterministic batch fold: binds old_acc, da_mix, tx_count, and all 31 step
+// elements into both the primary state accumulator (col 0) and quadratic step accumulator (col 3).
+Trace build_rollup_trace(const RollupBatchWitness& w, uint64_t tx_count) {
     if (w.steps.size() != 31) throw Error("rollup witness needs 31 steps");
-    Trace t(32, std::vector<uint64_t>(2));
-    uint64_t alpha = goldilocks_add(goldilocks_reduce(w.da_mix), 7);
+    Trace t(32, std::vector<uint64_t>(4, 0));
+    uint64_t txc = goldilocks_reduce(tx_count);
+    uint64_t alpha = goldilocks_add(goldilocks_add(goldilocks_reduce(w.da_mix), 7), goldilocks_mul(txc, 17));
+    uint64_t beta = goldilocks_add(goldilocks_reduce(w.da_mix), 13);
     uint64_t acc = goldilocks_reduce(w.old_acc);
+    uint64_t sacc = acc;
     for (uint32_t i = 0; i < 32; ++i) {
         uint64_t step = i < 31 ? goldilocks_reduce(w.steps[i]) : 0;
         t[i][0] = acc;
         t[i][1] = step;
+        t[i][2] = txc;
+        t[i][3] = sacc;
         acc = goldilocks_add(goldilocks_mul(acc, alpha), step);
+        sacc = goldilocks_add(goldilocks_add(goldilocks_mul(sacc, beta), goldilocks_mul(step, step)), txc);
     }
     return t;
 }
@@ -345,26 +447,29 @@ void append_rescue_hash(Trace& t, uint32_t& row, uint64_t a, uint64_t b, uint64_
     ++row;
 }
 
-Trace build_withdraw_trace(const RollupWithdrawWitness& w) {
+Trace build_withdraw_trace(const RollupWithdrawWitness& w, uint64_t& nullifier_out) {
     Trace t(64, std::vector<uint64_t>(23, 0));
     uint32_t row = 0;
     uint64_t amt = goldilocks_reduce(w.amount);
-    append_rescue_hash(t, row, goldilocks_reduce(w.secret), 0x57495448ULL, amt, 0, 0);
+    uint64_t secret = goldilocks_reduce(w.secret);
+    uint64_t nonce = goldilocks_reduce(w.nonce);
+    append_rescue_hash(t, row, secret, 0x57495448ULL, amt, 0, 0);
     append_rescue_hash(t, row, goldilocks_reduce(w.state_acc), goldilocks_reduce(w.recipient_acc), amt, 0, 0);
     uint64_t mid = t[row - 1][C_AUX];
     append_rescue_hash(t, row, mid, amt, amt, 0, 0);
     uint64_t mid2 = t[row - 1][C_AUX];
-    append_rescue_hash(t, row, goldilocks_reduce(w.secret), mid2, amt, 0, 0);
-    uint64_t authority = rescue_hash2(goldilocks_reduce(w.secret), 0x57495448ULL);
+    append_rescue_hash(t, row, goldilocks_add(secret, nonce), mid2, amt, 0, 0);
+    nullifier_out = t[row - 1][C_AUX];
+    uint64_t authority = rescue_hash2(secret, 0x57495448ULL);
     while (row < 64) {
         fill_sbox(t[row], authority, goldilocks_reduce(w.state_acc));
         t[row][C_OP] = OP_NOP;
         t[row][C_SN] = 1;
         t[row][C_AMT] = amt;
         t[row][C_AUX] = goldilocks_reduce(w.recipient_acc);
+        t[row][C_OUT0] = nullifier_out;
         ++row;
     }
-    // Bind public inputs on the first row as well.
     t[0][C_AMT] = amt;
     return t;
 }
@@ -372,8 +477,9 @@ Trace build_withdraw_trace(const RollupWithdrawWitness& w) {
 Trace build_shielded_trace(const ShieldedSpendWitness& w, uint64_t merkle_root, uint64_t& nullifier_out,
                            uint64_t& c0_out, uint64_t& c1_out) {
     if (w.siblings.size() != kShieldedTreeDepth) throw Error("shielded path depth");
-    if (w.amount_in > (1ULL << 62) || w.amount_out0 > (1ULL << 62) || w.amount_out1 > (1ULL << 62) ||
-        w.fee > (1ULL << 62) || w.withdraw_amount > (1ULL << 62)) {
+    if (w.amount_in > kMaxShieldedAmount || w.amount_out0 > kMaxShieldedAmount ||
+        w.amount_out1 > kMaxShieldedAmount || w.fee > kMaxShieldedAmount ||
+        w.withdraw_amount > kMaxShieldedAmount) {
         throw Error("shielded amount overflow");
     }
     uint64_t ain = w.amount_in;
@@ -388,7 +494,7 @@ Trace build_shielded_trace(const ShieldedSpendWitness& w, uint64_t merkle_root, 
     c1_out = note_commitment(goldilocks_reduce(w.owner_out1), w.amount_out1, goldilocks_reduce(w.blinding_out1));
     nullifier_out = note_nullifier(sk, cin, w.leaf_index);
 
-    Trace t(256, std::vector<uint64_t>(24, 0));
+    Trace t(256, std::vector<uint64_t>(28, 0));
     uint32_t row = 0;
     append_rescue_hash(t, row, sk, 0x4f574e52ULL, ain, c0_out, c1_out);
     append_rescue_hash(t, row, owner, ain, ain, c0_out, c1_out);
@@ -467,15 +573,36 @@ Trace build_shielded_trace(const ShieldedSpendWitness& w, uint64_t merkle_root, 
         else t[i][C_H] = running;
         if (t[i][C_SO] == 1) running = t[i][C_S0];
     }
+    // 60-bit MSB-first bit-decomposition range checks for amount_out0 and amount_out1.
+    uint64_t acc0 = 0, acc1 = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        uint64_t b0 = (w.amount_out0 >> (59 - i)) & 1ULL;
+        uint64_t b1 = (w.amount_out1 >> (59 - i)) & 1ULL;
+        t[i][C_BIT0] = b0;
+        t[i][C_BIT1] = b1;
+        t[i][C_ACC0] = acc0;
+        t[i][C_ACC1] = acc1;
+        acc0 = (acc0 << 1) | b0;
+        acc1 = (acc1 << 1) | b1;
+    }
+    for (uint32_t i = 60; i < 256; ++i) {
+        t[i][C_ACC0] = w.amount_out0;
+        t[i][C_ACC1] = w.amount_out1;
+    }
+    // Bind receiver_field and domain_tag on the final row.
+    t[255][C_BIT0] = goldilocks_reduce(w.receiver_field);
+    t[255][C_BIT1] = goldilocks_reduce(w.domain_tag);
     return t;
 }
 
 std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint64_t>& cur,
-                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub);
+                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub,
+                                             uint64_t range_sel);
 
 void debug_shielded_constraints(const Trace& t, const std::vector<uint64_t>& pub) {
     for (uint32_t i = 0; i + 1 < t.size(); ++i) {
-        auto c = transition_constraints(AirKind::ShieldedSpend, t[i], t[i + 1], pub);
+        uint64_t rsel = i < 60 ? 1 : 0;
+        auto c = transition_constraints(AirKind::ShieldedSpend, t[i], t[i + 1], pub, rsel);
         for (size_t k = 0; k < c.size(); ++k) {
             if (c[k] != 0) {
                 throw Error("shielded constraint " + std::to_string(k) + " row " + std::to_string(i) + " = " +
@@ -497,7 +624,8 @@ uint64_t opcode_selector(uint64_t op, uint64_t k) {
 
 // Transition constraints, evaluated from current and next openings.
 std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint64_t>& cur,
-                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub) {
+                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub,
+                                             uint64_t range_sel) {
     std::vector<uint64_t> c;
     if (air == AirKind::Fibonacci) {
         c.push_back(goldilocks_sub(nxt[0], cur[1]));
@@ -505,8 +633,13 @@ std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint
         return c;
     }
     if (air == AirKind::RollupBatch) {
-        uint64_t alpha = goldilocks_add(pub[2], 7);
+        uint64_t alpha = goldilocks_add(goldilocks_add(pub[2], 7), goldilocks_mul(pub[3], 17));
+        uint64_t beta = goldilocks_add(pub[2], 13);
         c.push_back(goldilocks_sub(nxt[0], goldilocks_add(goldilocks_mul(cur[0], alpha), cur[1])));
+        c.push_back(goldilocks_sub(nxt[2], cur[2]));
+        uint64_t step_sq = goldilocks_mul(cur[1], cur[1]);
+        uint64_t next_sacc = goldilocks_add(goldilocks_add(goldilocks_mul(cur[3], beta), step_sq), cur[2]);
+        c.push_back(goldilocks_sub(nxt[3], next_sacc));
         return c;
     }
     c.push_back(goldilocks_sub(cur[C_S04], goldilocks_mul(cur[C_S0SQ], cur[C_S0SQ])));
@@ -573,6 +706,16 @@ std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint
         c.push_back(goldilocks_mul(goldilocks_mul(left, goldilocks_sub(1, cur[C_BIT])),
                                    goldilocks_sub(cur[C_AUX], cur[C_OUT0])));
         c.push_back(goldilocks_mul(goldilocks_mul(left, cur[C_BIT]), goldilocks_sub(cur[C_AUX], cur[C_OUT1])));
+        // 60-bit range decomposition constraints on amount_out0 and amount_out1.
+        uint64_t not_range = goldilocks_sub(1, range_sel);
+        c.push_back(goldilocks_mul(range_sel, goldilocks_mul(cur[C_BIT0], goldilocks_sub(cur[C_BIT0], 1))));
+        c.push_back(goldilocks_mul(range_sel, goldilocks_mul(cur[C_BIT1], goldilocks_sub(cur[C_BIT1], 1))));
+        uint64_t next_a0 = goldilocks_add(goldilocks_mul(2, cur[C_ACC0]), cur[C_BIT0]);
+        uint64_t next_a1 = goldilocks_add(goldilocks_mul(2, cur[C_ACC1]), cur[C_BIT1]);
+        c.push_back(goldilocks_mul(range_sel, goldilocks_sub(nxt[C_ACC0], next_a0)));
+        c.push_back(goldilocks_mul(range_sel, goldilocks_sub(nxt[C_ACC1], next_a1)));
+        c.push_back(goldilocks_mul(not_range, goldilocks_sub(nxt[C_ACC0], cur[C_ACC0])));
+        c.push_back(goldilocks_mul(not_range, goldilocks_sub(nxt[C_ACC1], cur[C_ACC1])));
     }
     return c;
 }
@@ -584,16 +727,21 @@ std::vector<uint64_t> boundary_values(AirKind air, const std::vector<uint64_t>& 
         first = {goldilocks_sub(row[0], pub[0]), goldilocks_sub(row[1], pub[1])};
         last = {goldilocks_sub(row[1], pub[2])};
     } else if (air == AirKind::RollupBatch) {
-        first = {goldilocks_sub(row[0], pub[0])};
-        last = {goldilocks_sub(row[0], pub[1])};
+        first = {goldilocks_sub(row[0], pub[0]), goldilocks_sub(row[2], pub[3]), goldilocks_sub(row[3], pub[0])};
+        last = {goldilocks_sub(row[0], pub[1]), row[1], goldilocks_sub(row[2], pub[3])};
     } else if (air == AirKind::RollupWithdraw) {
-        first = {goldilocks_sub(row[C_AMT], pub[2])};
+        first = {goldilocks_sub(row[C_AMT], pub[2]), goldilocks_sub(row[C_S1], 0x57495448ULL)};
         last = {goldilocks_sub(row[C_S0], pub[3]), goldilocks_sub(row[C_S1], pub[0]),
-                goldilocks_sub(row[C_AUX], pub[1])};
+                goldilocks_sub(row[C_AUX], pub[1]), goldilocks_sub(row[C_OUT0], pub[4])};
     } else {
-        first = {goldilocks_sub(row[C_OUT0], pub[2]), goldilocks_sub(row[C_OUT1], pub[3])};
+        first = {goldilocks_sub(row[C_OUT0], pub[2]), goldilocks_sub(row[C_OUT1], pub[3]),
+                 goldilocks_sub(row[C_S1], 0x4f574e52ULL), row[C_ACC0], row[C_ACC1]};
+        uint64_t rhs = goldilocks_add(goldilocks_add(row[C_ACC0], row[C_ACC1]), goldilocks_add(pub[4], pub[5]));
         last = {goldilocks_sub(row[C_S0], pub[0]), goldilocks_sub(row[C_S1], pub[1]),
-                goldilocks_sub(row[C_AUX], row[C_AMT])};
+                goldilocks_sub(row[C_AUX], row[C_AMT]),
+                goldilocks_sub(row[C_AMT], rhs),
+                goldilocks_sub(row[C_BIT0], pub[6]),
+                goldilocks_sub(row[C_BIT1], pub[7])};
     }
     first.insert(first.end(), last.begin(), last.end());
     return first;
@@ -601,21 +749,31 @@ std::vector<uint64_t> boundary_values(AirKind air, const std::vector<uint64_t>& 
 
 size_t first_boundary_count(AirKind air) {
     if (air == AirKind::Fibonacci) return 2;
-    if (air == AirKind::ShieldedSpend) return 2;
+    if (air == AirKind::RollupBatch) return 3;
+    if (air == AirKind::RollupWithdraw) return 2;
+    if (air == AirKind::ShieldedSpend) return 5;
     return 1;
 }
 
 uint64_t z_first(uint64_t x) { return goldilocks_sub(x, 1); }
-uint64_t z_last(uint64_t x, uint32_t n) { return goldilocks_sub(x, goldilocks_pow(root_of_unity(n), n - 1)); }
+uint64_t z_row(uint64_t x, uint32_t n, uint32_t row_idx) {
+    return goldilocks_sub(x, goldilocks_pow(root_of_unity(n), row_idx));
+}
+uint64_t z_last(uint64_t x, uint32_t n) { return z_row(x, n, n - 1); }
+uint64_t z_domain(uint64_t x, uint32_t n) { return goldilocks_sub(goldilocks_pow(x, n), 1); }
 uint64_t z_trans(uint64_t x, uint32_t n) {
     uint64_t den = z_last(x, n);
     if (den == 0) throw Error("transition zerofier vanished");
-    return goldilocks_mul(goldilocks_sub(goldilocks_pow(x, n), 1), goldilocks_inv(den));
+    return goldilocks_mul(z_domain(x, n), goldilocks_inv(den));
 }
 
 uint64_t composition_at(AirKind air, const std::vector<uint64_t>& cur, const std::vector<uint64_t>& nxt,
                         const std::vector<uint64_t>& pub, uint64_t x, uint32_t n, uint64_t alpha) {
-    auto trans = transition_constraints(air, cur, nxt, pub);
+    uint64_t range_sel = 0;
+    if (air == AirKind::ShieldedSpend) {
+        range_sel = eval_poly(preprocessed_for(air).range, x);
+    }
+    auto trans = transition_constraints(air, cur, nxt, pub, range_sel);
     auto bounds = boundary_values(air, cur, pub);
     uint64_t acc = 0, a = 1;
     uint64_t inv_t = goldilocks_inv(z_trans(x, n));
@@ -630,6 +788,45 @@ uint64_t composition_at(AirKind air, const std::vector<uint64_t>& cur, const std
         uint64_t inv = i < nf ? inv_f : inv_l;
         acc = goldilocks_add(acc, goldilocks_mul(a, goldilocks_mul(bounds[i], inv)));
         a = goldilocks_mul(a, alpha);
+    }
+    if (air == AirKind::RollupWithdraw || air == AirKind::ShieldedSpend) {
+        const auto& ps = preprocessed_for(air);
+        uint64_t inv_h = goldilocks_inv(z_domain(x, n));
+        auto pin_col = [&](uint32_t col, const std::vector<uint64_t>& poly) {
+            uint64_t diff = goldilocks_sub(cur[col], eval_poly(poly, x));
+            acc = goldilocks_add(acc, goldilocks_mul(a, goldilocks_mul(diff, inv_h)));
+            a = goldilocks_mul(a, alpha);
+        };
+        pin_col(C_SR, ps.sr);
+        pin_col(C_SO, ps.so);
+        pin_col(C_SN, ps.sn);
+        pin_col(C_SM, ps.sm);
+        pin_col(C_B0, ps.b0);
+        pin_col(C_B1, ps.b1);
+        pin_col(C_B2, ps.b2);
+
+        auto add_point = [&](uint32_t row_idx, uint64_t val) {
+            uint64_t inv_r = goldilocks_inv(z_row(x, n, row_idx));
+            acc = goldilocks_add(acc, goldilocks_mul(a, goldilocks_mul(val, inv_r)));
+            a = goldilocks_mul(a, alpha);
+        };
+        if (air == AirKind::RollupWithdraw) {
+            add_point(8, goldilocks_sub(cur[C_S0], pub[3]));          // authority output
+            add_point(9, goldilocks_sub(cur[C_S0], pub[0]));          // state_acc input
+            add_point(9, goldilocks_sub(cur[C_S1], pub[1]));          // recipient_acc input
+            add_point(17, goldilocks_sub(nxt[C_S0], cur[C_S0]));      // mid -> Hash 3
+            add_point(17, goldilocks_sub(nxt[C_S1], cur[C_AMT]));     // amount -> Hash 3
+            add_point(26, goldilocks_sub(nxt[C_S1], cur[C_S0]));      // mid2 -> Hash 4
+            add_point(35, goldilocks_sub(cur[C_S0], pub[4]));         // nullifier output
+        } else {
+            add_point(9, goldilocks_sub(cur[C_S1], cur[C_AMT]));      // amount_in -> note commitment
+            add_point(186, goldilocks_sub(cur[C_S0], pub[0]));        // Merkle root output
+            add_point(204, goldilocks_sub(cur[C_S0], pub[1]));        // nullifier output
+            add_point(205, goldilocks_sub(cur[C_S1], cur[C_ACC0]));   // amount_out0 -> out0 commit
+            add_point(222, goldilocks_sub(cur[C_S0], cur[C_OUT0]));   // out0 commit output
+            add_point(224, goldilocks_sub(cur[C_S1], cur[C_ACC1]));   // amount_out1 -> out1 commit
+            add_point(241, goldilocks_sub(cur[C_S0], cur[C_OUT1]));   // out1 commit output
+        }
     }
     return acc;
 }
@@ -743,8 +940,8 @@ ProofBody deserialize_body(const std::vector<uint8_t>& bytes) {
     b.trace_root = read_hash(p, end);
     b.comp_root = read_hash(p, end);
     b.deep_root = read_hash(p, end);
-    b.ood_cur = read_fes(p, end, 24);
-    b.ood_nxt = read_fes(p, end, 24);
+    b.ood_cur = read_fes(p, end, 32);
+    b.ood_nxt = read_fes(p, end, 32);
     b.ood_comp = get_u64(p, end);
     if (b.ood_comp >= kP) throw Error("non-canonical field element");
     uint32_t nf = get_u32(p, end);
@@ -756,8 +953,8 @@ ProofBody deserialize_body(const std::vector<uint8_t>& bytes) {
     for (uint32_t qi = 0; qi < nq; ++qi) {
         QueryOpen q;
         q.index = get_u32(p, end);
-        q.cur = read_fes(p, end, 24);
-        q.nxt = read_fes(p, end, 24);
+        q.cur = read_fes(p, end, 32);
+        q.nxt = read_fes(p, end, 32);
         q.cur_path = read_path(p, end);
         q.nxt_path = read_path(p, end);
         q.composition = get_u64(p, end);
@@ -812,7 +1009,7 @@ std::vector<uint64_t> coset_coeffs_from_evals(std::vector<uint64_t> evals, uint6
     return evals;
 }
 
-StarkProof prove_air(AirKind air, const std::vector<uint64_t>& pub, const Trace& trace) {
+StarkProof prove_air(AirKind air, const std::vector<uint64_t>& pub, const Trace& trace, bool self_verify = true) {
     AirSpec sp = spec_for(air);
     if (trace.size() != sp.trace_len || trace[0].size() != sp.n_cols) throw Error("trace shape");
     const uint64_t shift = kGen;
@@ -846,7 +1043,10 @@ StarkProof prove_air(AirKind air, const std::vector<uint64_t>& pub, const Trace&
     fs.absorb_hash(comp_tree.root());
 
     uint64_t z = fs.challenge();
-    if (goldilocks_pow(goldilocks_mul(z, goldilocks_inv(shift)), sp.lde_len) == 1) z = goldilocks_add(z, 1);
+    while (goldilocks_pow(goldilocks_mul(z, goldilocks_inv(shift)), sp.lde_len) == 1 ||
+           goldilocks_pow(z, sp.trace_len) == 1) {
+        z = goldilocks_add(z, 1);
+    }
     uint64_t z_next = goldilocks_mul(z, root_of_unity(sp.trace_len));
     std::vector<uint64_t> ood_cur(sp.n_cols), ood_nxt(sp.n_cols);
     for (uint32_t c = 0; c < sp.n_cols; ++c) {
@@ -967,8 +1167,10 @@ StarkProof prove_air(AirKind air, const std::vector<uint64_t>& pub, const Trace&
     proof.public_inputs = pub;
     proof.bytes = serialize_body(body);
     if (proof.bytes.size() > kMaxStarkProofBytes) throw Error("stark proof exceeds size limit");
-    std::string err;
-    if (!stark_verify(air, pub, proof.bytes, &err)) throw Error("internal stark verify failed: " + err);
+    if (self_verify) {
+        std::string err;
+        if (!stark_verify(air, pub, proof.bytes, &err)) throw Error("internal stark verify failed: " + err);
+    }
     return proof;
 }
 
@@ -984,6 +1186,15 @@ bool verify_air(AirKind air, const std::vector<uint64_t>& pub, const std::vector
         if (b.public_inputs != pub) return fail("stark public inputs mismatch");
         for (uint64_t v : pub)
             if (v >= kP) return fail("non-canonical public input");
+        const size_t expect_pub = air == AirKind::Fibonacci       ? 3
+                                  : air == AirKind::RollupBatch   ? 4
+                                  : air == AirKind::RollupWithdraw ? 5
+                                                                   : 8;
+        if (pub.size() != expect_pub) return fail("stark public input count mismatch");
+        if (air == AirKind::ShieldedSpend) {
+            if (pub[4] > kMaxShieldedAmount || pub[5] > kMaxShieldedAmount)
+                return fail("shielded public fee/withdraw exceeds 60-bit range");
+        }
         AirSpec sp = spec_for(air);
         if (b.ood_cur.size() != sp.n_cols || b.ood_nxt.size() != sp.n_cols) return fail("ood width");
         const uint32_t final_n = sp.lde_len / sp.degree_bound;
@@ -998,7 +1209,10 @@ bool verify_air(AirKind air, const std::vector<uint64_t>& pub, const std::vector
         fs.absorb_hash(b.comp_root);
         uint64_t z = fs.challenge();
         const uint64_t shift = kGen;
-        if (goldilocks_pow(goldilocks_mul(z, goldilocks_inv(shift)), sp.lde_len) == 1) z = goldilocks_add(z, 1);
+        while (goldilocks_pow(goldilocks_mul(z, goldilocks_inv(shift)), sp.lde_len) == 1 ||
+               goldilocks_pow(z, sp.trace_len) == 1) {
+            z = goldilocks_add(z, 1);
+        }
 
         uint64_t expect = composition_at(air, b.ood_cur, b.ood_nxt, pub, z, sp.trace_len, alpha);
         if (expect != b.ood_comp) return fail("AIR constraint / DEEP out-of-domain check failed");
@@ -1113,13 +1327,17 @@ bool is_valid_air_kind(uint8_t k) { return k >= 1 && k <= 4; }
 
 Hash stark_vk_commitment(AirKind air) {
     AirSpec sp = spec_for(air);
-    std::vector<uint8_t> b{'T', 'A', 'C', 'H', '.', 's', 't', 'a', 'r', 'k', '.', 'v', 'k', '.', 'v', '1'};
+    std::vector<uint8_t> b{'T', 'A', 'C', 'H', '.', 's', 't', 'a', 'r', 'k', '.', 'v', 'k', '.', 'v', '2'};
     b.push_back(static_cast<uint8_t>(air));
     put_u32(b, sp.trace_len);
     put_u32(b, sp.n_cols);
     put_u32(b, sp.lde_len);
     put_u32(b, sp.degree_bound);
     put_u32(b, kStarkFriQueries);
+    if (air == AirKind::RollupWithdraw || air == AirKind::ShieldedSpend) {
+        const auto& ps = preprocessed_for(air);
+        b.insert(b.end(), ps.digest.begin(), ps.digest.end());
+    }
     return sha256(b);
 }
 
@@ -1190,8 +1408,25 @@ uint64_t note_nullifier(uint64_t sk, uint64_t commitment, uint64_t leaf_index) {
     return rescue_hash2(goldilocks_reduce(sk), rescue_hash2(goldilocks_reduce(commitment), goldilocks_reduce(leaf_index)));
 }
 
-uint64_t rollup_fold_batch(uint64_t old_acc, uint64_t da_mix, const std::vector<uint64_t>& steps) {
-    uint64_t alpha = goldilocks_add(goldilocks_reduce(da_mix), 7);
+uint64_t shielded_domain_tag(std::string_view chain_id, bool is_unshield) {
+    std::vector<uint8_t> buf{'T', 'A', 'C', 'H', '.', 's', 'h', 'i', 'e', 'l', 'd', '.', 'v', '2', ':'};
+    const char* mode = is_unshield ? "unshield:" : "transfer:";
+    buf.insert(buf.end(), mode, mode + std::strlen(mode));
+    buf.insert(buf.end(), chain_id.begin(), chain_id.end());
+    return hash_to_field(sha256(buf));
+}
+
+uint64_t rollup_withdraw_nullifier(uint64_t state_acc, uint64_t recipient_acc, uint64_t amount, uint64_t secret,
+                                   uint64_t nonce) {
+    uint64_t mid = rescue_hash2(goldilocks_reduce(state_acc), goldilocks_reduce(recipient_acc));
+    uint64_t mid2 = rescue_hash2(mid, goldilocks_reduce(amount));
+    return rescue_hash2(goldilocks_add(goldilocks_reduce(secret), goldilocks_reduce(nonce)), mid2);
+}
+
+uint64_t rollup_fold_batch(uint64_t old_acc, uint64_t da_mix, const std::vector<uint64_t>& steps,
+                           uint64_t tx_count) {
+    uint64_t alpha = goldilocks_add(goldilocks_add(goldilocks_reduce(da_mix), 7),
+                                    goldilocks_mul(goldilocks_reduce(tx_count), 17));
     uint64_t acc = goldilocks_reduce(old_acc);
     for (uint64_t s : steps) acc = goldilocks_add(goldilocks_mul(acc, alpha), goldilocks_reduce(s));
     return acc;
@@ -1205,14 +1440,16 @@ std::vector<uint64_t> rollup_batch_public_inputs(uint64_t old_acc, uint64_t new_
     return {goldilocks_reduce(old_acc), goldilocks_reduce(new_acc), goldilocks_reduce(da_mix), goldilocks_reduce(tx_count)};
 }
 std::vector<uint64_t> rollup_withdraw_public_inputs(uint64_t state_acc, uint64_t recipient_acc, uint64_t amount,
-                                                    uint64_t authority) {
+                                                    uint64_t authority, uint64_t nullifier) {
     return {goldilocks_reduce(state_acc), goldilocks_reduce(recipient_acc), goldilocks_reduce(amount),
-            goldilocks_reduce(authority)};
+            goldilocks_reduce(authority), goldilocks_reduce(nullifier)};
 }
 std::vector<uint64_t> shielded_spend_public_inputs(uint64_t merkle_root, uint64_t nullifier, uint64_t commit_out0,
-                                                   uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount) {
+                                                   uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount,
+                                                   uint64_t receiver_field, uint64_t domain_tag) {
     return {goldilocks_reduce(merkle_root), goldilocks_reduce(nullifier), goldilocks_reduce(commit_out0),
-            goldilocks_reduce(commit_out1), goldilocks_reduce(fee), goldilocks_reduce(withdraw_amount)};
+            goldilocks_reduce(commit_out1), goldilocks_reduce(fee), goldilocks_reduce(withdraw_amount),
+            goldilocks_reduce(receiver_field), goldilocks_reduce(domain_tag)};
 }
 
 StarkProof stark_prove_fibonacci(const FibonacciWitness& w) {
@@ -1220,22 +1457,28 @@ StarkProof stark_prove_fibonacci(const FibonacciWitness& w) {
     return prove_air(AirKind::Fibonacci, pub, build_fib_trace(w.a0, w.a1));
 }
 StarkProof stark_prove_rollup_batch(const RollupBatchWitness& w, uint64_t tx_count) {
-    auto trace = build_rollup_trace(w);
+    auto trace = build_rollup_trace(w, tx_count);
     auto pub = rollup_batch_public_inputs(w.old_acc, trace.back()[0], w.da_mix, tx_count);
     return prove_air(AirKind::RollupBatch, pub, trace);
 }
 StarkProof stark_prove_rollup_withdraw(const RollupWithdrawWitness& w) {
-    auto trace = build_withdraw_trace(w);
+    uint64_t nullifier = 0;
+    auto trace = build_withdraw_trace(w, nullifier);
     uint64_t authority = rescue_hash2(goldilocks_reduce(w.secret), 0x57495448ULL);
-    auto pub = rollup_withdraw_public_inputs(w.state_acc, w.recipient_acc, w.amount, authority);
+    auto pub = rollup_withdraw_public_inputs(w.state_acc, w.recipient_acc, w.amount, authority, nullifier);
     return prove_air(AirKind::RollupWithdraw, pub, trace);
 }
 StarkProof stark_prove_shielded_spend(const ShieldedSpendWitness& w, uint64_t merkle_root) {
     uint64_t nul = 0, c0 = 0, c1 = 0;
     auto trace = build_shielded_trace(w, merkle_root, nul, c0, c1);
-    auto pub = shielded_spend_public_inputs(merkle_root, nul, c0, c1, w.fee, w.withdraw_amount);
+    auto pub = shielded_spend_public_inputs(merkle_root, nul, c0, c1, w.fee, w.withdraw_amount,
+                                            w.receiver_field, w.domain_tag);
     debug_shielded_constraints(trace, pub);
     return prove_air(AirKind::ShieldedSpend, pub, trace);
+}
+StarkProof testing_stark_prove_raw(AirKind air, const std::vector<uint64_t>& pub,
+                                   const std::vector<std::vector<uint64_t>>& trace) {
+    return prove_air(air, pub, trace, false);
 }
 
 bool stark_verify(AirKind air, const std::vector<uint64_t>& public_inputs, const std::vector<uint8_t>& proof,

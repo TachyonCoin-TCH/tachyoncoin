@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 import segno  # noqa: E402
 
 from nodecfg import MAINNET_ONLY_FROM_SCRIPT, find_node, rpc_url, write_leader  # noqa: E402
+import wallet  # noqa: E402
 from wallet import (  # noqa: E402
     HALVING_INTERVAL,
     INITIAL_SUBSIDY,
@@ -685,7 +686,11 @@ class Bridge:
         text = secret.strip()
         if text.startswith("{"):
             payload = json.loads(text)
-            text = str(payload.get("secret_hex") or "")
+            if wallet.is_encrypted_wallet(payload):
+                # Encrypted backup: decrypt with TACHYON_WALLET_PASSWORD.
+                text = wallet.seed_from_wallet_data(payload).hex()
+            else:
+                text = str(payload.get("secret_hex") or "")
         text = text.strip().lower()
         if len(text) != 64:
             raise ValueError("key must be 64 hex characters")
@@ -1342,10 +1347,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         # H-5: reject DNS-rebinding. The Host header must be loopback (any port).
+        # Low #28: an empty or missing Host header is rejected too.
         host = (self.headers.get("Host") or "").strip()
         name = host.rsplit(":", 1)[0] if ":" in host and not host.endswith("]") else host
         name = name.strip("[]")
-        return name in ("127.0.0.1", "localhost", "::1", "")
+        return name in ("127.0.0.1", "localhost", "::1")
 
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")

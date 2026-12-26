@@ -59,6 +59,10 @@ struct U64SetDelta {
     std::vector<uint64_t> added;
     std::vector<uint64_t> removed;
 };
+struct RollupNullifierDelta {
+    std::vector<std::pair<Id20, uint64_t>> added;
+    std::vector<std::pair<Id20, uint64_t>> removed;
+};
 
 struct BlockUndo {
     Hash block_hash{};
@@ -85,6 +89,7 @@ struct BlockUndo {
     std::vector<RollupDelta> rollups;
     U64SetDelta shielded_roots;
     U64SetDelta shielded_nullifiers;
+    RollupNullifierDelta rollup_nullifiers;
 
     std::vector<uint8_t> to_bytes() const;
     static BlockUndo from_bytes(const std::vector<uint8_t>& bytes);

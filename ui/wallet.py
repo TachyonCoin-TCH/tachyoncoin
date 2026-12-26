@@ -6,10 +6,12 @@ preimage (domain TACH.tx.v2, little-endian lengths, SHA-256, then Ed25519).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -23,6 +25,166 @@ INITIAL_SUBSIDY = 5_000_000_000
 HALVING_INTERVAL = 300_000
 ADDRESS_PREFIXES = ("ttchq1", "rtchq1", "tchq1", "ttch1", "rtch1", "tch1")
 _AMOUNT = re.compile(r"\d+(\.\d{0,8})?")
+
+# ---------------------------------------------------------------------------
+# Wallet-at-rest encryption (audit High #6).
+#
+# Encrypted wallet JSON (never contains "secret_hex"):
+#   {"encrypted": true, "version": 1, "kdf": "scrypt", "cipher": "aes-256-gcm",
+#    "kdf_params": {"n": 32768, "r": 8, "p": 1}, "salt": b64, "nonce": b64,
+#    "ciphertext": b64, "public_hex": ..., "address": ...}
+# The key is derived with hashlib.scrypt (stdlib) and the secret is sealed with
+# AES-256-GCM from the 'cryptography' package, which the miner installer already
+# installs (python3-cryptography) and which this wallet already uses for Ed25519.
+# The address and public key are bound as authenticated data, so they cannot be
+# swapped without the decryption failing.
+# ---------------------------------------------------------------------------
+
+WALLET_PASSWORD_ENV = "TACHYON_WALLET_PASSWORD"
+_SCRYPT_N = 1 << 15
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_WALLET_AAD_TAG = b"tachyoncoin-wallet-v1"
+
+
+class WalletPasswordError(ValueError):
+    """The wallet file is encrypted and the password is missing or wrong."""
+
+
+def wallet_password(password: str | None = None) -> str | None:
+    if password:
+        return password
+    env = os.environ.get(WALLET_PASSWORD_ENV, "")
+    return env if env else None
+
+
+def is_encrypted_wallet(data) -> bool:
+    return isinstance(data, dict) and bool(data.get("encrypted"))
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.b64decode(text.encode("ascii"), validate=True)
+
+
+def _derive_key(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
+    if not (1 << 14) <= n <= (1 << 20) or not 1 <= r <= 32 or not 1 <= p <= 16:
+        raise ValueError("unsupported scrypt parameters")
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32,
+                          maxmem=128 * n * r * 2 + (1 << 20))
+
+
+def _wallet_aad(address: str, public_hex: str) -> bytes:
+    return _WALLET_AAD_TAG + b"|" + address.encode("ascii") + b"|" + public_hex.encode("ascii")
+
+
+def encrypt_secret(seed: bytes, password: str, public_hex: str, address: str) -> dict:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not password:
+        raise WalletPasswordError("empty wallet password")
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    key = _derive_key(password, salt, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P)
+    ct = AESGCM(key).encrypt(nonce, seed, _wallet_aad(address, public_hex))
+    return {
+        "encrypted": True,
+        "version": 1,
+        "kdf": "scrypt",
+        "cipher": "aes-256-gcm",
+        "kdf_params": {"n": _SCRYPT_N, "r": _SCRYPT_R, "p": _SCRYPT_P},
+        "salt": _b64e(salt),
+        "nonce": _b64e(nonce),
+        "ciphertext": _b64e(ct),
+        "public_hex": public_hex,
+        "address": address,
+    }
+
+
+def decrypt_secret(data: dict, password: str | None, path=None) -> bytes:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    where = (" " + str(path)) if path else ""
+    if not password:
+        raise WalletPasswordError(
+            "wallet file" + where + " is encrypted; set " + WALLET_PASSWORD_ENV + " to open it")
+    try:
+        if data.get("kdf") != "scrypt" or data.get("cipher") != "aes-256-gcm":
+            raise ValueError("unsupported wallet encryption")
+        kp = data.get("kdf_params") or {}
+        key = _derive_key(password, _b64d(data["salt"]), int(kp.get("n", _SCRYPT_N)),
+                          int(kp.get("r", _SCRYPT_R)), int(kp.get("p", _SCRYPT_P)))
+        seed = AESGCM(key).decrypt(_b64d(data["nonce"]), _b64d(data["ciphertext"]),
+                                   _wallet_aad(str(data.get("address", "")), str(data.get("public_hex", ""))))
+    except InvalidTag:
+        raise WalletPasswordError("wrong wallet password or damaged encrypted wallet file" + where) from None
+    except WalletPasswordError:
+        raise
+    except Exception:
+        raise ValueError("encrypted wallet file" + where + " is damaged or incomplete") from None
+    if len(seed) != 32:
+        raise ValueError("encrypted wallet file" + where + " is damaged or incomplete")
+    return seed
+
+
+def seed_from_wallet_data(data, password: str | None = None, path=None) -> bytes:
+    """Return the 32-byte secret from a plaintext (legacy) or encrypted wallet dict."""
+    if not isinstance(data, dict):
+        raise ValueError("wallet file is damaged or incomplete")
+    if is_encrypted_wallet(data):
+        return decrypt_secret(data, wallet_password(password), path)
+    return bytes.fromhex(data["secret_hex"])
+
+
+def wallet_payload(seed: bytes, public_hex: str, address: str, password: str | None = None,
+                   keep_encrypted: bool = False, path=None) -> dict:
+    """Build the JSON dict to write. Encrypted when a password is available."""
+    pw = wallet_password(password)
+    if pw:
+        return encrypt_secret(seed, pw, public_hex, address)
+    if keep_encrypted:
+        # Never silently downgrade an encrypted wallet to plaintext.
+        raise WalletPasswordError(
+            "wallet file" + ((" " + str(path)) if path else "") + " is encrypted; set "
+            + WALLET_PASSWORD_ENV + " before saving it again (refusing to write it unencrypted)")
+    print(
+        "WARNING: wallet key" + ((" " + str(path)) if path else "") + " is saved UNENCRYPTED (protected only by "
+        "file permissions 0600). Set " + WALLET_PASSWORD_ENV + " to encrypt it with a password.",
+        file=sys.stderr,
+    )
+    return {"secret_hex": seed.hex(), "public_hex": public_hex, "address": address}
+
+
+def file_is_encrypted_wallet(path: Path) -> bool:
+    try:
+        return is_encrypted_wallet(json.loads(Path(path).read_text()))
+    except (OSError, ValueError):
+        return False
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Atomically write text to path, created with mode 0600 from the very first byte (Low #24)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
 
 
 def sha256(data: bytes) -> bytes:
@@ -224,33 +386,30 @@ class Wallet:
         return cls(os.urandom(32), path)
 
     @classmethod
-    def load_or_create(cls, path: Path) -> "Wallet":
+    def load_or_create(cls, path: Path, password: str | None = None) -> "Wallet":
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             data = json.loads(path.read_text())
-            seed = bytes.fromhex(data["secret_hex"])
+            seed = seed_from_wallet_data(data, password, path)
             wallet = cls(seed, path)
             if data.get("address") != wallet.address:
                 raise ValueError("wallet file does not match its secret")
+            # Upgrade a legacy plaintext wallet to encrypted once a password is configured.
+            if wallet_password(password) and not is_encrypted_wallet(data):
+                wallet.save(password)
             return wallet
         wallet = cls.generate(path)
-        wallet.save()
+        wallet.save(password)
         return wallet
 
-    def save(self) -> None:
+    def save(self, password: str | None = None) -> None:
         if self.path is None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "secret_hex": self.seed.hex(),
-            "public_hex": self.public.hex(),
-            "address": self.address,
-        }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.path)
-        os.chmod(self.path, 0o600)
+        keep_encrypted = self.path.exists() and file_is_encrypted_wallet(self.path)
+        payload = wallet_payload(self.seed, self.public.hex(), self.address, password,
+                                 keep_encrypted=keep_encrypted, path=self.path)
+        write_private_file(self.path, json.dumps(payload, indent=2) + "\n")
 
     def sign_transfer(self, receiver_text: str, amount: int, fee: int, nonce: int, chain_id: str) -> tuple[str, str]:
         receiver = decode_address(receiver_text)

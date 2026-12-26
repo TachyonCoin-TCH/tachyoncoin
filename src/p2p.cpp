@@ -295,6 +295,7 @@ struct P2pNode::Impl {
     static constexpr int kMaxInbound = 64;
     static constexpr int kMaxOutbound = 16;
     static constexpr int kMaxPerIp = 4;
+    static constexpr size_t kMaxBlockTxnBytes = 2'000'000;
     static constexpr int kMaxPerLoopback = 16;    // several local nodes on one machine (dev / tests)
     static constexpr size_t kMaxKnown = 1024;      // address book cap (I-6)
     static constexpr size_t kMaxAddrEntries = 64;  // entries honored per addr message (I-6)
@@ -442,7 +443,7 @@ struct P2pNode::Impl {
         int64_t asked_ms = 0;
         uint64_t peer = 0;
     };
-        std::map<Hash, PendingCompact> pending_compact;
+        std::map<std::pair<uint64_t, Hash>, PendingCompact> pending_compact;
     static constexpr size_t kMaxPendingCompact = 64;
     static constexpr int64_t kPendingCompactTtlMs = 15000;
     std::deque<Hash> block_announce;
@@ -1382,7 +1383,7 @@ struct P2pNode::Impl {
                 else ++it;
             }
             while (pending_compact.size() >= kMaxPendingCompact) pending_compact.erase(pending_compact.begin());
-            pending_compact[hash] = pending;
+            pending_compact[{p->id, hash}] = pending;
         }
         send(p, "getblocktxn", req);
     }
@@ -1404,17 +1405,28 @@ struct P2pNode::Impl {
         } catch (...) {
             return;
         }
+        if (n > block.txs.size()) {
+            misbehave(p, 20, "getblocktxn count exceeds block tx count");
+            return;
+        }
         std::vector<uint8_t> out;
+        out.reserve(std::min<size_t>(kMaxBlockTxnBytes, 36 + static_cast<size_t>(n) * 256));
         out.insert(out.end(), hash.begin(), hash.end());
         append_u32(out, n);
+        uint32_t prev_idx = 0;
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t idx = read_u32(payload.data() + 36 + i * 4);
-            if (idx >= block.txs.size()) {
-                misbehave(p, 20, "getblocktxn index");
+            if (idx >= block.txs.size() || (i > 0 && idx <= prev_idx)) {
+                misbehave(p, 20, "getblocktxn index invalid or duplicate");
+                return;
+            }
+            prev_idx = idx;
+            auto tx = block.txs[idx].to_bytes();
+            if (out.size() + 8 + tx.size() > kMaxBlockTxnBytes) {
+                misbehave(p, 20, "getblocktxn response exceeds 2MB cap");
                 return;
             }
             append_u32(out, idx);
-            auto tx = block.txs[idx].to_bytes();
             append_u32(out, static_cast<uint32_t>(tx.size()));
             out.insert(out.end(), tx.begin(), tx.end());
         }
@@ -1428,7 +1440,7 @@ struct P2pNode::Impl {
         PendingCompact pending;
         {
             std::lock_guard lock(rmu);
-            auto it = pending_compact.find(hash);
+            auto it = pending_compact.find({p->id, hash});
             if (it == pending_compact.end()) return;
             pending = std::move(it->second);
             pending_compact.erase(it);
@@ -1823,6 +1835,18 @@ struct P2pNode::Impl {
                     if (a.configured && usable(id, a)) to_dial.push_back(a.ep);
                 int want = static_cast<int>(cfg.target_outbound) - outbound.load() - static_cast<int>(to_dial.size());
                 if (want > 0) {
+                    // Enforce /16 subnet diversity cap on non-configured outbound peers.
+                    std::map<uint16_t, int> slash16_counts;
+                    auto count_ip = [&](const std::string& ip) {
+                        auto v = ipv4_of(ip);
+                        if (!v) return;
+                        if ((*v >> 24) == 127) return;  // loopback exempt for local testing
+                        ++slash16_counts[static_cast<uint16_t>(*v >> 16)];
+                    };
+                    for (const auto& [id, q] : peers)
+                        if (!q->inbound) count_ip(q->ip);
+                    for (const auto& ep : to_dial) count_ip(ep.host);
+
                     std::vector<const Addr*> cands;
                     for (const auto& [id, a] : addrs)
                         if (!a.configured && usable(id, a)) cands.push_back(&a);
@@ -1831,7 +1855,25 @@ struct P2pNode::Impl {
                         if (x->fails != y->fails) return x->fails < y->fails;
                         return x->last_success > y->last_success;
                     });
-                    for (size_t i = 0; i < cands.size() && want > 0; ++i, --want) to_dial.push_back(cands[i]->ep);
+                    // Two passes: pass 0 prefers brand-new /16 subnets (count == 0);
+                    // pass 1 fills remaining slots up to kMaxOutboundPerSlash16.
+                    std::vector<bool> picked(cands.size(), false);
+                    for (int pass = 0; pass < 2 && want > 0; ++pass) {
+                        for (size_t i = 0; i < cands.size() && want > 0; ++i) {
+                            if (picked[i]) continue;
+                            auto v = ipv4_of(cands[i]->ep.host);
+                            if (v && (*v >> 24) != 127) {
+                                uint16_t s16 = static_cast<uint16_t>(*v >> 16);
+                                int cur = slash16_counts[s16];
+                                if (pass == 0 && cur > 0) continue;
+                                if (cur >= kMaxOutboundPerSlash16) continue;
+                                ++slash16_counts[s16];
+                            }
+                            picked[i] = true;
+                            to_dial.push_back(cands[i]->ep);
+                            --want;
+                        }
+                    }
                 }
                 // Forget gossip that never worked.
                 for (auto it = addrs.begin(); it != addrs.end();) {
@@ -2194,5 +2236,34 @@ void P2pNode::stop() {
 }
 
 std::string P2pNode::bound() const { return impl_ ? impl_->bound : std::string(); }
+
+std::vector<std::string> select_diverse_outbound_ips(const std::vector<std::string>& existing_outbound_ips,
+                                                     const std::vector<std::string>& candidate_ips,
+                                                     size_t max_select, int max_per_slash16) {
+    std::map<uint16_t, int> slash16_counts;
+    for (const auto& ip : existing_outbound_ips) {
+        auto v = ipv4_of(ip);
+        if (!v || (*v >> 24) == 127) continue;
+        ++slash16_counts[static_cast<uint16_t>(*v >> 16)];
+    }
+    std::vector<std::string> chosen;
+    std::vector<bool> picked(candidate_ips.size(), false);
+    for (int pass = 0; pass < 2 && chosen.size() < max_select; ++pass) {
+        for (size_t i = 0; i < candidate_ips.size() && chosen.size() < max_select; ++i) {
+            if (picked[i]) continue;
+            auto v = ipv4_of(candidate_ips[i]);
+            if (v && (*v >> 24) != 127) {
+                uint16_t s16 = static_cast<uint16_t>(*v >> 16);
+                int cur = slash16_counts[s16];
+                if (pass == 0 && cur > 0) continue;
+                if (cur >= max_per_slash16) continue;
+                ++slash16_counts[s16];
+            }
+            picked[i] = true;
+            chosen.push_back(candidate_ips[i]);
+        }
+    }
+    return chosen;
+}
 
 }  // namespace tachyoncoin

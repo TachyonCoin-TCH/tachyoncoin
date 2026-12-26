@@ -259,6 +259,7 @@ public:
     std::map<std::pair<Pubkey, uint64_t>, std::set<Hash>> nonce_slots;
     std::deque<std::pair<Pubkey, uint64_t>> slot_order;
     std::map<Hash, std::pair<Pubkey, uint64_t>> conflicted;
+    static constexpr size_t kMaxConflictTxs = 10000;
     std::map<Hash, Transaction> conflict_txs;  // signed competing txs we did not admit (served to peers once)
     Hash last_pruned_tip{};
     uint64_t last_prune_ms = 0;
@@ -1405,6 +1406,12 @@ public:
         return cfg.consensus.dag_activation_height != kDagNever && height >= cfg.consensus.dag_activation_height;
     }
 
+    bool security_v2_active(uint64_t height) const {
+        uint64_t h = cfg.consensus.security_v2_activation_height;
+        if (cfg.network == NetworkKind::Regtest && h == 35000) h = 1;
+        return height >= h;
+    }
+
     DagView dag_view() const {
         DagView view;
         view.block = [this](const Hash& h) -> std::optional<DagBlockRef> {
@@ -1500,7 +1507,7 @@ public:
         if (parents.empty()) throw Error("block parent is not known");
         for (const auto& p : parents)
             if (!all_blocks.count(p)) throw Error("block parent is not known");
-        return ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+        return ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k, security_v2_active(block.height));
     }
 
     Hash pick_virtual_tip() const {
@@ -1556,19 +1563,21 @@ public:
                                 blue);
     }
 
-    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs) const {
-        const State& parent_state = ensure_dag_state(gd.selected_parent);
-        State st = parent_state;
-        auto seen = past_tx_hashes(gd.selected_parent);
-        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
-        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
-        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
+    // Shared helper used by execute_dag_block, accept_dag_block wave preview, produce, and
+    // getBlockTemplate so merged-block fees and coinbase accounting can never diverge.
+    void apply_mergeset_state(State& st, std::set<Hash>& seen, const GhostdagData& gd, uint64_t block_height) const {
+        const bool pq_active = block_height >= cfg.consensus.pq_activation_height;
+        const bool defi_active = block_height >= cfg.consensus.defi_activation_height;
+        const bool stark_active = block_height >= cfg.consensus.stark_activation_height;
+        const bool strict_v2 = security_v2_active(block_height);
         auto apply_merged = [&](const Hash& mh, bool blue) {
             auto it = all_blocks.find(mh);
             if (it == all_blocks.end()) throw Error("missing mergeset block");
             const Block& mb = it->second;
             uint64_t fees = 0;
+            uint64_t all_mb_fees = 0;
             for (const auto& tx : mb.txs) {
+                if (all_mb_fees <= UINT64_MAX - tx.fee) all_mb_fees += tx.fee;
                 Hash th = tx.hash();
                 if (!seen.insert(th).second) continue;
                 const uint64_t need_fee = min_fee_for(mb.height, mb.parent);
@@ -1580,7 +1589,14 @@ public:
             uint64_t score = git == ghostdag.end() ? mb.height : git->second.blue_score;
             uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, cfg.consensus.dag_activation_height,
                                                 st.tch_minted, blue);
-            // Credit only what the merged block actually claimed, clamped to the blue/red rule.
+            if (strict_v2) {
+                uint64_t max_blue_sub = dag_blue_subsidy(cfg.consensus.emission(), score,
+                                                         cfg.consensus.dag_activation_height, 0, true);
+                if (mb.coinbase > max_blue_sub + all_mb_fees)
+                    throw Error("merged block coinbase exceeds maximum possible blue subsidy + fees");
+            }
+            // A valid parallel block may become red or share txs with earlier blocks in the
+            // mergeset; clamp its credited payout to its realized subsidy + non-duplicate fees.
             uint64_t coinbase = mb.coinbase;
             if (coinbase > subsidy + fees) coinbase = subsidy + fees;
             st = apply_coinbase_subsidy(std::move(st), mb.miner, coinbase, fees, subsidy, cfg.consensus.max_supply);
@@ -1590,6 +1606,16 @@ public:
             apply_merged(b, true);
         }
         for (const auto& r : gd.mergeset_reds) apply_merged(r, false);
+    }
+
+    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs) const {
+        const State& parent_state = ensure_dag_state(gd.selected_parent);
+        State st = parent_state;
+        auto seen = past_tx_hashes(gd.selected_parent);
+        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
+        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
+        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
+        apply_mergeset_state(st, seen, gd, block.height);
 
         const uint64_t need_fee = min_fee_for(block.height, gd.selected_parent);
         uint64_t fees = 0;
@@ -2111,6 +2137,13 @@ public:
         Hash hash = block.hash();
         if (block.parent_hashes.empty()) throw Error("DAG block is missing parent_hashes");
         if (block.parent_hashes.size() > kMaxDagParents) throw Error("too many DAG parents");
+        if (security_v2_active(block.height)) {
+            for (const auto& p : block.parent_hashes) {
+                if (p == Hash{}) throw Error("DAG block contains zero parent hash");
+            }
+            if (block.parent_hashes != normalize_parents(block.parent_hashes))
+                throw Error("DAG block parent_hashes must be canonically sorted and deduplicated");
+        }
         if (block.chain_id != cfg.chain_id) throw Error("block chain id mismatch");
         auto parents = block_parents(block);
         for (const auto& p : parents)
@@ -2143,7 +2176,10 @@ public:
                 std::sort(times.begin(), times.end());
                 if (ts <= times[times.size() / 2]) throw Error("block time must be after the median of the last 11 blocks");
             }
-            if (ts > now_ms() + 7200 * 1000) throw Error("block time is more than 2 hours in the future");
+            const uint64_t max_future_ms = security_v2_active(block.height) ? 900ULL * 1000ULL : 7200ULL * 1000ULL;
+            if (ts > now_ms() + max_future_ms)
+                throw Error(security_v2_active(block.height) ? "block time is more than 15 minutes in the future"
+                                                             : "block time is more than 2 hours in the future");
             std::set<Hash> seen;
             for (const auto& tx : block.txs)
                 if (!seen.insert(tx.hash()).second) throw Error("duplicate transaction in block");
@@ -2167,32 +2203,11 @@ public:
         const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
         const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
         // Mergeset execution can change the state the waves run on; recompute waves on the
-        // post-mergeset state by executing the mergeset first without this block's coinbase.
+        // exact post-mergeset state using the shared mergeset helper.
         {
             State pre = ensure_dag_state(gd.selected_parent);
             auto seen = past_tx_hashes(gd.selected_parent);
-            auto apply_merged_preview = [&](const Hash& mh) {
-                auto it = all_blocks.find(mh);
-                if (it == all_blocks.end()) return;
-                for (const auto& tx : it->second.txs) {
-                    if (!seen.insert(tx.hash()).second) continue;
-                    try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent), parsed.federation,
-                                 pq_active, defi_active, it->second.height, stark_active);
-                }
-                uint64_t fees = 0;
-                for (const auto& tx : it->second.txs) fees += tx.fee;
-                auto git = ghostdag.find(mh);
-                bool blue = std::find(gd.mergeset_blues.begin(), gd.mergeset_blues.end(), mh) != gd.mergeset_blues.end();
-                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
-                uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), score, cfg.consensus.dag_activation_height,
-                                                    pre.tch_minted, blue);
-                uint64_t coinbase = it->second.coinbase;
-                if (coinbase > subsidy + fees) coinbase = subsidy + fees;
-                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, coinbase, fees, subsidy, cfg.consensus.max_supply);
-            };
-            for (const auto& b : gd.mergeset_blues)
-                if (b != gd.selected_parent) apply_merged_preview(b);
-            for (const auto& r : gd.mergeset_reds) apply_merged_preview(r);
+            apply_mergeset_state(pre, seen, gd, block.height);
             sched_state = std::move(pre);
         }
         auto exec = execute(sched_state, block.txs, cfg.chain_id, min_fee_for(block.height, gd.selected_parent),
@@ -2275,6 +2290,18 @@ public:
             if (!extend_selected_chain(new_path, i)) install_selected_chain(new_virtual);
             return;
         }
+        const size_t disconnect_depth = old_path.size() - i;
+        if (disconnect_depth > kMaxReorgDepth) {
+            throw Error("DAG reorg deeper than the max allowed depth");
+        }
+        uint64_t common_height = 0;
+        if (auto cit = all_blocks.find(old_path[i - 1]); cit != all_blocks.end()) common_height = cit->second.height;
+        std::vector<Transaction> disconnected;
+        for (size_t k = i; k < old_path.size(); ++k) {
+            if (auto bit = all_blocks.find(old_path[k]); bit != all_blocks.end()) {
+                for (const auto& tx : bit->second.txs) disconnected.push_back(tx);
+            }
+        }
         bool can_undo = true;
         for (size_t k = old_path.size(); k > i; --k) {
             if (!load_undo(old_path[k - 1])) {
@@ -2285,6 +2312,7 @@ public:
         if (!can_undo) {
             install_selected_chain(new_virtual);
             ++fallback_replay_reorgs_count;
+            resurrect(disconnected, common_height);
             return;
         }
         try {
@@ -2298,6 +2326,7 @@ public:
             install_selected_chain(new_virtual);
             if (state.root() != tip().state_root) throw Error("undo DAG reorg state root mismatch");
             ++undo_reorgs_count;
+            resurrect(disconnected, common_height);
         } catch (...) {
             install_selected_chain(old_virtual);
             throw;
@@ -2539,7 +2568,10 @@ public:
         if (sit->second.size() >= kMaxPerConflictSlot) return false;
         sit->second.insert(h);
         conflicted[h] = slot;
-        if (!in_mempool(h)) conflict_txs[h] = tx;
+        if (!in_mempool(h)) {
+            while (conflict_txs.size() >= kMaxConflictTxs) conflict_txs.erase(conflict_txs.begin());
+            conflict_txs[h] = tx;
+        }
         log_line("warn", "conflicting tx " + hex_encode(h).substr(0, 16) + " spends the same nonce as " + hex_encode(existing).substr(0, 16));
         return true;
     }
@@ -2727,6 +2759,7 @@ public:
                 parents.push_back(h);
             }
             if (parents.empty()) parents.push_back(parent);
+            parents = normalize_parents(std::move(parents));
             parent = selected_parent_hash(view, parents);
             height = all_blocks.at(parent).height + 1;
         }
@@ -2752,32 +2785,11 @@ public:
         uint64_t coinbase = 0;
         State mined;
         if (dag_active(height)) {
-            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k, security_v2_active(height));
             // Rebuild the template on the post-mergeset state so waves and fees match acceptance.
             State pre = ensure_dag_state(preview.selected_parent);
             auto seen = past_tx_hashes(preview.selected_parent);
-            auto preview_merge = [&](const Hash& mh, bool blue) {
-                auto it = all_blocks.find(mh);
-                if (it == all_blocks.end()) return;
-                uint64_t mfees = 0;
-                for (const auto& tx : it->second.txs) {
-                    if (!seen.insert(tx.hash()).second) continue;
-                    if (try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent),
-                                     parsed.federation, height >= cfg.consensus.pq_activation_height,
-                                     height >= cfg.consensus.defi_activation_height, it->second.height,
-                                     height >= cfg.consensus.stark_activation_height))
-                        mfees += tx.fee;
-                }
-                auto git = ghostdag.find(mh);
-                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
-                uint64_t sub = dag_blue_subsidy(emission, score, cfg.consensus.dag_activation_height, pre.tch_minted, blue);
-                uint64_t cb = it->second.coinbase;
-                if (cb > sub + mfees) cb = sub + mfees;
-                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, cb, mfees, sub, cfg.consensus.max_supply);
-            };
-            for (const auto& b : preview.mergeset_blues)
-                if (b != preview.selected_parent) preview_merge(b, true);
-            for (const auto& r : preview.mergeset_reds) preview_merge(r, false);
+            apply_mergeset_state(pre, seen, preview, height);
             prepared = prepare_block(pre, pool, cfg.chain_id, min_fee_for(height, parent), parsed.federation,
                                      cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
                                      height >= cfg.consensus.defi_activation_height, height,
@@ -2944,11 +2956,12 @@ public:
                 std::vector<Hash> trial = parents;
                 trial.push_back(h);
                 try {
-                    (void)ghostdag_run(view, trial, cfg.consensus.ghostdag_k);
+                    (void)ghostdag_run(view, trial, cfg.consensus.ghostdag_k, security_v2_active(height));
                     parents = std::move(trial);
                 } catch (...) {
                 }
             }
+            parents = normalize_parents(std::move(parents));
             parent = selected_parent_hash(view, parents);
             height = all_blocks.at(parent).height + 1;
         }
@@ -2975,31 +2988,10 @@ public:
         uint64_t coinbase = 0;
         State mined;
         if (dag_active(height)) {
-            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k);
+            GhostdagData preview = ghostdag_run(dag_view(), parents, cfg.consensus.ghostdag_k, security_v2_active(height));
             State pre = ensure_dag_state(preview.selected_parent);
             auto seen = past_tx_hashes(preview.selected_parent);
-            auto preview_merge = [&](const Hash& mh, bool blue) {
-                auto it = all_blocks.find(mh);
-                if (it == all_blocks.end()) return;
-                uint64_t mfees = 0;
-                for (const auto& tx : it->second.txs) {
-                    if (!seen.insert(tx.hash()).second) continue;
-                    if (try_apply_tx(pre, tx, cfg.chain_id, min_fee_for(it->second.height, it->second.parent),
-                                     parsed.federation, height >= cfg.consensus.pq_activation_height,
-                                     height >= cfg.consensus.defi_activation_height, it->second.height,
-                                     height >= cfg.consensus.stark_activation_height))
-                        mfees += tx.fee;
-                }
-                auto git = ghostdag.find(mh);
-                uint64_t score = git == ghostdag.end() ? it->second.height : git->second.blue_score;
-                uint64_t sub = dag_blue_subsidy(emission, score, cfg.consensus.dag_activation_height, pre.tch_minted, blue);
-                uint64_t cb = it->second.coinbase;
-                if (cb > sub + mfees) cb = sub + mfees;
-                pre = apply_coinbase_subsidy(std::move(pre), it->second.miner, cb, mfees, sub, cfg.consensus.max_supply);
-            };
-            for (const auto& b : preview.mergeset_blues)
-                if (b != preview.selected_parent) preview_merge(b, true);
-            for (const auto& r : preview.mergeset_reds) preview_merge(r, false);
+            apply_mergeset_state(pre, seen, preview, height);
             prepared = prepare_block(pre, pool, cfg.chain_id, min_fee_for(height, parent), parsed.federation,
                                      cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
                                      height >= cfg.consensus.defi_activation_height, height,
@@ -3685,6 +3677,8 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
     cfg.consensus.stark_activation_height = getu("consensus", "stark_activation_height", kStarkActivationHeight);
     cfg.consensus.dag_activation_height = getu("consensus", "dag_activation_height", kDagActivationHeight);
+    const uint64_t default_sec_v2 = cfg.network == NetworkKind::Regtest ? 1 : 35000;
+    cfg.consensus.security_v2_activation_height = getu("consensus", "security_v2_activation_height", default_sec_v2);
     cfg.consensus.ghostdag_k = static_cast<uint32_t>(getu("consensus", "ghostdag_k", kGhostdagK));
     if (cfg.consensus.ghostdag_k == 0) throw Error("consensus.ghostdag_k must be > 0");
     cfg.consensus.randomx_start_bits = static_cast<uint32_t>(getu("consensus", "randomx_start_bits", 0));
@@ -3810,7 +3804,11 @@ namespace {
 // miner UI, so only local, authorized callers can mine or use the faucet. Empty token
 // keeps the old behavior so regtest/testnet dev flows are unaffected.
 void require_admin_token(detail::Node& node, const nlohmann::json& params) {
-    if (node.cfg.rpc_token.empty()) return;
+    if (node.cfg.rpc_token.empty()) {
+        if (node.cfg.network == NetworkKind::Mainnet)
+            throw Error("admin RPC methods are disabled on mainnet until rpc_token is configured");
+        return;
+    }
     std::string given;
     if (params.is_object() && params.contains("token") && params["token"].is_string()) given = params["token"].get<std::string>();
     else if (params.is_array() && !params.empty() && params[0].is_object() && params[0].contains("token") && params[0]["token"].is_string())

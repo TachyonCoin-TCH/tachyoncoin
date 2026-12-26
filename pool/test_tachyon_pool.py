@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Targeted pool tests for stale jobs, serialized template refresh, and DAG accounting."""
+
+import argparse
+import asyncio
+import os
+import sys
+import tempfile
+import time
+import unittest
+from typing import Optional
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tachyon_pool  # noqa: E402
+
+
+MINER = "tch1" + ("a" * 40)
+PARENT_A = "aa" * 32
+PARENT_B = "bb" * 32
+TIP_A = "11" * 32
+TIP_B = "22" * 32
+SIDE_HASH = "33" * 32
+SELECTED_HASH = "44" * 32
+ORPHAN_HASH = "55" * 32
+
+
+def _template(height: int, prev_hash: str, template_id: str, tx_count: int = 0) -> dict:
+    return {
+        "template_id": template_id,
+        "height": height,
+        "prev_hash": prev_hash,
+        "bits": 0x207FFFFF,
+        "target_hex": "ff" * 32,
+        "pow_algorithm": "sha256d",
+        "randomx_seed_hex": "",
+        "header_hex": "00" * 184,
+        "nonce_offset": 180,
+        "reward_base": "5000000000",
+        "tx_count": tx_count,
+    }
+
+
+class FakePow:
+    def __init__(self, lib_path: str = ""):
+        self.lib_path = lib_path
+
+    def compute_hash(self, header: bytes, is_randomx: bool, rx_seed: Optional[bytes]) -> bytes:
+        return b"\x00" * 32
+
+    def meets_target(self, hash32: bytes, target32: bytes) -> bool:
+        return True
+
+
+class FakeRpc:
+    def __init__(self):
+        self.calls = []
+        self.templates = []
+        self.template_delay = {}
+        self.heads = {"block_hash": PARENT_A, "height": 10, "dag_active": True}
+        self.by_height = {}
+        self.ghostdag = {}
+        self.submit_result = {
+            "accepted": True,
+            "extended": True,
+            "block_hash": TIP_B,
+            "height": 11,
+            "coinbase": "5000000000",
+        }
+
+    def call(self, method: str, params: Optional[dict] = None, timeout: float = 15.0) -> dict:
+        params = dict(params or {})
+        self.calls.append((method, params))
+        if method == "tachyoncoin_getBlockTemplate":
+            if not self.templates:
+                raise RuntimeError("no template queued")
+            tpl = self.templates.pop(0)
+            delay = self.template_delay.get(tpl["template_id"], 0.0)
+            if delay:
+                time.sleep(delay)
+            return dict(tpl)
+        if method == "tachyoncoin_getChainHead":
+            return dict(self.heads)
+        if method == "tachyoncoin_submitBlock":
+            return dict(self.submit_result)
+        if method == "tachyoncoin_getBlockByHeight":
+            height = int(params["height"])
+            if height not in self.by_height:
+                raise RuntimeError("no block at height")
+            return dict(self.by_height[height])
+        if method == "tachyoncoin_getBlockGhostdag":
+            h = params.get("hash", "")
+            if h not in self.ghostdag:
+                raise RuntimeError("unknown block")
+            return dict(self.ghostdag[h])
+        raise RuntimeError(f"unexpected method {method}")
+
+    def methods(self):
+        return [m for m, _ in self.calls]
+
+
+class FakeClient:
+    def __init__(self):
+        self.authorized = True
+        self.address = MINER
+        self.worker = "rig1"
+        self.sent = []
+
+    async def send_json(self, obj: dict):
+        self.sent.append(obj)
+
+
+def _args(db_path: str) -> argparse.Namespace:
+    return argparse.Namespace(
+        rpc_url="http://127.0.0.1:9",
+        rpc_token="",
+        pool_address="",
+        pool_wallet="",
+        wallet_bin="tachyoncoin-wallet",
+        pow_lib="/unused/libtachyon_pow.so",
+        db=db_path,
+        stratum_host="127.0.0.1",
+        stratum_port=0,
+        public_stratum="pool.test:3333",
+        api_host="127.0.0.1",
+        api_port=0,
+        share_diff_mult=4.0,
+        fee_pct=1.0,
+        min_payout=1.0,
+        confirmations=1,
+        pplns_window=1000,
+        poll_interval=1.5,
+        payout_interval=10.0,
+        dry_run_payouts=True,
+        static_dir="",
+        site_assets_dir="",
+    )
+
+
+class PoolTestCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "pool.sqlite3")
+        self.pow_patch = patch.object(tachyon_pool, "PowVerifier", FakePow)
+        self.pow_patch.start()
+        self.server = tachyon_pool.TachyonPoolServer(_args(self.db))
+        self.rpc = FakeRpc()
+        self.server.rpc = self.rpc
+
+    def tearDown(self):
+        self.pow_patch.stop()
+        self.server.ledger.conn.close()
+        self.tmp.cleanup()
+
+    def _install_job(self, job_id: str, template_id: str, height: int, prev_hash: str) -> tachyon_pool.ActiveJob:
+        job = self.server._build_job_from_template(_template(height, prev_hash, template_id))
+        job.job_id = job_id
+        self.server.jobs[job_id] = job
+        self.server.job_order.append(job_id)
+        return job
+
+
+class StaleJobSubmitTests(PoolTestCase):
+    async def test_stale_job_network_share_does_not_call_submit_block(self):
+        stale = self._install_job("00000001", "tpl-old", 11, PARENT_A)
+        current = self._install_job("00000002", "tpl-new", 12, PARENT_B)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": PARENT_B, "height": 11, "dag_active": True}
+
+        accepted = await self.server._submit_network_block(stale, 7, FakeClient(), int(time.time()))
+        self.assertFalse(accepted)
+        self.assertNotIn("tachyoncoin_submitBlock", self.rpc.methods())
+
+    async def test_current_job_matching_live_tip_submits_block(self):
+        current = self._install_job("00000002", "tpl-new", 11, PARENT_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 10, "dag_active": True}
+
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
+        pending = self.server.ledger.pending_blocks()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["block_hash"], TIP_B)
+
+    async def test_current_job_with_stale_parent_does_not_submit(self):
+        current = self._install_job("00000002", "tpl-new", 11, PARENT_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": PARENT_B, "height": 11, "dag_active": True}
+        self.rpc.templates = [_template(12, PARENT_B, "tpl-refresh")]
+
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertFalse(accepted)
+        self.assertNotIn("tachyoncoin_submitBlock", self.rpc.methods())
+
+
+class RefreshSerializationTests(PoolTestCase):
+    async def test_slow_older_template_cannot_overwrite_newer_job(self):
+        old_tpl = _template(11, PARENT_A, "tpl-old")
+        new_tpl = _template(12, PARENT_B, "tpl-new")
+        self.rpc.templates = [old_tpl, new_tpl]
+        self.rpc.template_delay["tpl-old"] = 0.25
+
+        first = asyncio.create_task(self.server.refresh_template(force_broadcast=True))
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(self.server.refresh_template(force_broadcast=True))
+        await asyncio.gather(first, second)
+
+        self.assertIsNotNone(self.server.current_job)
+        self.assertEqual(self.server.current_job.template_id, "tpl-new")
+        self.assertEqual(self.server.current_job.height, 12)
+        self.assertEqual(self.server.current_job.prev_hash, PARENT_B)
+
+
+class OrphanAccountingTests(PoolTestCase):
+    async def test_merged_dag_side_block_is_not_orphaned(self):
+        self.server.ledger.record_block(10, SIDE_HASH, 5000000000, MINER, "rig1", int(time.time()) - 30)
+        self.rpc.heads = {"block_hash": TIP_B, "height": 12, "dag_active": True}
+        self.rpc.by_height[10] = {"hash": SELECTED_HASH, "height": 10}
+        self.rpc.ghostdag[SIDE_HASH] = {"hash": SIDE_HASH, "selected_parent": PARENT_A}
+
+        await self.server._run_confirmations_and_payouts(10**18)
+        counts = self.server.ledger.block_counts()
+        self.assertEqual(counts["orphaned"], 0)
+        self.assertEqual(counts["merged"], 1)
+        self.assertEqual(counts["confirmed"], 0)
+        row = self.server.ledger.conn.execute("SELECT status FROM blocks WHERE block_hash=?", (SIDE_HASH,)).fetchone()
+        self.assertEqual(row["status"], "merged")
+        self.assertIn("tachyoncoin_getBlockGhostdag", self.rpc.methods())
+
+    async def test_missing_block_is_orphaned(self):
+        self.server.ledger.record_block(10, ORPHAN_HASH, 5000000000, MINER, "rig1", int(time.time()) - 30)
+        self.rpc.heads = {"block_hash": TIP_B, "height": 12, "dag_active": True}
+        self.rpc.by_height[10] = {"hash": SELECTED_HASH, "height": 10}
+
+        await self.server._run_confirmations_and_payouts(10**18)
+        counts = self.server.ledger.block_counts()
+        self.assertEqual(counts["orphaned"], 1)
+        self.assertEqual(counts["merged"], 0)
+        row = self.server.ledger.conn.execute("SELECT status FROM blocks WHERE block_hash=?", (ORPHAN_HASH,)).fetchone()
+        self.assertEqual(row["status"], "orphaned")
+
+    async def test_selected_chain_block_is_confirmed(self):
+        self.server.ledger.record_block(10, SELECTED_HASH, 5000000000, MINER, "rig1", int(time.time()) - 30)
+        self.rpc.heads = {"block_hash": TIP_B, "height": 12, "dag_active": True}
+        self.rpc.by_height[10] = {"hash": SELECTED_HASH, "height": 10}
+
+        await self.server._run_confirmations_and_payouts(10**18)
+        counts = self.server.ledger.block_counts()
+        self.assertEqual(counts["confirmed"], 1)
+        self.assertEqual(counts["orphaned"], 0)
+        self.assertEqual(counts["merged"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

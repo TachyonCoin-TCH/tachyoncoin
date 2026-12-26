@@ -6630,3 +6630,137 @@ TEST(SecurityAudit, High4_P2pGetBlockTxnDuplicateAndOversizedRejected) {
     h.stop();
     std::filesystem::remove_all(dir);
 }
+
+namespace {
+
+nlohmann::json mine_template_submit(Handle& node, const nlohmann::json& tpl) {
+    auto header = hex_decode(tpl.at("header_hex").get<std::string>());
+    uint32_t bits = tpl.at("bits").get<uint32_t>();
+    auto nonce = mine_nonce(header.data(), header.size(), bits);
+    if (!nonce) throw Error("template mine failed");
+    return l2_call(node.rpc_url(), "tachyoncoin_submitBlock",
+                   {{"template_id", tpl.at("template_id")}, {"nonce", *nonce}});
+}
+
+std::string submit_template_error(Handle& node, const nlohmann::json& tpl) {
+    try {
+        mine_template_submit(node, tpl);
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+bool stale_template_rejected(const std::string& err) {
+    return err.find("stale block template") != std::string::npos ||
+           err.find("unknown or expired template_id") != std::string::npos;
+}
+
+Handle start_dag_leader(const std::filesystem::path& dir, const Keypair& seq, const Keypair& prover, const Keypair& faucet,
+                        const Keypair& fed, NodeConfig& cfg_out) {
+    auto text = dag_toml(dir, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()), 1);
+    cfg_out = NodeConfig::from_toml(text);
+    return start(cfg_out);
+}
+
+}  // namespace
+
+TEST(PoolMining, StaleTemplateRejectedAfterTipAdvance) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-stale-template";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    NodeConfig cfg;
+    auto leader = start_dag_leader(dir, seq, prover, faucet, fed, cfg);
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    ASSERT_GE(leader.tip().height, 2u);
+    auto tpl = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    ASSERT_EQ(tpl["prev_hash"].get<std::string>(), hex_encode(leader.tip().hash()));
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    Hash tip_after = leader.tip().hash();
+    uint64_t height_after = leader.tip().height;
+    auto err = submit_template_error(leader, tpl);
+    EXPECT_TRUE(stale_template_rejected(err)) << err;
+    EXPECT_EQ(leader.tip().hash(), tip_after);
+    EXPECT_EQ(leader.tip().height, height_after);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(PoolMining, TwoSiblingTemplatesSameHeightRejectsSecond) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-sibling-templates";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    NodeConfig cfg;
+    auto leader = start_dag_leader(dir, seq, prover, faucet, fed, cfg);
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    ASSERT_TRUE(leader.tip().height >= 1u);
+    auto first = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    auto second = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    EXPECT_EQ(first["height"], second["height"]);
+    EXPECT_EQ(first["prev_hash"], second["prev_hash"]);
+    EXPECT_NE(first["template_id"], second["template_id"]);
+
+    auto accepted = mine_template_submit(leader, first);
+    EXPECT_EQ(accepted["accepted"], true);
+    EXPECT_EQ(accepted["extended"], true);
+    Hash selected = leader.tip().hash();
+    EXPECT_EQ(hex_encode(selected), accepted["block_hash"].get<std::string>());
+    uint64_t height = leader.tip().height;
+
+    auto err = submit_template_error(leader, second);
+    EXPECT_TRUE(stale_template_rejected(err)) << err;
+    EXPECT_EQ(leader.tip().hash(), selected);
+    EXPECT_EQ(leader.tip().height, height);
+    auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_EQ(tips["count"].get<uint64_t>(), 1u);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(PoolMining, PeerDagMergeStillAcceptsSiblingAfterTemplateSubmit) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-p2p-dag-merge";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    NodeConfig cfg;
+    auto leader = start_dag_leader(dir, seq, prover, faucet, fed, cfg);
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    Block parent = leader.tip();
+    State pre = leader.state();
+    auto tpl = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    auto accepted = mine_template_submit(leader, tpl);
+    EXPECT_EQ(accepted["accepted"], true);
+    ASSERT_EQ(leader.tip().height, parent.height + 1);
+
+    Block sibling = mine_manual_dag(cfg, parent, {parent.hash()}, parent.timestamp_ms + 1000, pre, seq);
+    auto stored = leader.testing_accept(sibling);
+    EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+    auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 2u);
+    auto gd = l2_call(leader.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(sibling.hash())}});
+    EXPECT_EQ(gd["hash"], hex_encode(sibling.hash()));
+    EXPECT_EQ(gd["selected_parent"], hex_encode(parent.hash()));
+
+    auto stale = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    EXPECT_EQ(stale["prev_hash"].get<std::string>(), hex_encode(leader.tip().hash()));
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}

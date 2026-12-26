@@ -86,14 +86,11 @@ button, input, textarea, select { font: inherit; color: inherit; }
   min-height: 168px;
   margin: 8px auto 0;
   width: min(760px, 100%);
-  background:
-    radial-gradient(ellipse at 50% 42%, #8dff72 0%, #3ee043 46%, #1ea828 100%);
-  color: var(--ink);
-  text-shadow: none;
-  border: 3px solid #d9ffc4;
-  box-shadow:
-    0 0 28px rgba(80, 255, 70, 0.55),
-    inset 0 0 50px rgba(10, 80, 10, 0.18);
+  background: transparent;
+  color: var(--green);
+  text-shadow: var(--glow);
+  border: none;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -398,4 +395,29 @@ textarea { min-height: 72px; }
     animation: none;
   }
   .copied.show { opacity: 1; }
+}
+
+.panel, .panel .status-line, .panel .status-sub, .panel .panel-lead {
+  color: var(--green-hot) !important;
+  opacity: 1 !important;
+  text-shadow: 0 0 10px rgba(125, 255, 99, 0.95), 0 0 26px rgba(57, 255, 20, 0.65) !important;
+}
+
+.titlebar {
+  background: transparent !important;
+  color: #62ff3c !important;
+  text-shadow: 0 0 6px #39ff14, 0 0 16px rgba(57, 255, 20, 0.9), 0 0 36px rgba(57, 255, 20, 0.45) !important;
+  border-bottom: 1px solid rgba(57, 255, 20, 0.28) !important;
+  box-shadow: none !important;
+}
+.titlebar * {
+  color: #62ff3c !important;
+  border-color: rgba(98, 255, 60, 0.6) !important;
+  background: transparent !important;
+  text-shadow: 0 0 6px #39ff14, 0 0 16px rgba(57, 255, 20, 0.85) !important;
+}
+.panel, .panel * {
+  color: #62ff3c !important;
+  opacity: 1 !important;
+  text-shadow: 0 0 6px #39ff14, 0 0 16px rgba(57, 255, 20, 0.9), 0 0 36px rgba(57, 255, 20, 0.45) !important;
 }

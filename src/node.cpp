@@ -2254,6 +2254,7 @@ public:
             virtual_tip = new_virtual;
         }
         prune_live_memory();
+        expire_stale_templates();
         return extended;
     }
 
@@ -2359,6 +2360,7 @@ public:
         if (block.parent == tip().hash()) {
             check_and_apply(std::move(block), {}, true);
             prune_mempool(now_ms());
+            expire_stale_templates();
             return true;
         }
         if (block.parent != Hash{} && !all_blocks.count(block.parent)) throw Error("block parent is not known");
@@ -2382,8 +2384,10 @@ public:
         // Only switch to a heavier branch that also clears the minimum-chain-work floor (H-3/H-4).
         if (w > tip_work() && !(w < min_chain_work(cfg.network))) {
             reorg_to(hash);
+            expire_stale_templates();
             return true;
         }
+        expire_stale_templates();
         return false;
     }
 
@@ -2877,6 +2881,7 @@ public:
         mempool = std::move(next_pool);
         for (const auto& h : remove)
             if (!included_now.count(h)) store.delete_mempool(h);
+        expire_stale_templates();
         log_line("info", "mined block " + std::to_string(height) + " txs " + std::to_string(block.txs.size()) + mem_report());
         trim_heap_throttled();
     }
@@ -2903,9 +2908,28 @@ public:
     std::map<std::string, BlockTemplateEntry> block_templates;
     uint64_t template_seq = 0;
 
+    // Pool templates are only valid while their selected parent is still the virtual tip.
+    // P2P DAG merging uses accept_block() and is intentionally not gated here.
+    void expire_stale_templates() {
+        if (blocks.empty() || block_templates.empty()) return;
+        const Hash current = tip().hash();
+        std::deque<std::string> kept;
+        for (const auto& id : template_order) {
+            auto it = block_templates.find(id);
+            if (it == block_templates.end()) continue;
+            if (it->second.block.parent != current) {
+                block_templates.erase(it);
+                continue;
+            }
+            kept.push_back(id);
+        }
+        template_order.swap(kept);
+    }
+
     nlohmann::json build_block_template(uint64_t now, std::optional<Pubkey> miner_override) {
         // Allow both leader and follower nodes (protected by rpc_token) to serve PoW block templates.
         if (behind_connected_peers()) throw Error("mining paused: node is behind connected peers");
+        expire_stale_templates();
         uint64_t slot = cfg.slot_ms == 0 ? now : now / cfg.slot_ms;
         std::map<Hash, uint64_t> received;
         std::vector<Transaction> pool;
@@ -3075,6 +3099,7 @@ public:
                                                           std::optional<uint64_t> timestamp_ms_opt) {
         // Allow both leader and follower nodes (protected by rpc_token) to accept valid PoW block submissions.
         if (nonce_val > 0xffffffffULL) throw Error("nonce must fit in uint32");
+        expire_stale_templates();
         auto it = block_templates.find(template_id);
         if (it == block_templates.end()) throw Error("unknown or expired template_id");
         BlockTemplateEntry entry = it->second;
@@ -3087,7 +3112,10 @@ public:
                                    : header_meets(pre.data(), pre.size(), block.bits);
         if (!pow_ok) throw Error("submitted block does not meet PoW target");
 
-        if (!dag_active(block.height) && tip().hash() != block.parent) {
+        // Reject templates whose selected parent is no longer the virtual tip, including
+        // after DAG activation. A later sibling must not replace the selected block at
+        // the same height just because an old pool template was still cached.
+        if (tip().hash() != block.parent) {
             throw Error("stale block template: chain tip has advanced");
         }
         Hash bhash = block.hash();
@@ -3110,6 +3138,7 @@ public:
         for (const auto& h : entry.remove_mempool)
             if (!included_now.count(h)) store.delete_mempool(h);
 
+        expire_stale_templates();
         log_line("info", "accepted pool block " + std::to_string(block.height) + " hash " + hex_encode(bhash) +
                              " txs " + std::to_string(block.txs.size()) + mem_report());
         trim_heap_throttled();

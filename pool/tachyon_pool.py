@@ -337,6 +337,13 @@ class PoolLedger:
         )
         self.conn.commit()
 
+    def mark_block_merged(self, block_id: int, now_ts: int):
+        self.conn.execute(
+            "UPDATE blocks SET status='merged', confirmed_ts=? WHERE id=?",
+            (now_ts, block_id),
+        )
+        self.conn.commit()
+
     def payable_balances(self, min_payout_base: int) -> List[sqlite3.Row]:
         # Never start a second payout for an address that still has an unresolved
         # in-flight payout (crash/timeout); that row must be reconciled first.
@@ -550,7 +557,7 @@ class PoolLedger:
 
     def block_counts(self) -> dict:
         rows = self.conn.execute("SELECT status, COUNT(*) AS c FROM blocks GROUP BY status").fetchall()
-        out = {"pending": 0, "confirmed": 0, "orphaned": 0, "total": 0}
+        out = {"pending": 0, "confirmed": 0, "merged": 0, "orphaned": 0, "total": 0}
         for r in rows:
             out[r["status"]] = int(r["c"])
             out["total"] += int(r["c"])
@@ -610,6 +617,8 @@ class TachyonPoolServer:
         self.network_bits = 0
         self.network_algo = "randomx"
         self.stop_event = asyncio.Event()
+        self._template_lock = asyncio.Lock()
+        self._refresh_seq = 0
 
     def _build_job_from_template(self, tpl: dict) -> ActiveJob:
         self.job_seq += 1
@@ -638,48 +647,59 @@ class TachyonPoolServer:
             created_ts=time.time(),
         )
 
+    def _job_matches_live_tip(self, job: ActiveJob, tip_hash: str) -> bool:
+        return bool(tip_hash) and job.prev_hash == tip_hash
+
     async def refresh_template(self, force_broadcast: bool = False):
-        try:
-            params = {}
-            if self.args.pool_address:
-                params["miner"] = self.args.pool_address
-            tpl = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockTemplate", params)
-        except Exception as exc:
-            LOG.warning("getBlockTemplate failed: %s", exc)
-            return
+        # Serialize refreshes so a slow getBlockTemplate response cannot overwrite a newer job.
+        async with self._template_lock:
+            self._refresh_seq += 1
+            seq = self._refresh_seq
+            try:
+                params = {}
+                if self.args.pool_address:
+                    params["miner"] = self.args.pool_address
+                tpl = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockTemplate", params)
+            except Exception as exc:
+                LOG.warning("getBlockTemplate failed: %s", exc)
+                return
 
-        self.network_height = max(0, int(tpl["height"]) - 1)
-        self.network_bits = int(tpl["bits"])
-        self.network_algo = tpl["pow_algorithm"]
+            if seq != self._refresh_seq:
+                LOG.info("Dropping stale getBlockTemplate response seq=%d current=%d", seq, self._refresh_seq)
+                return
 
-        need_new = (
-            force_broadcast
-            or self.current_job is None
-            or self.current_job.height != int(tpl["height"])
-            or self.current_job.prev_hash != tpl["prev_hash"]
-            or self.current_job.tx_count != int(tpl.get("tx_count", 0))
-            or (time.time() - self.current_job.created_ts) >= 20.0
-        )
-        if not need_new:
-            return
+            self.network_height = max(0, int(tpl["height"]) - 1)
+            self.network_bits = int(tpl["bits"])
+            self.network_algo = tpl["pow_algorithm"]
 
-        job = self._build_job_from_template(tpl)
-        self.jobs[job.job_id] = job
-        self.job_order.append(job.job_id)
-        while len(self.job_order) > 32:
-            old_id = self.job_order.popleft()
-            self.jobs.pop(old_id, None)
-        self.current_job = job
+            need_new = (
+                force_broadcast
+                or self.current_job is None
+                or self.current_job.height != int(tpl["height"])
+                or self.current_job.prev_hash != tpl["prev_hash"]
+                or self.current_job.tx_count != int(tpl.get("tx_count", 0))
+                or (time.time() - self.current_job.created_ts) >= 20.0
+            )
+            if not need_new:
+                return
 
-        LOG.info(
-            "New job %s | height=%d | algo=%s | bits=0x%08x | clients=%d",
-            job.job_id,
-            job.height,
-            job.pow_algorithm,
-            job.bits,
-            len(self.clients),
-        )
-        await self.broadcast_job(job)
+            job = self._build_job_from_template(tpl)
+            self.jobs[job.job_id] = job
+            self.job_order.append(job.job_id)
+            while len(self.job_order) > 32:
+                old_id = self.job_order.popleft()
+                self.jobs.pop(old_id, None)
+            self.current_job = job
+
+            LOG.info(
+                "New job %s | height=%d | algo=%s | bits=0x%08x | clients=%d",
+                job.job_id,
+                job.height,
+                job.pow_algorithm,
+                job.bits,
+                len(self.clients),
+            )
+            await self.broadcast_job(job)
 
     def _notify_payload(self, job: ActiveJob) -> dict:
         return {
@@ -819,28 +839,7 @@ class TachyonPoolServer:
                     accepted_block = False
 
                     if is_block:
-                        try:
-                            res = await asyncio.to_thread(
-                                self.rpc.call,
-                                "tachyoncoin_submitBlock",
-                                {"template_id": job.template_id, "nonce": nonce},
-                            )
-                            if res.get("accepted"):
-                                accepted_block = True
-                                bhash = res["block_hash"]
-                                bheight = int(res["height"])
-                                reward = int(res["coinbase"])
-                                self.ledger.record_block(bheight, bhash, reward, client.address, client.worker, now_ts)
-                                LOG.info(
-                                    "BLOCK FOUND! height=%d hash=%s reward=%s TCH finder=%s.%s",
-                                    bheight,
-                                    bhash[:16],
-                                    format_tch(reward),
-                                    client.address,
-                                    client.worker,
-                                )
-                        except Exception as exc:
-                            LOG.warning("submitBlock rejected (likely stale): %s", exc)
+                        accepted_block = await self._submit_network_block(job, nonce, client, now_ts)
 
                     self.ledger.record_valid_share(
                         now_ts, client.address, client.worker, job.job_id, job.height, weight, accepted_block
@@ -863,6 +862,79 @@ class TachyonPoolServer:
             except Exception:
                 pass
             LOG.info("Stratum client disconnected: %s", peer)
+
+    async def _submit_network_block(self, job: ActiveJob, nonce: int, client: StratumClient, now_ts: int) -> bool:
+        current = self.current_job
+        if (
+            current is None
+            or job.job_id != current.job_id
+            or job.template_id != current.template_id
+            or job.prev_hash != current.prev_hash
+            or job.height != current.height
+        ):
+            LOG.info(
+                "Ignoring network-target share for stale job %s (current=%s height=%d)",
+                job.job_id,
+                current.job_id if current else "-",
+                job.height,
+            )
+            return False
+
+        try:
+            head = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getChainHead", {})
+            tip_hash = str(head.get("block_hash", ""))
+        except Exception as exc:
+            LOG.warning("getChainHead failed before submitBlock: %s", exc)
+            return False
+        if not self._job_matches_live_tip(job, tip_hash):
+            LOG.info(
+                "Ignoring network-target share for job %s: parent %s is not live tip %s",
+                job.job_id,
+                job.prev_hash[:16],
+                tip_hash[:16],
+            )
+            await self.refresh_template(force_broadcast=True)
+            return False
+
+        try:
+            res = await asyncio.to_thread(
+                self.rpc.call,
+                "tachyoncoin_submitBlock",
+                {"template_id": job.template_id, "nonce": nonce},
+            )
+        except Exception as exc:
+            LOG.warning("submitBlock rejected (likely stale): %s", exc)
+            await self.refresh_template(force_broadcast=True)
+            return False
+
+        if not res.get("accepted"):
+            LOG.warning("submitBlock did not accept job %s nonce=%s", job.job_id, nonce)
+            await self.refresh_template(force_broadcast=True)
+            return False
+
+        bhash = res["block_hash"]
+        bheight = int(res["height"])
+        reward = int(res["coinbase"])
+        self.ledger.record_block(bheight, bhash, reward, client.address, client.worker, now_ts)
+        extended = bool(res.get("extended", True))
+        if extended:
+            LOG.info(
+                "BLOCK FOUND! height=%d hash=%s reward=%s TCH finder=%s.%s",
+                bheight,
+                bhash[:16],
+                format_tch(reward),
+                client.address,
+                client.worker,
+            )
+        else:
+            LOG.info(
+                "DAG SIDE BLOCK accepted height=%d hash=%s extended=false finder=%s.%s",
+                bheight,
+                bhash[:16],
+                client.address,
+                client.worker,
+            )
+        return True
 
     async def template_poll_loop(self):
         last_tip_hash = ""
@@ -919,6 +991,24 @@ class TachyonPoolServer:
                         now_ts,
                     )
                     LOG.info("Confirmed block %d (%s) and credited PPLNS shares", blk["height"], blk["block_hash"][:16])
+                    continue
+
+                dag_member = await self._block_in_dag(str(blk["block_hash"]))
+                if dag_member:
+                    self.ledger.credit_block_pplns(
+                        int(blk["id"]),
+                        int(blk["created_ts"]),
+                        int(blk["reward_base"]),
+                        self.args.fee_pct,
+                        self.args.pplns_window,
+                        now_ts,
+                    )
+                    self.ledger.mark_block_merged(int(blk["id"]), now_ts)
+                    LOG.info(
+                        "Merged DAG side block %d (%s); credited PPLNS and not counted as orphaned",
+                        blk["height"],
+                        blk["block_hash"][:16],
+                    )
                 else:
                     self.ledger.mark_block_orphaned(int(blk["id"]), now_ts)
                     LOG.info("Orphaned block %d (%s)", blk["height"], blk["block_hash"][:16])
@@ -955,6 +1045,15 @@ class TachyonPoolServer:
                 r["id"], r["address"], format_tch(int(r["amount_base"])), r["ts"],
                 (" note=" + r["note"]) if r["note"] else "",
             )
+
+    async def _block_in_dag(self, block_hash: str) -> bool:
+        # getBlockByHash only returns the selected chain. getBlockGhostdag is an existing
+        # node RPC that succeeds for any stored DAG block, including merged side blocks.
+        try:
+            gd = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockGhostdag", {"hash": block_hash})
+        except Exception:
+            return False
+        return str(gd.get("hash", "")) == block_hash
 
     async def _network_min_fee(self) -> Optional[int]:
         try:
@@ -1052,6 +1151,7 @@ class TachyonPoolServer:
             "network_bits": f"0x{self.network_bits:08x}" if self.network_bits else "0x00000000",
             "blocks_found": bcounts["total"],
             "blocks_confirmed": bcounts["confirmed"],
+            "blocks_merged": bcounts.get("merged", 0),
             "blocks_pending": bcounts["pending"],
             "blocks_orphaned": bcounts["orphaned"],
             "fee_pct": self.args.fee_pct,

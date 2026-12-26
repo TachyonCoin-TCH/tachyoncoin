@@ -258,6 +258,29 @@ class StaleJobSubmitTests(PoolTestCase):
         self.assertTrue(accepted)
         self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
 
+    async def test_same_tip_earlier_job_submits_with_its_own_template(self):
+        earlier = self._install_job("000000fe", "tpl-earlier", 11, PARENT_A, chain_tip_hash=TIP_A)
+        current = self._install_job("0000011d", "tpl-current", 11, PARENT_A, chain_tip_hash=TIP_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": TIP_A, "height": 10, "dag_active": True}
+
+        accepted = await self.server._submit_network_block(earlier, 9, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        submit_calls = [params for method, params in self.rpc.calls if method == "tachyoncoin_submitBlock"]
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(submit_calls[0]["template_id"], "tpl-earlier")
+        self.assertEqual(submit_calls[0]["nonce"], 9)
+
+    async def test_same_tip_earlier_job_rejected_after_chain_tip_advances(self):
+        earlier = self._install_job("000000fe", "tpl-earlier", 11, PARENT_A, chain_tip_hash=TIP_A)
+        current = self._install_job("0000011d", "tpl-current", 12, PARENT_B, chain_tip_hash=TIP_B)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": TIP_B, "height": 11, "dag_active": True}
+
+        accepted = await self.server._submit_network_block(earlier, 9, FakeClient(), int(time.time()))
+        self.assertFalse(accepted)
+        self.assertNotIn("tachyoncoin_submitBlock", self.rpc.methods())
+
 
 class RefreshSerializationTests(PoolTestCase):
     async def test_slow_older_template_cannot_overwrite_newer_job(self):
@@ -275,6 +298,41 @@ class RefreshSerializationTests(PoolTestCase):
         self.assertEqual(self.server.current_job.template_id, "tpl-new")
         self.assertEqual(self.server.current_job.height, 12)
         self.assertEqual(self.server.current_job.prev_hash, PARENT_B)
+
+    async def test_unchanged_tip_does_not_rotate_job_after_20_seconds(self):
+        first = _template(11, PARENT_A, "tpl-live", chain_tip_hash=TIP_A)
+        self.rpc.templates = [first]
+        await self.server.refresh_template(force_broadcast=True)
+        self.assertIsNotNone(self.server.current_job)
+        job_id = self.server.current_job.job_id
+        template_id = self.server.current_job.template_id
+        self.server.current_job.created_ts = time.time() - 21.0
+
+        self.rpc.templates = [_template(11, PARENT_A, "tpl-live-again", chain_tip_hash=TIP_A)]
+        await self.server.refresh_template(force_broadcast=False)
+
+        self.assertEqual(self.server.current_job.job_id, job_id)
+        self.assertEqual(self.server.current_job.template_id, template_id)
+        self.assertEqual(self.server.current_job.height, 11)
+        self.assertEqual(len(self.server.jobs), 1)
+
+    async def test_heartbeat_refresh_keeps_earlier_same_tip_job_submittable(self):
+        self.rpc.templates = [_template(11, PARENT_A, "tpl-old", chain_tip_hash=TIP_A)]
+        await self.server.refresh_template(force_broadcast=True)
+        earlier = self.server.current_job
+        earlier.created_ts = time.time() - (tachyon_pool.JOB_HEARTBEAT_SEC + 1.0)
+
+        self.rpc.templates = [_template(11, PARENT_A, "tpl-fresh", chain_tip_hash=TIP_A)]
+        await self.server.refresh_template(force_broadcast=False)
+        self.assertNotEqual(self.server.current_job.job_id, earlier.job_id)
+        self.assertEqual(self.server.current_job.template_id, "tpl-fresh")
+        self.assertIn(earlier.job_id, self.server.jobs)
+
+        self.rpc.heads = {"block_hash": TIP_A, "height": 10, "dag_active": True}
+        accepted = await self.server._submit_network_block(earlier, 11, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        submit_calls = [params for method, params in self.rpc.calls if method == "tachyoncoin_submitBlock"]
+        self.assertEqual(submit_calls[-1]["template_id"], "tpl-old")
 
 
 class OrphanAccountingTests(PoolTestCase):

@@ -6708,8 +6708,10 @@ TEST(PoolMining, TwoSiblingTemplatesSameHeightRejectsSecond) {
 
     l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
     ASSERT_TRUE(leader.tip().height >= 1u);
-    auto first = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
-    auto second = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    auto first = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate",
+                         {{"miner", encode_address(faucet.public_key)}});
+    auto second = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate",
+                          {{"miner", encode_address(fed.public_key)}});
     EXPECT_EQ(first["height"], second["height"]);
     EXPECT_EQ(first["prev_hash"], second["prev_hash"]);
     EXPECT_NE(first["template_id"], second["template_id"]);
@@ -6968,5 +6970,45 @@ TEST(PoolMining, DagTemplateSurvivesBlueWorkTipDisagreement) {
     EXPECT_EQ(fx.node.tip().height, height_after);
 
     fx.node.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(PoolMining, LiveTipTemplateSurvivesRepeatedGetBlockTemplate) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-live-tip-template";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    NodeConfig cfg;
+    auto leader = start_dag_leader(dir, seq, prover, faucet, fed, cfg);
+
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 2}});
+    auto first = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    Hash tip_before = leader.tip().hash();
+    uint64_t height_before = leader.tip().height;
+
+    nlohmann::json latest = first;
+    for (int i = 0; i < 40; ++i) {
+        latest = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+        EXPECT_EQ(latest["template_id"], first["template_id"]);
+        EXPECT_EQ(latest["prev_hash"], first["prev_hash"]);
+        EXPECT_EQ(latest["chain_tip_hash"], first["chain_tip_hash"]);
+        EXPECT_EQ(latest["height"], first["height"]);
+    }
+
+    auto accepted = mine_template_submit(leader, first);
+    EXPECT_EQ(accepted["accepted"], true);
+    EXPECT_NE(leader.tip().hash(), tip_before);
+    EXPECT_EQ(leader.tip().height, height_before + 1);
+
+    auto err = submit_template_error(leader, latest);
+    EXPECT_TRUE(stale_template_rejected(err) || err.find("duplicate block") != std::string::npos) << err;
+
+    auto next = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    EXPECT_NE(next["template_id"], first["template_id"]);
+    EXPECT_EQ(next["chain_tip_hash"].get<std::string>(), hex_encode(leader.tip().hash()));
+
+    leader.stop();
     std::filesystem::remove_all(dir);
 }

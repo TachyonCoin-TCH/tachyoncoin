@@ -1530,6 +1530,58 @@ public:
         return best;
     }
 
+    // Parent selection used by getBlockTemplate. GHOSTDAG ranks parents by blue_work
+    // only, while the virtual tip ranks DAG tips by blue_work + the tip's own work.
+    // Those two orders can disagree, so a fresh template's parent is not always tip().hash().
+    struct TemplateParentChoice {
+        Hash parent{};
+        uint64_t height = 0;
+        std::vector<Hash> parents;
+    };
+
+    TemplateParentChoice choose_template_parents() const {
+        TemplateParentChoice out;
+        out.parent = tip().hash();
+        out.height = tip().height + 1;
+        if (!dag_active(out.height)) return out;
+
+        std::vector<std::pair<Hash, Hash>> ranked;
+        for (const auto& t : dag_tips) {
+            Hash w{};
+            auto git = ghostdag.find(t);
+            if (git != ghostdag.end()) w = git->second.blue_work;
+            auto bit = all_blocks.find(t);
+            if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+            ranked.push_back({w, t});
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        Hash selected = pick_virtual_tip();
+        if (!dag_tips.count(selected)) selected = ranked.empty() ? out.parent : ranked.front().second;
+        out.parents.push_back(selected);
+        auto view = dag_view();
+        for (const auto& [w, h] : ranked) {
+            (void)w;
+            if (h == selected) continue;
+            if (out.parents.size() >= kMaxDagParents) break;
+            std::vector<Hash> trial = out.parents;
+            trial.push_back(h);
+            try {
+                (void)ghostdag_run(view, trial, cfg.consensus.ghostdag_k, security_v2_active(out.height));
+                out.parents = std::move(trial);
+            } catch (...) {
+            }
+        }
+        out.parents = normalize_parents(std::move(out.parents));
+        out.parent = selected_parent_hash(view, out.parents);
+        out.height = all_blocks.at(out.parent).height + 1;
+        return out;
+    }
+
+    Hash expected_template_parent() const { return choose_template_parents().parent; }
+
     void note_tip(const Hash& hash, const std::vector<Hash>& parents) {
         for (const auto& p : parents) dag_tips.erase(p);
         dag_tips.insert(hash);
@@ -2902,22 +2954,32 @@ public:
         std::map<Hash, uint64_t> received;
         std::vector<Hash> remove_mempool;
         uint64_t created_ms = 0;
+        Hash chain_tip_hash{};
     };
     static constexpr size_t kMaxBlockTemplates = 32;
     std::deque<std::string> template_order;
     std::map<std::string, BlockTemplateEntry> block_templates;
     uint64_t template_seq = 0;
 
-    // Pool templates are only valid while their selected parent is still the virtual tip.
+    // Pool templates stay valid while the chain tip they were built on is still current
+    // and their selected parent still matches a fresh template for this DAG state.
+    // Comparing block.parent to tip().hash() is wrong after DAG activation: GHOSTDAG may
+    // select a parent whose blue_work ranking differs from pick_virtual_tip().
     // P2P DAG merging uses accept_block() and is intentionally not gated here.
+    bool template_is_stale(const BlockTemplateEntry& entry) const {
+        if (blocks.empty()) return true;
+        if (entry.chain_tip_hash != tip().hash()) return true;
+        if (entry.block.parent != expected_template_parent()) return true;
+        return false;
+    }
+
     void expire_stale_templates() {
         if (blocks.empty() || block_templates.empty()) return;
-        const Hash current = tip().hash();
         std::deque<std::string> kept;
         for (const auto& id : template_order) {
             auto it = block_templates.find(id);
             if (it == block_templates.end()) continue;
-            if (it->second.block.parent != current) {
+            if (template_is_stale(it->second)) {
                 block_templates.erase(it);
                 continue;
             }
@@ -2952,43 +3014,10 @@ public:
                 remove.push_back(hash);
             }
         }
-        Hash parent = tip().hash();
-        uint64_t height = tip().height + 1;
-        std::vector<Hash> parents;
-        if (dag_active(height)) {
-            std::vector<std::pair<Hash, Hash>> ranked;
-            for (const auto& t : dag_tips) {
-                Hash w{};
-                auto git = ghostdag.find(t);
-                if (git != ghostdag.end()) w = git->second.blue_work;
-                auto bit = all_blocks.find(t);
-                if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
-                ranked.push_back({w, t});
-            }
-            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
-            Hash selected = pick_virtual_tip();
-            if (!dag_tips.count(selected)) selected = ranked.empty() ? parent : ranked.front().second;
-            parents.push_back(selected);
-            auto view = dag_view();
-            for (const auto& [w, h] : ranked) {
-                (void)w;
-                if (h == selected) continue;
-                if (parents.size() >= kMaxDagParents) break;
-                std::vector<Hash> trial = parents;
-                trial.push_back(h);
-                try {
-                    (void)ghostdag_run(view, trial, cfg.consensus.ghostdag_k, security_v2_active(height));
-                    parents = std::move(trial);
-                } catch (...) {
-                }
-            }
-            parents = normalize_parents(std::move(parents));
-            parent = selected_parent_hash(view, parents);
-            height = all_blocks.at(parent).height + 1;
-        }
+        auto chosen = choose_template_parents();
+        Hash parent = chosen.parent;
+        uint64_t height = chosen.height;
+        std::vector<Hash> parents = std::move(chosen.parents);
         std::vector<Hash> tx_hashes;
         uint64_t fees = 0;
         for (const auto& tx : prepared.txs) {
@@ -3063,6 +3092,7 @@ public:
         entry.received = std::move(received);
         entry.remove_mempool = std::move(remove);
         entry.created_ms = now;
+        entry.chain_tip_hash = tip().hash();
         block_templates[template_id] = std::move(entry);
         template_order.push_back(template_id);
         while (template_order.size() > kMaxBlockTemplates) {
@@ -3077,6 +3107,8 @@ public:
             {"template_id", template_id},
             {"height", block.height},
             {"prev_hash", hex_encode(block.parent)},
+            {"chain_tip_hash", hex_encode(tip().hash())},
+            {"tip_hash", hex_encode(tip().hash())},
             {"bits", block.bits},
             {"bits_hex", std::string(bits_hex_buf)},
             {"target_hex", hex_encode(target)},
@@ -3112,10 +3144,12 @@ public:
                                    : header_meets(pre.data(), pre.size(), block.bits);
         if (!pow_ok) throw Error("submitted block does not meet PoW target");
 
-        // Reject templates whose selected parent is no longer the virtual tip, including
-        // after DAG activation. A later sibling must not replace the selected block at
-        // the same height just because an old pool template was still cached.
-        if (tip().hash() != block.parent) {
+        // Reject templates whose chain tip has advanced, or whose selected parent is no
+        // longer what a fresh template would choose. Do not require parent == tip().hash():
+        // after DAG activation those hashes can differ while the tip is unchanged.
+        // A later sibling must not replace the selected block at the same height just
+        // because an old pool template was still cached.
+        if (template_is_stale(entry)) {
             throw Error("stale block template: chain tip has advanced");
         }
         Hash bhash = block.hash();

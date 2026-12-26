@@ -3344,7 +3344,8 @@ std::string dag_toml(const std::filesystem::path& dir, const Keypair& seq, const
 }
 
 Block mine_manual_dag(const NodeConfig& cfg, const Block& selected, const std::vector<Hash>& parents, uint64_t ts,
-                      const State& pre, const Keypair& seq, const std::vector<Transaction>& txs = {}) {
+                      const State& pre, const Keypair& seq, const std::vector<Transaction>& txs = {},
+                      uint32_t bits_override = 0) {
     Block b;
     b.chain_id = cfg.chain_id;
     b.height = selected.height + 1;
@@ -3354,7 +3355,7 @@ Block mine_manual_dag(const NodeConfig& cfg, const Block& selected, const std::v
     b.timestamp_ms = ts;
     b.miner = seq.public_key;
     b.txs = txs;
-    b.bits = cfg.consensus.pow_limit_bits;
+    b.bits = bits_override ? bits_override : cfg.consensus.pow_limit_bits;
     std::vector<Hash> hs;
     uint64_t fees = 0;
     for (const auto& tx : txs) {
@@ -6762,5 +6763,210 @@ TEST(PoolMining, PeerDagMergeStillAcceptsSiblingAfterTemplateSubmit) {
     EXPECT_EQ(stale["prev_hash"].get<std::string>(), hex_encode(leader.tip().hash()));
 
     leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+std::string dag_daa_toml(const std::filesystem::path& dir, const Keypair& seq, const Keypair& prover, const Keypair& faucet,
+                         const Keypair& fed, const std::string& genesis_hex) {
+    return node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, genesis_hex,
+                     "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                     "dag_activation_height = 1\nghostdag_k = 18\nmine = false\n");
+}
+
+DagView maps_view(const std::map<Hash, Block>& blocks, const std::map<Hash, GhostdagData>& gd) {
+    DagView view;
+    view.block = [&blocks](const Hash& h) -> std::optional<DagBlockRef> {
+        auto it = blocks.find(h);
+        if (it == blocks.end()) return std::nullopt;
+        DagBlockRef ref;
+        ref.hash = h;
+        ref.bits = it->second.bits;
+        ref.timestamp_ms = it->second.timestamp_ms;
+        ref.height = it->second.height;
+        if (!it->second.parent_hashes.empty()) ref.parents = it->second.parent_hashes;
+        else if (it->second.parent != Hash{}) ref.parents = {it->second.parent};
+        return ref;
+    };
+    view.ghostdag = [&gd](const Hash& h) -> std::optional<GhostdagData> {
+        auto it = gd.find(h);
+        if (it == gd.end()) return std::nullopt;
+        return it->second;
+    };
+    return view;
+}
+
+uint32_t dag_child_bits(const NodeConfig& cfg, const Block& parent, const DagView& view) {
+    if (cfg.consensus.force_pow_limit) return cfg.consensus.pow_limit_bits;
+    const uint64_t height = parent.height + 1;
+    uint32_t bits = parent.bits;
+    if (height >= cfg.consensus.dag_activation_height) {
+        const uint32_t limit = cfg.consensus.pow_limit_bits;
+        if (height == cfg.consensus.dag_activation_height) return scale_bits(bits, kDagEmissionScale, 1, limit);
+        return dag_next_bits(view, parent.hash(), parent.bits, limit);
+    }
+    return bits;
+}
+
+GhostdagData ghostdag_from_rpc(Handle& node, const Hash& hash) {
+    auto raw = l2_call(node.rpc_url(), "tachyoncoin_getBlockGhostdag", {{"hash", hex_encode(hash)}});
+    GhostdagData gd;
+    gd.selected_parent = parse_hash(raw["selected_parent"].get<std::string>());
+    gd.blue_score = raw["blue_score"].get<uint64_t>();
+    gd.blue_work = parse_hash(raw["blue_work"].get<std::string>());
+    gd.is_blue = raw.value("is_blue", true);
+    return gd;
+}
+
+State dag_linear_post_state(const NodeConfig& cfg, State pre, const Block& child, uint64_t blue_score) {
+    uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), blue_score, cfg.consensus.dag_activation_height,
+                                        pre.tch_minted, true);
+    return apply_coinbase_subsidy(std::move(pre), child.miner, child.coinbase, 0, subsidy, cfg.consensus.max_supply);
+}
+
+struct DagFixture {
+    Handle node;
+    NodeConfig cfg;
+    Keypair seq;
+    std::map<Hash, Block> blocks;
+    std::map<Hash, GhostdagData> ghostdag;
+    std::map<Hash, State> post;
+};
+
+void remember_block(DagFixture& fx, const Block& block, const State& pre) {
+    fx.blocks[block.hash()] = block;
+    fx.ghostdag[block.hash()] = ghostdag_from_rpc(fx.node, block.hash());
+    fx.post[block.hash()] = dag_linear_post_state(fx.cfg, pre, block, fx.ghostdag[block.hash()].blue_score);
+}
+
+Block mine_and_accept_child(DagFixture& fx, const Block& parent, uint64_t ts) {
+    auto view = maps_view(fx.blocks, fx.ghostdag);
+    uint32_t bits = dag_child_bits(fx.cfg, parent, view);
+    Block child = mine_manual_dag(fx.cfg, parent, {parent.hash()}, ts, fx.post.at(parent.hash()), fx.seq, {}, bits);
+    auto stored = fx.node.testing_accept(child);
+    if (stored != "stored" && stored != "extended") throw Error("manual DAG accept failed: " + stored);
+    remember_block(fx, child, fx.post.at(parent.hash()));
+    return child;
+}
+
+std::vector<Hash> live_dag_tips(Handle& node) {
+    auto tips = l2_call(node.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    std::vector<Hash> out;
+    for (const auto& tip : tips["tips"]) out.push_back(parse_hash(tip["hash"].get<std::string>()));
+    return out;
+}
+
+}  // namespace
+
+TEST(PoolMining, DagTemplateSurvivesBlueWorkTipDisagreement) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-dag-tip-disagreement";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_daa_toml(dir, seq, prover, faucet, fed, "");
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    text = dag_daa_toml(dir, seq, prover, faucet, fed, hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size()));
+    cfg = NodeConfig::from_toml(text);
+
+    DagFixture fx;
+    fx.seq = seq;
+    fx.cfg = cfg;
+    fx.node = start(cfg);
+    genesis = fx.node.genesis();
+    fx.blocks[genesis.hash()] = genesis;
+    fx.post[genesis.hash()] = apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+    // Genesis is pre-DAG, so seed a synthetic GHOSTDAG record for local DAA walks.
+    GhostdagData genesis_gd;
+    genesis_gd.blue_score = 0;
+    fx.ghostdag[genesis.hash()] = genesis_gd;
+
+    Block fork = mine_and_accept_child(fx, genesis, genesis.timestamp_ms + 1000);
+    ASSERT_EQ(fx.node.tip().height, 1u);
+
+    bool found = false;
+    Hash easy_tip{};
+    Hash hard_tip{};
+    for (int easy_len = 3; easy_len <= 8 && !found; ++easy_len) {
+        for (int hard_len = 2; hard_len <= 7 && !found; ++hard_len) {
+            // Rebuild a fresh node for each candidate pair so failed attempts cannot
+            // leave extra tips behind.
+            fx.node.stop();
+            std::filesystem::remove_all(dir);
+            fx.blocks.clear();
+            fx.ghostdag.clear();
+            fx.post.clear();
+            fx.node = start(cfg);
+            genesis = fx.node.genesis();
+            fx.blocks[genesis.hash()] = genesis;
+            fx.post[genesis.hash()] =
+                apply_coinbase(State{}, genesis.miner, genesis.coinbase, 0, 0, cfg.consensus.emission());
+            fx.ghostdag[genesis.hash()] = genesis_gd;
+            fork = mine_and_accept_child(fx, genesis, genesis.timestamp_ms + 1000);
+
+            Block easy_parent = fork;
+            uint64_t easy_ts = fork.timestamp_ms;
+            for (int i = 0; i < easy_len; ++i) {
+                easy_ts += 4000;
+                easy_parent = mine_and_accept_child(fx, easy_parent, easy_ts);
+            }
+            easy_tip = easy_parent.hash();
+
+            Block hard_parent = fork;
+            uint64_t hard_ts = fork.timestamp_ms;
+            for (int i = 0; i < hard_len; ++i) {
+                hard_ts += 50;
+                hard_parent = mine_and_accept_child(fx, hard_parent, hard_ts);
+            }
+            hard_tip = hard_parent.hash();
+
+            auto tips = live_dag_tips(fx.node);
+            if (tips.size() < 2) continue;
+            auto view = maps_view(fx.blocks, fx.ghostdag);
+            Hash selected = selected_parent_hash(view, tips);
+            if (selected != fx.node.tip().hash()) {
+                found = true;
+            }
+        }
+    }
+    ASSERT_TRUE(found) << "could not construct DAG tips where selected_parent_hash != tip().hash()";
+
+    auto head = l2_call(fx.node.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    ASSERT_GE(head["dag_tips_count"].get<uint64_t>(), 2u);
+    auto tips = live_dag_tips(fx.node);
+    auto view = maps_view(fx.blocks, fx.ghostdag);
+    Hash selected = selected_parent_hash(view, tips);
+    EXPECT_NE(selected, fx.node.tip().hash());
+    EXPECT_EQ(head["block_hash"].get<std::string>(), hex_encode(fx.node.tip().hash()));
+
+    auto tpl = l2_call(fx.node.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    EXPECT_EQ(tpl["prev_hash"].get<std::string>(), hex_encode(selected));
+    EXPECT_EQ(tpl["chain_tip_hash"].get<std::string>(), hex_encode(fx.node.tip().hash()));
+    EXPECT_EQ(tpl["tip_hash"].get<std::string>(), hex_encode(fx.node.tip().hash()));
+    EXPECT_NE(tpl["prev_hash"].get<std::string>(), tpl["chain_tip_hash"].get<std::string>());
+    EXPECT_GT(tpl["height"].get<uint64_t>(), head["height"].get<uint64_t>());
+
+    // A second getBlockTemplate expires stale jobs. The fresh template must survive that.
+    auto tpl_again = l2_call(fx.node.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object());
+    EXPECT_EQ(tpl_again["prev_hash"], tpl["prev_hash"]);
+    EXPECT_EQ(tpl_again["chain_tip_hash"], tpl["chain_tip_hash"]);
+
+    Hash tip_before = fx.node.tip().hash();
+    auto accepted = mine_template_submit(fx.node, tpl);
+    EXPECT_EQ(accepted["accepted"], true);
+    EXPECT_NE(fx.node.tip().hash(), tip_before);
+
+    auto stale = tpl_again;
+    Hash tip_after = fx.node.tip().hash();
+    uint64_t height_after = fx.node.tip().height;
+    auto err = submit_template_error(fx.node, stale);
+    EXPECT_TRUE(stale_template_rejected(err)) << err;
+    EXPECT_EQ(fx.node.tip().hash(), tip_after);
+    EXPECT_EQ(fx.node.tip().height, height_after);
+
+    fx.node.stop();
     std::filesystem::remove_all(dir);
 }

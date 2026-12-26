@@ -25,8 +25,14 @@ SELECTED_HASH = "44" * 32
 ORPHAN_HASH = "55" * 32
 
 
-def _template(height: int, prev_hash: str, template_id: str, tx_count: int = 0) -> dict:
-    return {
+def _template(
+    height: int,
+    prev_hash: str,
+    template_id: str,
+    tx_count: int = 0,
+    chain_tip_hash: Optional[str] = None,
+) -> dict:
+    tpl = {
         "template_id": template_id,
         "height": height,
         "prev_hash": prev_hash,
@@ -39,6 +45,10 @@ def _template(height: int, prev_hash: str, template_id: str, tx_count: int = 0) 
         "reward_base": "5000000000",
         "tx_count": tx_count,
     }
+    if chain_tip_hash is not None:
+        tpl["chain_tip_hash"] = chain_tip_hash
+        tpl["tip_hash"] = chain_tip_hash
+    return tpl
 
 
 class FakePow:
@@ -152,8 +162,17 @@ class PoolTestCase(unittest.IsolatedAsyncioTestCase):
         self.server.ledger.conn.close()
         self.tmp.cleanup()
 
-    def _install_job(self, job_id: str, template_id: str, height: int, prev_hash: str) -> tachyon_pool.ActiveJob:
-        job = self.server._build_job_from_template(_template(height, prev_hash, template_id))
+    def _install_job(
+        self,
+        job_id: str,
+        template_id: str,
+        height: int,
+        prev_hash: str,
+        chain_tip_hash: Optional[str] = None,
+    ) -> tachyon_pool.ActiveJob:
+        job = self.server._build_job_from_template(
+            _template(height, prev_hash, template_id, chain_tip_hash=chain_tip_hash)
+        )
         job.job_id = job_id
         self.server.jobs[job_id] = job
         self.server.job_order.append(job_id)
@@ -192,6 +211,52 @@ class StaleJobSubmitTests(PoolTestCase):
         accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
         self.assertFalse(accepted)
         self.assertNotIn("tachyoncoin_submitBlock", self.rpc.methods())
+
+    async def test_dag_job_submits_when_prev_hash_differs_from_chain_tip(self):
+        current = self._install_job("00000002", "tpl-dag", 11, PARENT_A, chain_tip_hash=TIP_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": TIP_A, "height": 10, "dag_active": True}
+
+        self.assertNotEqual(current.prev_hash, current.chain_tip_hash)
+        self.assertEqual(self.rpc.heads["block_hash"], current.chain_tip_hash)
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
+        pending = self.server.ledger.pending_blocks()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["block_hash"], TIP_B)
+
+    async def test_dag_job_submits_when_template_height_is_ahead_of_virtual_tip(self):
+        # Selected parent can be taller than the virtual tip, so the template height is
+        # not always getChainHead.height + 1.
+        current = self._install_job("00000002", "tpl-dag-tall", 13, PARENT_A, chain_tip_hash=TIP_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": TIP_A, "height": 10, "dag_active": True}
+
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
+
+    async def test_dag_job_rejects_after_chain_tip_advances(self):
+        current = self._install_job("00000002", "tpl-dag", 11, PARENT_A, chain_tip_hash=TIP_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": TIP_B, "height": 11, "dag_active": True}
+        self.rpc.templates = [_template(12, PARENT_B, "tpl-refresh", chain_tip_hash=TIP_B)]
+
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertFalse(accepted)
+        self.assertNotIn("tachyoncoin_submitBlock", self.rpc.methods())
+        self.assertEqual(self.rpc.methods().count("tachyoncoin_getBlockTemplate"), 1)
+
+    async def test_older_node_without_chain_tip_hash_falls_back_to_prev_hash(self):
+        current = self._install_job("00000002", "tpl-legacy", 11, PARENT_A)
+        self.server.current_job = current
+        self.assertEqual(current.chain_tip_hash, PARENT_A)
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 10, "dag_active": False}
+
+        accepted = await self.server._submit_network_block(current, 9, FakeClient(), int(time.time()))
+        self.assertTrue(accepted)
+        self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
 
 
 class RefreshSerializationTests(PoolTestCase):

@@ -570,6 +570,7 @@ class ActiveJob:
     template_id: str
     height: int
     prev_hash: str
+    chain_tip_hash: str
     bits: int
     pow_algorithm: str
     rx_seed_hex: str
@@ -629,11 +630,14 @@ class TachyonPoolServer:
         share_target = clamp_target(share_int)
         rx_hex = tpl.get("randomx_seed_hex", "") or ""
         rx_bytes = bytes.fromhex(rx_hex) if len(rx_hex) == 64 else None
+        prev_hash = str(tpl["prev_hash"])
+        chain_tip_hash = str(tpl.get("chain_tip_hash") or tpl.get("tip_hash") or prev_hash)
         return ActiveJob(
             job_id=job_id,
             template_id=tpl["template_id"],
             height=int(tpl["height"]),
-            prev_hash=tpl["prev_hash"],
+            prev_hash=prev_hash,
+            chain_tip_hash=chain_tip_hash,
             bits=int(tpl["bits"]),
             pow_algorithm=tpl["pow_algorithm"],
             rx_seed_hex=rx_hex,
@@ -647,8 +651,23 @@ class TachyonPoolServer:
             created_ts=time.time(),
         )
 
-    def _job_matches_live_tip(self, job: ActiveJob, tip_hash: str) -> bool:
-        return bool(tip_hash) and job.prev_hash == tip_hash
+    def _job_tip_hash(self, job: ActiveJob) -> str:
+        return job.chain_tip_hash or job.prev_hash
+
+    def _job_matches_live_tip(self, job: ActiveJob, tip_hash: str, tip_height: Optional[int] = None) -> bool:
+        if not tip_hash or self._job_tip_hash(job) != tip_hash:
+            return False
+        if tip_height is None:
+            return True
+        live_height = int(tip_height)
+        # Linear chains and older nodes extend the virtual tip, so the next block is tip+1.
+        # After DAG activation a template's selected parent can sit above the virtual tip
+        # when blue_work ranking disagrees with blue_work + own-work ranking. In that case
+        # the job is still live while the chain tip hash is unchanged and the job height
+        # remains ahead of the virtual tip.
+        if job.chain_tip_hash and job.prev_hash and job.chain_tip_hash != job.prev_hash:
+            return job.height > live_height
+        return job.height == live_height + 1
 
     async def refresh_template(self, force_broadcast: bool = False):
         # Serialize refreshes so a slow getBlockTemplate response cannot overwrite a newer job.
@@ -672,11 +691,13 @@ class TachyonPoolServer:
             self.network_bits = int(tpl["bits"])
             self.network_algo = tpl["pow_algorithm"]
 
+            tpl_tip_hash = str(tpl.get("chain_tip_hash") or tpl.get("tip_hash") or tpl["prev_hash"])
             need_new = (
                 force_broadcast
                 or self.current_job is None
                 or self.current_job.height != int(tpl["height"])
                 or self.current_job.prev_hash != tpl["prev_hash"]
+                or self._job_tip_hash(self.current_job) != tpl_tip_hash
                 or self.current_job.tx_count != int(tpl.get("tx_count", 0))
                 or (time.time() - self.current_job.created_ts) >= 20.0
             )
@@ -883,15 +904,18 @@ class TachyonPoolServer:
         try:
             head = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getChainHead", {})
             tip_hash = str(head.get("block_hash", ""))
+            tip_height = int(head.get("height", 0))
         except Exception as exc:
             LOG.warning("getChainHead failed before submitBlock: %s", exc)
             return False
-        if not self._job_matches_live_tip(job, tip_hash):
+        if not self._job_matches_live_tip(job, tip_hash, tip_height):
             LOG.info(
-                "Ignoring network-target share for job %s: parent %s is not live tip %s",
+                "Ignoring network-target share for job %s: chain tip %s/%s is not job tip %s height %d",
                 job.job_id,
-                job.prev_hash[:16],
                 tip_hash[:16],
+                tip_height,
+                self._job_tip_hash(job)[:16],
+                job.height,
             )
             await self.refresh_template(force_broadcast=True)
             return False

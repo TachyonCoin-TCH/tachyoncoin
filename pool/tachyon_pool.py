@@ -28,6 +28,9 @@ LOG = logging.getLogger("tachyon_pool")
 TCH_DECIMALS = 100_000_000
 MAX_TARGET_256 = (1 << 256) - 1
 ADDR_RE = re.compile(r"^tch1[a-z0-9]{20,90}$")
+# Refresh the template timestamp on a long heartbeat. Same-tip jobs stay valid so a
+# miner that is still hashing earlier work can submit a network-target share.
+JOB_HEARTBEAT_SEC = 300.0
 
 
 def format_tch(base: int) -> str:
@@ -692,14 +695,16 @@ class TachyonPoolServer:
             self.network_algo = tpl["pow_algorithm"]
 
             tpl_tip_hash = str(tpl.get("chain_tip_hash") or tpl.get("tip_hash") or tpl["prev_hash"])
+            job_age = 0.0 if self.current_job is None else (time.time() - self.current_job.created_ts)
             need_new = (
                 force_broadcast
                 or self.current_job is None
                 or self.current_job.height != int(tpl["height"])
                 or self.current_job.prev_hash != tpl["prev_hash"]
                 or self._job_tip_hash(self.current_job) != tpl_tip_hash
+                or self.current_job.bits != int(tpl["bits"])
                 or self.current_job.tx_count != int(tpl.get("tx_count", 0))
-                or (time.time() - self.current_job.created_ts) >= 20.0
+                or job_age >= JOB_HEARTBEAT_SEC
             )
             if not need_new:
                 return
@@ -886,17 +891,17 @@ class TachyonPoolServer:
 
     async def _submit_network_block(self, job: ActiveJob, nonce: int, client: StratumClient, now_ts: int) -> bool:
         current = self.current_job
-        if (
-            current is None
-            or job.job_id != current.job_id
-            or job.template_id != current.template_id
-            or job.prev_hash != current.prev_hash
-            or job.height != current.height
-        ):
+        # A periodic refresh may rotate job_id/template_id while the chain tip is unchanged.
+        # Keep submitting any still-cached job for that same tip; reject only when the
+        # job's height or parent no longer matches the live work (PR #20 / PR #21).
+        if job.job_id not in self.jobs:
+            LOG.info("Ignoring network-target share for unknown job %s height=%d", job.job_id, job.height)
+            return False
+        if current is not None and (job.prev_hash != current.prev_hash or job.height != current.height):
             LOG.info(
                 "Ignoring network-target share for stale job %s (current=%s height=%d)",
                 job.job_id,
-                current.job_id if current else "-",
+                current.job_id,
                 job.height,
             )
             return False

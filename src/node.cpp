@@ -2956,7 +2956,12 @@ public:
         uint64_t created_ms = 0;
         Hash chain_tip_hash{};
     };
-    static constexpr size_t kMaxBlockTemplates = 32;
+    static constexpr size_t kMaxBlockTemplates = 256;
+    // Reuse a live template while the tip, parent, miner, bits, and mempool snapshot
+    // are unchanged so pool polling cannot evict the job a miner is still hashing.
+    // Timestamp freshness is restored when this window elapses; older same-tip
+    // templates stay submittable until the chain tip advances.
+    static constexpr uint64_t kTemplateReuseMs = 5 * 60 * 1000;
     std::deque<std::string> template_order;
     std::map<std::string, BlockTemplateEntry> block_templates;
     uint64_t template_seq = 0;
@@ -2986,6 +2991,51 @@ public:
             kept.push_back(id);
         }
         template_order.swap(kept);
+    }
+
+    nlohmann::json template_entry_json(const std::string& template_id, const BlockTemplateEntry& entry) const {
+        const Block& block = entry.block;
+        auto pre = block.pow_preimage();
+        Hash target = compact_to_target(block.bits);
+        char bits_hex_buf[16];
+        std::snprintf(bits_hex_buf, sizeof(bits_hex_buf), "%08x", block.bits);
+        return {
+            {"template_id", template_id},
+            {"height", block.height},
+            {"prev_hash", hex_encode(block.parent)},
+            {"chain_tip_hash", hex_encode(tip().hash())},
+            {"tip_hash", hex_encode(tip().hash())},
+            {"bits", block.bits},
+            {"bits_hex", std::string(bits_hex_buf)},
+            {"target_hex", hex_encode(target)},
+            {"pow_algorithm", entry.phase2 ? "randomx" : "sha256d"},
+            {"randomx_seed_hex", entry.phase2 ? hex_encode(entry.rx_seed) : ""},
+            {"randomx_seed_height", entry.rx_seed_height},
+            {"header_hex", hex_encode(pre.data(), pre.size())},
+            {"nonce_offset", kNonceOffset},
+            {"nonce_size", 4},
+            {"timestamp_offset", 172},
+            {"miner", encode_address(block.miner)},
+            {"reward_base", std::to_string(block.coinbase)},
+            {"tx_count", block.txs.size()},
+            {"timestamp_ms", block.timestamp_ms},
+            {"dag_active", dag_active(block.height)},
+        };
+    }
+
+    bool template_matches_work(const BlockTemplateEntry& entry, const Pubkey& miner, const Hash& parent, uint64_t height,
+                               uint32_t bits, const std::map<Hash, uint64_t>& received) const {
+        if (template_is_stale(entry)) return false;
+        if (entry.chain_tip_hash != tip().hash()) return false;
+        if (entry.block.miner != miner || entry.block.parent != parent) return false;
+        if (entry.block.height != height || entry.block.bits != bits) return false;
+        // Compare the mempool snapshot, not the prepared tx list: DAG templates rebuild
+        // transactions against the selected parent after the first prepare_block pass.
+        if (entry.received.size() != received.size()) return false;
+        for (const auto& [hash, _] : received) {
+            if (!entry.received.count(hash)) return false;
+        }
+        return true;
     }
 
     nlohmann::json build_block_template(uint64_t now, std::optional<Pubkey> miner_override) {
@@ -3026,6 +3076,14 @@ public:
         }
         auto emission = cfg.consensus.emission();
         Pubkey payer = miner_override ? *miner_override : (cfg.miner_payout ? *cfg.miner_payout : parsed.sequencer);
+        const uint32_t bits = expected_bits(height, parent);
+        for (auto it = template_order.rbegin(); it != template_order.rend(); ++it) {
+            auto found = block_templates.find(*it);
+            if (found == block_templates.end()) continue;
+            if (now < found->second.created_ms || now - found->second.created_ms > kTemplateReuseMs) continue;
+            if (!template_matches_work(found->second, payer, parent, height, bits, received)) continue;
+            return template_entry_json(*it, found->second);
+        }
         Block block;
         block.chain_id = cfg.chain_id;
         block.height = height;
@@ -3036,7 +3094,7 @@ public:
         block.waves = prepared.waves;
         block.miner = payer;
         block.txs = prepared.txs;
-        block.bits = expected_bits(height, parent);
+        block.bits = bits;
         block.nonce = 0;
         uint64_t coinbase = 0;
         State mined;
@@ -3095,36 +3153,13 @@ public:
         entry.chain_tip_hash = tip().hash();
         block_templates[template_id] = std::move(entry);
         template_order.push_back(template_id);
+        expire_stale_templates();
         while (template_order.size() > kMaxBlockTemplates) {
             block_templates.erase(template_order.front());
             template_order.pop_front();
         }
 
-        Hash target = compact_to_target(block.bits);
-        char bits_hex_buf[16];
-        std::snprintf(bits_hex_buf, sizeof(bits_hex_buf), "%08x", block.bits);
-        return {
-            {"template_id", template_id},
-            {"height", block.height},
-            {"prev_hash", hex_encode(block.parent)},
-            {"chain_tip_hash", hex_encode(tip().hash())},
-            {"tip_hash", hex_encode(tip().hash())},
-            {"bits", block.bits},
-            {"bits_hex", std::string(bits_hex_buf)},
-            {"target_hex", hex_encode(target)},
-            {"pow_algorithm", block_phase2 ? "randomx" : "sha256d"},
-            {"randomx_seed_hex", block_phase2 ? hex_encode(rx_seed) : ""},
-            {"randomx_seed_height", rx_seed_h},
-            {"header_hex", hex_encode(pre.data(), pre.size())},
-            {"nonce_offset", kNonceOffset},
-            {"nonce_size", 4},
-            {"timestamp_offset", 172},
-            {"miner", encode_address(block.miner)},
-            {"reward_base", std::to_string(block.coinbase)},
-            {"tx_count", block.txs.size()},
-            {"timestamp_ms", block.timestamp_ms},
-            {"dag_active", dag_active(block.height)},
-        };
+        return template_entry_json(template_id, block_templates[template_id]);
     }
 
     std::pair<nlohmann::json, Hash> submit_block_template(const std::string& template_id, uint64_t nonce_val,

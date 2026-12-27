@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start mining TachyonCoin mainnet. Block rewards go to YOUR wallet.
 #   ./start-miner.sh                 make (or reuse) a wallet on this computer and mine to it
-#   ./start-miner.sh tch1YOURADDRESS mine to a wallet you already have (for example the web wallet)
+#   ./start-miner.sh tchq1YOURADDRESS mine to a wallet you already have (tch1 legacy addresses also work)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -14,15 +14,17 @@ fi
 ADDR="${1:-${TACHYON_PAYOUT:-}}"
 MODE=""
 if [[ -n "$ADDR" ]]; then
-  if [[ ! "$ADDR" =~ ^tch1[0-9a-f]{72}$ ]]; then
-    echo "That is not a TachyonCoin address. It starts with tch1 and is 76 characters long." >&2
+  if [[ ! "$ADDR" =~ ^(tchq1|tch1)[0-9a-f]{72}$ ]]; then
+    echo "That is not a TachyonCoin address. New wallets start with tchq1 (77 characters). Legacy wallets start with tch1 (76 characters)." >&2
     echo "Copy it again from the Receive screen of the wallet." >&2
     exit 2
   fi
 
   if ! python3 - "$ADDR" <<'PY'
 import hashlib, sys
-a = sys.argv[1][4:]
+addr = sys.argv[1]
+prefix = "tchq1" if addr.startswith("tchq1") else "tch1"
+a = addr[len(prefix):]
 c = hashlib.sha256(hashlib.sha256(bytes.fromhex(a[:64])).digest()).digest()[:4].hex()
 sys.exit(0 if c == a[64:] else 1)
 PY

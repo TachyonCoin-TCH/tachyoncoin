@@ -1,12 +1,14 @@
 """Local TachyonCoin wallet: addresses, amounts, and transfer signing.
 
-The key never leaves this process. Signing matches the node's Ed25519
-preimage (domain TACH.tx.v2, little-endian lengths, SHA-256, then Ed25519).
+The key never leaves this process. New wallets default to NIST FIPS 204
+ML-DSA-44 (domain TACH.tx.v3, tchq1 addresses). Existing Ed25519 wallets
+keep signing TACH.tx.v2. Pass scheme="ed25519" to create a legacy wallet.
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -24,7 +26,16 @@ DECIMALS = 100_000_000
 INITIAL_SUBSIDY = 5_000_000_000
 HALVING_INTERVAL = 300_000
 ADDRESS_PREFIXES = ("ttchq1", "rtchq1", "tchq1", "ttch1", "rtch1", "tch1")
+SCHEME_ED25519 = "ed25519"
+SCHEME_MLDSA44 = "ml-dsa-44"
+DEFAULT_SCHEME = SCHEME_MLDSA44
+PQ_PUBKEY_BYTES = 1312
+PQ_SIG_BYTES = 2420
+# Conservative serialized sizes used when quoting a fee before the witness exists.
+ED25519_TRANSFER_WEIGHT = 250
+MLDSA_TRANSFER_WEIGHT = 4100
 _AMOUNT = re.compile(r"\d+(\.\d{0,8})?")
+_PQ_LIB = None
 
 # ---------------------------------------------------------------------------
 # Wallet-at-rest encryption (audit High #6).
@@ -81,7 +92,7 @@ def _wallet_aad(address: str, public_hex: str) -> bytes:
     return _WALLET_AAD_TAG + b"|" + address.encode("ascii") + b"|" + public_hex.encode("ascii")
 
 
-def encrypt_secret(seed: bytes, password: str, public_hex: str, address: str) -> dict:
+def encrypt_secret(seed: bytes, password: str, public_hex: str, address: str, scheme: str = SCHEME_ED25519) -> dict:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     if not password:
@@ -101,6 +112,7 @@ def encrypt_secret(seed: bytes, password: str, public_hex: str, address: str) ->
         "ciphertext": _b64e(ct),
         "public_hex": public_hex,
         "address": address,
+        "scheme": scheme,
     }
 
 
@@ -137,15 +149,21 @@ def seed_from_wallet_data(data, password: str | None = None, path=None) -> bytes
         raise ValueError("wallet file is damaged or incomplete")
     if is_encrypted_wallet(data):
         return decrypt_secret(data, wallet_password(password), path)
+    if data.get("scheme") == SCHEME_MLDSA44 or (data.get("seed_hex") and not data.get("secret_hex")):
+        return bytes.fromhex(data["seed_hex"])
     return bytes.fromhex(data["secret_hex"])
 
 
 def wallet_payload(seed: bytes, public_hex: str, address: str, password: str | None = None,
-                   keep_encrypted: bool = False, path=None) -> dict:
+                   keep_encrypted: bool = False, path=None, scheme: str = SCHEME_ED25519,
+                   extra: dict | None = None) -> dict:
     """Build the JSON dict to write. Encrypted when a password is available."""
     pw = wallet_password(password)
     if pw:
-        return encrypt_secret(seed, pw, public_hex, address)
+        payload = encrypt_secret(seed, pw, public_hex, address, scheme=scheme)
+        if extra:
+            payload.update({k: v for k, v in extra.items() if k not in ("secret_hex", "seed_hex")})
+        return payload
     if keep_encrypted:
         # Never silently downgrade an encrypted wallet to plaintext.
         raise WalletPasswordError(
@@ -156,7 +174,13 @@ def wallet_payload(seed: bytes, public_hex: str, address: str, password: str | N
         "file permissions 0600). Set " + WALLET_PASSWORD_ENV + " to encrypt it with a password.",
         file=sys.stderr,
     )
-    return {"secret_hex": seed.hex(), "public_hex": public_hex, "address": address}
+    if scheme == SCHEME_MLDSA44:
+        payload = {"scheme": SCHEME_MLDSA44, "seed_hex": seed.hex(), "public_hex": public_hex, "address": address}
+    else:
+        payload = {"scheme": SCHEME_ED25519, "secret_hex": seed.hex(), "public_hex": public_hex, "address": address}
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 def file_is_encrypted_wallet(path: Path) -> bool:
@@ -349,9 +373,14 @@ def _append_str(text: str) -> bytes:
     return _u16(len(blob)) + blob
 
 
-def transfer_preimage(sender: bytes, receiver: bytes, amount: int, fee: int, nonce: int, chain_id: str) -> bytes:
+def transfer_preimage(sender: bytes, receiver: bytes, amount: int, fee: int, nonce: int, chain_id: str,
+                      scheme: str = SCHEME_ED25519) -> bytes:
     locks = sorted({sender, receiver})
-    out = bytearray(b"TACH.tx.v2")
+    if scheme == SCHEME_MLDSA44:
+        out = bytearray(b"TACH.tx.v3")
+        out.append(1)  # SigScheme::MlDsa44
+    else:
+        out = bytearray(b"TACH.tx.v2")
     out += _append_str(chain_id)
     out.append(1)  # transfer
     out.append(0)  # native asset
@@ -368,37 +397,135 @@ def transfer_preimage(sender: bytes, receiver: bytes, amount: int, fee: int, non
     return bytes(out)
 
 
+def _pq_lib_candidates() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    env = os.environ.get("TACHYON_PQ_LIB") or os.environ.get("TACHYON_POW_LIB")
+    out = []
+    if env:
+        out.append(Path(env))
+    for root in (here.parent, here, Path.cwd()):
+        out.extend([
+            root / "build" / "libtachyon_pow.so",
+            root / "build-ui" / "libtachyon_pow.so",
+            root / "build-release" / "libtachyon_pow.so",
+        ])
+    out.append(Path("/usr/local/lib/libtachyon_pow.so"))
+    return out
+
+
+def pq_lib():
+    """Load libtachyon_pow.so, which now also exports the ML-DSA-44 helpers."""
+    global _PQ_LIB
+    if _PQ_LIB is not None:
+        return _PQ_LIB
+    last = None
+    for path in _pq_lib_candidates():
+        if not path.is_file():
+            continue
+        try:
+            lib = ctypes.CDLL(str(path))
+            lib.tachyon_pq_from_seed.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8),
+            ]
+            lib.tachyon_pq_from_seed.restype = ctypes.c_int
+            lib.tachyon_pq_sign_hash.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ]
+            lib.tachyon_pq_sign_hash.restype = ctypes.c_int
+            _PQ_LIB = lib
+            return lib
+        except OSError as exc:
+            last = exc
+    raise RuntimeError(
+        "ML-DSA-44 wallet support needs libtachyon_pow.so (build the node, or set TACHYON_PQ_LIB)"
+        + (": " + str(last) if last else "")
+    )
+
+
+def pq_from_seed(seed: bytes) -> tuple[bytes, bytes]:
+    if len(seed) != 32:
+        raise ValueError("seed length")
+    lib = pq_lib()
+    seed_buf = (ctypes.c_uint8 * 32).from_buffer_copy(seed)
+    pub = (ctypes.c_uint8 * PQ_PUBKEY_BYTES)()
+    acct = (ctypes.c_uint8 * 32)()
+    rc = lib.tachyon_pq_from_seed(seed_buf, pub, PQ_PUBKEY_BYTES, acct)
+    if rc != 0:
+        raise RuntimeError("ML-DSA-44 keygen failed")
+    return bytes(pub), bytes(acct)
+
+
+def pq_sign_hash(seed: bytes, digest: bytes) -> bytes:
+    if len(seed) != 32 or len(digest) != 32:
+        raise ValueError("seed or hash length")
+    lib = pq_lib()
+    seed_buf = (ctypes.c_uint8 * 32).from_buffer_copy(seed)
+    hash_buf = (ctypes.c_uint8 * 32).from_buffer_copy(digest)
+    sig = (ctypes.c_uint8 * PQ_SIG_BYTES)()
+    rc = lib.tachyon_pq_sign_hash(seed_buf, hash_buf, sig, PQ_SIG_BYTES)
+    if rc != 0:
+        raise RuntimeError("ML-DSA-44 signing failed")
+    return bytes(sig)
+
+
+def scheme_from_wallet_data(data) -> str:
+    if not isinstance(data, dict):
+        return SCHEME_ED25519
+    scheme = str(data.get("scheme") or "")
+    if scheme == SCHEME_MLDSA44 or (data.get("seed_hex") and not data.get("secret_hex")):
+        return SCHEME_MLDSA44
+    address = str(data.get("address") or "")
+    if address.startswith(("tchq1", "ttchq1", "rtchq1")):
+        return SCHEME_MLDSA44
+    return SCHEME_ED25519
+
+
+def wallet_from_data(data, password: str | None = None, path: Path | None = None) -> "Wallet":
+    seed = seed_from_wallet_data(data, password, path)
+    return Wallet(seed, path, scheme=scheme_from_wallet_data(data))
+
+
 class Wallet:
-    def __init__(self, seed: bytes, path: Path | None = None):
+    def __init__(self, seed: bytes, path: Path | None = None, scheme: str = SCHEME_ED25519):
         if len(seed) != 32:
             raise ValueError("seed length")
+        if scheme not in (SCHEME_ED25519, SCHEME_MLDSA44):
+            raise ValueError("unknown signature scheme")
         self.seed = seed
         self.path = path
-        self.private = Ed25519PrivateKey.from_private_bytes(seed)
-        self.public = self.private.public_key().public_bytes(
-            serialization.Encoding.Raw,
-            serialization.PublicFormat.Raw,
-        )
-        self.address = encode_address(self.public)
+        self.scheme = scheme
+        self.pq_pubkey = b""
+        if scheme == SCHEME_MLDSA44:
+            self.private = None
+            self.pq_pubkey, self.public = pq_from_seed(seed)
+            self.address = encode_address(self.public)
+        else:
+            self.private = Ed25519PrivateKey.from_private_bytes(seed)
+            self.public = self.private.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+            self.address = encode_address(self.public)
 
     @classmethod
-    def generate(cls, path: Path | None = None) -> "Wallet":
-        return cls(os.urandom(32), path)
+    def generate(cls, path: Path | None = None, scheme: str = DEFAULT_SCHEME) -> "Wallet":
+        return cls(os.urandom(32), path, scheme=scheme)
 
     @classmethod
-    def load_or_create(cls, path: Path, password: str | None = None) -> "Wallet":
+    def load_or_create(cls, path: Path, password: str | None = None, scheme: str = DEFAULT_SCHEME) -> "Wallet":
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             data = json.loads(path.read_text())
-            seed = seed_from_wallet_data(data, password, path)
-            wallet = cls(seed, path)
+            wallet = wallet_from_data(data, password, path)
             if data.get("address") != wallet.address:
                 raise ValueError("wallet file does not match its secret")
             # Upgrade a legacy plaintext wallet to encrypted once a password is configured.
             if wallet_password(password) and not is_encrypted_wallet(data):
                 wallet.save(password)
             return wallet
-        wallet = cls.generate(path)
+        wallet = cls.generate(path, scheme=scheme)
         wallet.save(password)
         return wallet
 
@@ -407,17 +534,32 @@ class Wallet:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         keep_encrypted = self.path.exists() and file_is_encrypted_wallet(self.path)
-        payload = wallet_payload(self.seed, self.public.hex(), self.address, password,
-                                 keep_encrypted=keep_encrypted, path=self.path)
+        extra = None
+        public_hex = self.public.hex()
+        if self.scheme == SCHEME_MLDSA44:
+            public_hex = self.pq_pubkey.hex()
+            extra = {"account_id_hex": self.public.hex()}
+        payload = wallet_payload(self.seed, public_hex, self.address, password,
+                                 keep_encrypted=keep_encrypted, path=self.path,
+                                 scheme=self.scheme, extra=extra)
         write_private_file(self.path, json.dumps(payload, indent=2) + "\n")
 
     def sign_transfer(self, receiver_text: str, amount: int, fee: int, nonce: int, chain_id: str) -> tuple[str, str]:
         receiver = decode_address(receiver_text)
-        preimage = transfer_preimage(self.public, receiver, amount, fee, nonce, chain_id)
+        preimage = transfer_preimage(self.public, receiver, amount, fee, nonce, chain_id, scheme=self.scheme)
         digest = sha256(preimage)
+        if self.scheme == SCHEME_MLDSA44:
+            signature = pq_sign_hash(self.seed, digest)
+            if len(signature) != PQ_SIG_BYTES:
+                raise RuntimeError("bad signature length")
+            raw = preimage + _u16(len(self.pq_pubkey)) + self.pq_pubkey + _u16(len(signature)) + signature
+            return raw.hex(), digest.hex()
         signature = self.private.sign(digest)
         if len(signature) != 64:
             raise RuntimeError("bad signature length")
         Ed25519PublicKey.from_public_bytes(self.public).verify(signature, digest)
         raw = preimage + signature
         return raw.hex(), digest.hex()
+
+    def transfer_weight_hint(self) -> int:
+        return MLDSA_TRANSFER_WEIGHT if self.scheme == SCHEME_MLDSA44 else ED25519_TRANSFER_WEIGHT

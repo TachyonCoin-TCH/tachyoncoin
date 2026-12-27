@@ -1067,5 +1067,111 @@ class ChainReconcileTests(PayoutNonceSafetyTests):
         self.assertEqual(self._payout_rows(MINER)[0]["status"], "failed")
 
 
+class MlDsaPoolWalletTests(unittest.TestCase):
+    def test_pool_accepts_tchq1_and_legacy_tch1_addresses(self):
+        self.assertTrue(tachyon_pool.ADDR_RE.match("tch1" + ("a" * 40)))
+        self.assertTrue(tachyon_pool.ADDR_RE.match("tchq1" + ("b" * 72)))
+        self.assertFalse(tachyon_pool.ADDR_RE.match("btc1" + ("c" * 40)))
+
+    def test_migration_generate_is_idempotent_and_never_prints_the_seed(self):
+        wallet_bin = os.environ.get("TACHYONCOIN_WALLET", "")
+        if not wallet_bin:
+            root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            candidate = os.path.join(root, "build", "tachyoncoin-wallet")
+            wallet_bin = candidate if os.path.isfile(candidate) else ""
+        if not wallet_bin:
+            self.skipTest("tachyoncoin-wallet is not built")
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
+        import migrate_pool_wallet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "pool-wallet-mldsa.json")
+            rc = migrate_pool_wallet.main(["generate", "--wallet-bin", wallet_bin, "--new-wallet", dest])
+            self.assertEqual(rc, 0)
+            with open(dest, encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+            self.assertEqual(data["scheme"], "ml-dsa-44")
+            self.assertTrue(data["address"].startswith("tchq1"))
+            self.assertEqual(len(data["seed_hex"]), 64)
+            rc2 = migrate_pool_wallet.main(["generate", "--wallet-bin", wallet_bin, "--new-wallet", dest])
+            self.assertEqual(rc2, 0)
+            with open(dest, encoding="utf-8") as fh:
+                again = json.loads(fh.read())
+            self.assertEqual(again["address"], data["address"])
+            self.assertEqual(again["seed_hex"], data["seed_hex"])
+
+    def test_migration_switch_and_rollback_rewrite_pool_env(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
+        import migrate_pool_wallet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.path.join(tmp, "pool.env")
+            state = os.path.join(tmp, "wallet-migration.json")
+            old = os.path.join(tmp, "old.json")
+            new = os.path.join(tmp, "new.json")
+            with open(old, "w", encoding="utf-8") as fh:
+                json.dump({"scheme": "ed25519", "address": "tch1" + ("a" * 72), "secret_hex": "11" * 32}, fh)
+            with open(new, "w", encoding="utf-8") as fh:
+                json.dump({"scheme": "ml-dsa-44", "address": "tchq1" + ("b" * 72), "seed_hex": "22" * 32}, fh)
+            with open(env, "w", encoding="utf-8") as fh:
+                fh.write("POOL_WALLET=" + old + "\nPOOL_ADDRESS=tch1" + ("a" * 72) + "\n")
+            self.assertEqual(
+                migrate_pool_wallet.main(["switch", "--pool-env", env, "--new-wallet", new, "--state", state]),
+                0,
+            )
+            with open(env, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("POOL_WALLET=" + new, text)
+            self.assertIn("POOL_ADDRESS=tchq1" + ("b" * 72), text)
+            self.assertEqual(
+                migrate_pool_wallet.main(["switch", "--pool-env", env, "--new-wallet", new, "--state", state]),
+                0,
+            )
+            self.assertEqual(migrate_pool_wallet.main(["rollback", "--pool-env", env, "--state", state]), 0)
+            with open(env, encoding="utf-8") as fh:
+                rolled = fh.read()
+            self.assertIn("POOL_WALLET=" + old, rolled)
+            self.assertIn("POOL_ADDRESS=tch1" + ("a" * 72), rolled)
+
+
+class MlDsaPayoutTests(PoolTestCase):
+    def setUp(self):
+        super().setUp()
+        self.pq_addr = "tchq1" + ("d" * 72)
+        self.wallet_path = os.path.join(self.tmp.name, "pool-wallet.json")
+        with open(self.wallet_path, "w", encoding="utf-8") as fh:
+            json.dump({"scheme": "ml-dsa-44", "address": self.pq_addr, "seed_hex": "33" * 32}, fh)
+        self.server.args.pool_wallet = self.wallet_path
+        self.server.args.pool_address = self.pq_addr
+        self.server.args.dry_run_payouts = False
+        self.server.args.wallet_bin = "tachyoncoin-wallet"
+        self.wallet_calls = []
+
+    def _credit(self, address: str, pending_base: int):
+        self.server.ledger.touch_miner(address, int(time.time()))
+        self.server.ledger.conn.execute(
+            "UPDATE balances SET pending_base=? WHERE address=?", (pending_base, address)
+        )
+        self.server.ledger.conn.commit()
+
+    def _wallet_ok(self, cmd, capture_output=True, text=True, timeout=30):
+        self.wallet_calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"status": "pending", "tx_hash": PAYOUT_TX}), stderr=""
+        )
+
+    async def test_mldsa_pool_wallet_pays_and_records_nonce(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 7
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        self.assertEqual(len(self.wallet_calls), 1)
+        self.assertEqual(self.wallet_calls[0][self.wallet_calls[0].index("--wallet") + 1], self.wallet_path)
+        rows = list(self.server.ledger.conn.execute("SELECT * FROM payouts WHERE address=? ORDER BY id ASC", (MINER,)))
+        self.assertEqual(rows[0]["status"], "sent")
+        self.assertEqual(rows[0]["wallet_nonce"], 7)
+        self.assertEqual(self.server._read_pool_wallet_address(), self.pq_addr)
+
+
 if __name__ == "__main__":
     unittest.main()

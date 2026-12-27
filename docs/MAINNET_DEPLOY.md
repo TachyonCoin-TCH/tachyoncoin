@@ -11,7 +11,7 @@ You launch the node yourself. [Launch from your own computer](#launch-from-your-
 | Message magic | `54 43 48 4d` (`TCHM`) |
 | P2P port | 9733 |
 | RPC port | 9732 |
-| Address prefix | `tch1` |
+| Address prefix | `tchq1` for new ML-DSA-44 wallets; legacy Ed25519 wallets keep `tch1` |
 | Key version byte | `0x54` |
 | Data directory | `~/.tachyoncoin/mainnet` |
 | Proof-of-work limit | `0x1e0ffff0` |
@@ -55,7 +55,7 @@ cd ~ && unzip tachyoncoin-source.zip && cd tachyoncoin
 
 Then open http://127.0.0.1:8080 in your Windows browser. The first run builds with 2 compile jobs (`TACHYON_JOBS=1` is slower and lighter, `TACHYON_JOBS=4` is faster), so it takes several minutes. It then:
 
-- creates your keys on this computer in `~/.tachyoncoin/mainnet-keys` (folder mode 700, outside the repo): sequencer, prover, faucet, federation and payout;
+- creates your keys on this computer in `~/.tachyoncoin/mainnet-keys` (folder mode 700, outside the repo): sequencer, prover, faucet and federation stay Ed25519; the payout wallet defaults to ML-DSA-44 (`tchq1`);
 - writes `~/.tachyoncoin/mainnet.conf` from `config/tachyoncoin.mainnet.conf`, with those addresses and secrets, and `miner_payout` set to the payout key. The miner screen uses that same key as its wallet, so its balance is your mining income;
 - starts the leader on the existing mainnet genesis (`4ac52e650ea41f2fbaf445d30bb58dfd1bff2a3bdc7938333861f1e442000000`, zero coinbase, no premine) with P2P on `0.0.0.0:9733`, RPC on `127.0.0.1:9732`, the faucet off, and anchoring and the bridge off. It checks that the running node reports that genesis hash;
 - serves the CRT miner on port 8080 with a MAINNET tag. Press START MINING to mine. `TACHYON_NODE_MINE=1 ./ui/start-mining.sh mainnet` makes the node seal blocks on its own instead.

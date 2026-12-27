@@ -1935,6 +1935,20 @@ TEST(PostQuantum, AddressFormatDisjointnessAndWireRoundTrip) {
     EXPECT_THROW(forged_v2.verify_signature(), Error);
 }
 
+TEST(PostQuantum, DefaultWalletFeeAndMainnetStyleTransferAccepted) {
+    auto pq = PqKeypair::generate();
+    auto bob = PqKeypair::generate();
+    auto tx = Transaction::transfer(pq.account_id, bob.account_id, 1 * kDecimals, kBaseMinFee, 0, "tachyoncoin");
+    tx.sign_pq(pq);
+    EXPECT_EQ(tx.sig_scheme, SigScheme::MlDsa44);
+    EXPECT_NO_THROW(tx.verify_signature());
+    EXPECT_GT(tx_weight(tx), 3800u);
+    EXPECT_LT(tx_weight(tx), 4200u);
+    EXPECT_GE(recommended_fee(kBaseMinFee, tx_weight(tx), 0), kBaseMinFee);
+    State st = State::apply_genesis({{pq.account_id, 10 * kDecimals}});
+    EXPECT_NO_THROW(execute(st, {tx}, "tachyoncoin", kBaseMinFee, Keypair::generate().public_key, true));
+}
+
 TEST(PostQuantum, EndToEndLocalChainPreAndPostActivation) {
     auto dir = std::filesystem::temp_directory_path() / "tch-pq-e2e";
     std::filesystem::remove_all(dir);
@@ -2723,8 +2737,14 @@ TEST(Phase2, FeeRateOrderRespectsNoncesAndWeight) {
     auto pq_tx = Transaction::transfer(pq.account_id, carol.public_key, 1, 4, 0, "fee");
     pq_tx.sign_pq(pq);
     EXPECT_GT(tx_weight(pq_tx), tx_weight(cheap));
+    EXPECT_LT(tx_weight(pq_tx), kMaxBlockWeight);
+    EXPECT_LT(tx_weight(pq_tx), kMaxBlockBytes);
+    EXPECT_GE(pq_tx.fee, kBaseMinFee);
     auto tight = select_fee_rate_txs(st, {cheap, rich}, 8, tx_weight(rich));
     ASSERT_EQ(tight.size(), 1u);
+    auto pq_fits = select_fee_rate_txs(
+        State::apply_genesis({{pq.account_id, 100 * kDecimals}, {carol.public_key, 0}}), {pq_tx}, 1, kMaxBlockWeight);
+    ASSERT_EQ(pq_fits.size(), 1u);
 }
 
 TEST(Phase2, DynamicFeeFloorCongestionAndRelax) {
@@ -2828,6 +2848,11 @@ TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
     EXPECT_EQ(fees["fee_market_active"], true);
     EXPECT_TRUE(fees.contains("recommended_fee"));
     EXPECT_EQ(fees["max_block_weight"], 1000000);
+    auto pq_fees = l2_call(leader.rpc_url(), "tachyoncoin_estimatefee", {{"scheme", "ml-dsa-44"}});
+    EXPECT_EQ(pq_fees["sample_tx_weight"], 4100);
+    EXPECT_GE(std::stoull(pq_fees["recommended_fee"].get<std::string>()), 4u);
+    auto weighted = l2_call(leader.rpc_url(), "tachyoncoin_estimatefee", {{"weight", 4100}});
+    EXPECT_EQ(weighted["sample_tx_weight"], 4100);
 
     auto supply = l2_call(leader.rpc_url(), "tachyoncoin_getsupply", nlohmann::json::object());
     EXPECT_EQ(supply["max_tch"], "30000000.00000000");

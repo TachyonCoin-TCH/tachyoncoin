@@ -483,7 +483,7 @@ $("sendForm").addEventListener("submit", (event) => {
   event.preventDefault();
   const to = $("sendTo").value.trim();
   const amount = $("sendAmt").value.trim();
-  if (!/^(tch1|ttch1|rtch1)[0-9a-fA-F]{72}$/.test(to)) {
+  if (!/^(tchq1|ttchq1|rtchq1|tch1|ttch1|rtch1)[0-9a-fA-F]{72}$/.test(to)) {
     $("formError").textContent = "BAD ADDRESS";
     return;
   }

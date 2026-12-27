@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from wallet import Wallet
+from wallet import SCHEME_ED25519, Wallet
 
 MAINNET_RPC = "127.0.0.1:9732"
 MAINNET_P2P = "0.0.0.0:9733"
@@ -63,6 +63,10 @@ def write_leader(directory: Path, wallet: Wallet, network: str) -> Path:
     if spec is None:
         raise ValueError("Choose testnet or regtest.")
     directory.mkdir(parents=True, exist_ok=True)
+    # Sequencer, faucet and federation keys stay Ed25519: the node signs blocks
+    # and faucet payouts with those 32-byte secrets. The user wallet is only the
+    # miner payout address, which may be ML-DSA-44.
+    sequencer = wallet if wallet.scheme == SCHEME_ED25519 else Wallet.generate(scheme=SCHEME_ED25519)
     prover = Wallet(bytes([0xA1]) * 32)
     federation = Wallet(bytes([0xA2]) * 32)
     lines = [
@@ -87,24 +91,28 @@ def write_leader(directory: Path, wallet: Wallet, network: str) -> Path:
         "max_supply = 3000000000000000",
         "retarget_interval = 2016",
         "target_spacing_secs = 600",
+        # Local testnet/regtest chains start at height 0. Activate PQ on the first
+        # block so a default ML-DSA-44 payout address can receive the subsidy.
+        "pq_activation_height = 1",
+        "defi_activation_height = 1",
     ]
     if spec["pow"] is not None:
         lines.append(f'pow_limit_bits = {spec["pow"]}')
     lines += [
         "mine = false",
         "[genesis]",
-        f'sequencer = "{wallet.address}"',
+        f'sequencer = "{sequencer.address}"',
         f'prover = "{prover.address}"',
-        f'faucet = "{wallet.address}"',
+        f'faucet = "{sequencer.address}"',
         f'federation = "{federation.address}"',
         f'fee_collector = "{wallet.address}"',
         "[[genesis.allocations]]",
         f'address = "{wallet.address}"',
         "amount = 0",
         "[keys]",
-        f'sequencer_secret = "{wallet.seed.hex()}"',
+        f'sequencer_secret = "{sequencer.seed.hex()}"',
         f'prover_secret = "{prover.seed.hex()}"',
-        f'faucet_secret = "{wallet.seed.hex()}"',
+        f'faucet_secret = "{sequencer.seed.hex()}"',
         f'federation_secret = "{federation.seed.hex()}"',
     ]
     path = directory / "leader.toml"
@@ -149,15 +157,26 @@ def fill_mainnet_config(template: str, data_dir: Path, keys: dict[str, dict]) ->
     """Return the local mainnet config.
 
     `keys` maps sequencer, prover, faucet, federation and payout to the JSON that
-    `tachyoncoin-wallet keygen` wrote (secret_hex, address). Consensus numbers, the
-    genesis block, magics, prefixes and ports come from the template untouched. The
-    template's anchoring and bridge sections stay off. The faucet stays off. RPC stays
-    on loopback, P2P listens on all interfaces, and genesis allocations stay at zero.
+    `tachyoncoin-wallet keygen` wrote. Sequencer, prover, faucet and federation stay
+    Ed25519 (`secret_hex`, `tch1` address). The payout wallet defaults to ML-DSA-44
+    (`seed_hex`, `tchq1` address). Consensus numbers, the genesis block, magics,
+    prefixes and ports come from the template untouched. The template's anchoring
+    and bridge sections stay off. The faucet stays off. RPC stays on loopback, P2P
+    listens on all interfaces, and genesis allocations stay at zero.
     """
-    for role in ("sequencer", "prover", "faucet", "federation", "payout"):
+    for role in ("sequencer", "prover", "faucet", "federation"):
         item = keys.get(role) or {}
-        if not item.get("address", "").startswith("tch1") or len(item.get("secret_hex", "")) != 64:
+        address = str(item.get("address", ""))
+        if not address.startswith("tch1") or len(item.get("secret_hex", "")) != 64:
             raise ValueError(f"bad {role} key")
+    payout = keys.get("payout") or {}
+    payout_addr = str(payout.get("address", ""))
+    payout_ok = (
+        (payout_addr.startswith("tchq1") and len(payout.get("seed_hex", "")) == 64)
+        or (payout_addr.startswith("tch1") and len(payout.get("secret_hex", "")) == 64)
+    )
+    if not payout_ok:
+        raise ValueError("bad payout key")
     q = lambda value: '"' + str(value) + '"'  # noqa: E731
     payout = keys["payout"]["address"]
     edits = {

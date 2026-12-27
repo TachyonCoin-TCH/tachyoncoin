@@ -10,11 +10,12 @@ Or, from this folder, one command:
   ./start-miner.sh
 
 No web wallet is needed. The first time, ./start-miner.sh makes a wallet on this computer and
-mines to it. It prints your tch1 address and the key file (~/.tachyoncoin/miner-wallet.json).
+mines to it. New wallets are ML-DSA-44; the address starts with tchq1. Legacy tch1 wallets
+still work. It prints your address and the key file (~/.tachyoncoin/miner-wallet.json).
 BACK UP THAT KEY FILE. If you lose it, you lose the TCH in that wallet.
 Later starts reuse the same wallet.
 
-Already have a web wallet? Mine to it instead:  ./start-miner.sh tch1YOUR_ADDRESS
+Already have a web wallet? Mine to it instead:  ./start-miner.sh tchq1YOUR_ADDRESS
 
 See your address and key file later:  ./show-wallet.sh
 Check height, peers and balance:      ./check-miner.sh

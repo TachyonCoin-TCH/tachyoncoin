@@ -37,6 +37,32 @@ def test_rfc_ed25519():
     Ed25519PublicKey.from_public_bytes(w.public).verify(sig, b"")
 
 
+def test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads():
+    created = Wallet.generate()
+    assert created.scheme == wallet.SCHEME_MLDSA44
+    assert created.address.startswith("tchq1")
+    assert decode_address(created.address) == created.public
+    raw, tx_hash = created.sign_transfer(created.address, 1, 4, 0, "tachyoncoin")
+    blob = bytes.fromhex(raw)
+    assert blob.startswith(b"TACH.tx.v3")
+    assert blob[10] == 1
+    assert len(blob) > 3800
+    legacy = Wallet(bytes([7]) * 32)
+    assert legacy.scheme == wallet.SCHEME_ED25519
+    assert legacy.address.startswith("tch1")
+    raw_legacy, _ = legacy.sign_transfer(legacy.address, 1, 4, 0, "tachyoncoin")
+    assert bytes.fromhex(raw_legacy).startswith(b"TACH.tx.v2")
+    path = Path("/tmp/tachyon-ui-default-wallet.json")
+    if path.exists():
+        path.unlink()
+    fresh = Wallet.load_or_create(path)
+    assert fresh.scheme == wallet.SCHEME_MLDSA44
+    assert fresh.address.startswith("tchq1")
+    loaded = Wallet.load_or_create(path)
+    assert loaded.address == fresh.address
+    path.unlink()
+
+
 def test_address_roundtrip_and_amounts():
     w = Wallet(bytes([7]) * 32)
     assert decode_address(w.address) == w.public
@@ -762,6 +788,7 @@ def test_old_node_without_counter_shows_no_made_up_rate():
 
 if __name__ == "__main__":
     test_rfc_ed25519()
+    test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads()
     test_address_roundtrip_and_amounts()
     test_sync_guard_pauses_mining_while_behind_peers()
     test_sync_guard_ignores_single_outlier_peer_height()

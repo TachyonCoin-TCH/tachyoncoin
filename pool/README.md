@@ -71,7 +71,7 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 - `/api/pool/stats` pool miners, workers, hashrate, blocks found, fee and payout settings, plus MiningPoolStats aliases (`hashrate`, `workers`, `fee`, `height`, `last_block`, `last_block_time`)
 - `/api/pool/blocks` recent blocks found by the pool
 - `/api/pool/payouts` recent payouts
-- `/api/pool/miner/<tch1 address>` stats for one miner
+- `/api/pool/miner/<tchq1 or tch1 address>` stats for one miner
 
 ## Mine to the pool
 
@@ -80,5 +80,28 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 ```
 
 `--mode fast` uses the RandomX dataset (about 2.5 GB RAM) and is faster;
-`--mode light` (default) uses about 256 MB. Payouts go to the `tch1...`
-address you pass.
+`--mode light` (default) uses about 256 MB. Payouts go to the `tchq1...`
+or legacy `tch1...` address you pass.
+
+## Pool wallet migration to ML-DSA-44
+
+The payout wallet can be an ML-DSA-44 key file (`scheme: ml-dsa-44`, `tchq1` address). `tachyoncoin-wallet transfer` already signs with that scheme. Nonce reconciliation still keys off the address in the active wallet file.
+
+Do this on the pool host. Do not commit wallet files. The generate step never prints the private key.
+
+1. Stop or pause pool payouts. Confirm there is no pending pool-wallet transaction and no unresolved `in_flight` payout.
+2. Generate the new wallet:
+   `python3 pool/migrate_pool_wallet.py generate --wallet-bin /usr/local/bin/tachyoncoin-wallet --new-wallet /var/lib/tachyoncoin/pool/pool-wallet-mldsa.json`
+   Re-running generate leaves an existing ML-DSA file unchanged.
+3. Check status:
+   `python3 pool/migrate_pool_wallet.py status --rpc http://127.0.0.1:9732 --old-wallet /var/lib/tachyoncoin/pool/pool-wallet.json --new-wallet /var/lib/tachyoncoin/pool/pool-wallet-mldsa.json`
+   Require `pq_active` true.
+4. Sweep the old balance after payouts are idle:
+   `python3 pool/migrate_pool_wallet.py sweep --i-have-stopped-payouts --rpc http://127.0.0.1:9732 --wallet-bin /usr/local/bin/tachyoncoin-wallet --old-wallet /var/lib/tachyoncoin/pool/pool-wallet.json --new-wallet /var/lib/tachyoncoin/pool/pool-wallet-mldsa.json`
+5. Point the pool at the new file and restart the pool:
+   `python3 pool/migrate_pool_wallet.py switch --pool-env /etc/tachyoncoin/pool.env --new-wallet /var/lib/tachyoncoin/pool/pool-wallet-mldsa.json --state /var/lib/tachyoncoin/pool/wallet-migration.json`
+6. Rollback, only after the new wallet has no pending outgoing transaction:
+   `python3 pool/migrate_pool_wallet.py rollback --pool-env /etc/tachyoncoin/pool.env --state /var/lib/tachyoncoin/pool/wallet-migration.json`
+   Then restart the pool. If the sweep already confirmed, send the funds back from the ML-DSA wallet to the old address.
+
+Keep the old Ed25519 key file until the sweep is confirmed. After the switch, new payouts use the new wallet nonce. Do not switch while the old wallet still has unresolved `in_flight` rows.

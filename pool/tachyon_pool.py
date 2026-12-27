@@ -27,7 +27,7 @@ from typing import Dict, List, Optional, Set, Tuple
 LOG = logging.getLogger("tachyon_pool")
 TCH_DECIMALS = 100_000_000
 MAX_TARGET_256 = (1 << 256) - 1
-ADDR_RE = re.compile(r"^tch1[a-z0-9]{20,90}$")
+ADDR_RE = re.compile(r"^(?:tchq1|tch1)[a-z0-9]{20,90}$")
 # Chain reconciliation of unresolved 'in_flight' payouts. A row younger than this is left
 # alone so a wallet_bin that is still running (or was orphaned by a pool restart) can finish.
 # wallet_bin is killed after 30 s, and each of its RPC calls times out after 30 s.
@@ -1080,7 +1080,7 @@ class TachyonPoolServer:
                         addr, worker = login, "default"
                     worker = re.sub(r"[^a-zA-Z0-9_-]", "", worker)[:32] or "default"
                     if not ADDR_RE.match(addr):
-                        await client.send_json({"id": req_id, "result": False, "error": [-32004, "invalid tch1 address"]})
+                        await client.send_json({"id": req_id, "result": False, "error": [-32004, "invalid tch1 or tchq1 address"]})
                         continue
                     client.authorized = True
                     client.address = addr
@@ -1841,7 +1841,7 @@ class TachyonPoolServer:
             elif path.startswith("/api/pool/miner/"):
                 addr = path[len("/api/pool/miner/") :].strip("/")
                 if not ADDR_RE.match(addr):
-                    await self._send_http(writer, 400, b'{"error":"invalid tch1 address"}', "application/json")
+                    await self._send_http(writer, 400, b'{"error":"invalid tch1 or tchq1 address"}', "application/json")
                     return
                 body = json.dumps(self.ledger.miner_stats(addr)).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
@@ -1947,7 +1947,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="TachyonCoin RandomX/SHA-256d Stratum Pool Server")
     p.add_argument("--rpc-url", default="http://127.0.0.1:9732", help="Node JSON-RPC URL")
     p.add_argument("--rpc-token", default="", help="Optional node rpc_token")
-    p.add_argument("--pool-address", default="", help="Pool coinbase tch1... address")
+    p.add_argument("--pool-address", default="", help="Pool coinbase tchq1... (or legacy tch1...) address")
     p.add_argument("--pool-wallet", default="", help="Path to pool wallet JSON for auto-payouts")
     p.add_argument("--wallet-bin", default="tachyoncoin-wallet")
     p.add_argument("--pow-lib", default="/usr/local/lib/libtachyon_pow.so")

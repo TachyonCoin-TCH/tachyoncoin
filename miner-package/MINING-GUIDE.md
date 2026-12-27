@@ -7,8 +7,9 @@ Please read "Before you start" once. TachyonCoin is new, experimental software w
 ## Before you start
 
 - You need: a computer that can stay on (Windows 10/11, macOS or Linux), about 2 GB of free RAM, 2 GB of disk, and an internet connection.
-- You do **not** need to make a wallet first. `./start-miner.sh` makes one on your computer the first time.
-- If you already use the web wallet, you can mine to it instead: `./start-miner.sh tch1YOUR_ADDRESS`.
+- You do **not** need to make a wallet first. `./start-miner.sh` makes one on your computer the first time. New miner wallets are ML-DSA-44 post-quantum wallets; the address starts with `tchq1`.
+- If you already use the web wallet, you can mine to it instead: `./start-miner.sh tchq1YOUR_ADDRESS`. A legacy `tch1` address still works.
+- Existing `tch1` wallets keep working. To move coins off an old Ed25519 address, create a new wallet and send the balance to its `tchq1` address. This does not make every old address quantum-safe: a `tch1` address whose public key is already known remains exposed until the coins are moved.
 - **Never share your wallet key file or your 24 words with anyone**, including anyone who says they are from TachyonCoin. Nobody needs them to help you mine.
 - The reference miner uses one CPU thread. Mining slows your computer a little. You can stop it at any time.
 - **Network status:** mining is open. Your node joins the real chain through the public seeds that are already listed in `SEEDS.txt` in this folder (`67.217.243.187:9733` first, then `67.217.243.187:9743`). Your node also learns other peers from the ones it meets, remembers them in `~/.tachyoncoin/peers.json`, and passes pending payments on to every peer it is connected to. If `SEEDS.txt` ever has no address, the start script refuses to mine, so you do not accidentally build a private chain whose blocks would be thrown away later.

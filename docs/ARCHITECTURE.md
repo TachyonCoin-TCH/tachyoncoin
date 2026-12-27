@@ -4,7 +4,7 @@ The implementation is C++20. Build it with CMake; the dependencies and commands 
 
 TachyonCoin has two of its own layers, and Bitcoin is the external settlement chain.
 
-The fast layer is a sequencer. It checks an Ed25519 signature and a nonce, executes the transaction, and returns a signed preconfirmation in about 400 ms. The durable layer is a proof-of-work chain. Each slot that contains transactions (and every slot, when mining is enabled) becomes a double-SHA256 block. The block pays the subsidy and the fees to the miner and commits the post-state root. Batches of those blocks are anchored to Bitcoin in an 80-byte `OP_RETURN` whose magic is `TACH`.
+The fast layer is a sequencer. It checks the transaction signature (ML-DSA-44 for new `tchq1` wallets, Ed25519 for legacy `tch1` wallets) and a nonce, executes the transaction, and returns a signed preconfirmation in about 400 ms. New wallets default to ML-DSA-44. Ed25519 remains valid. Sequencer, prover, and federation keys stay Ed25519. The durable layer is a proof-of-work chain. Each slot that contains transactions (and every slot, when mining is enabled) becomes a double-SHA256 block. The block pays the subsidy and the fees to the miner and commits the post-state root. Batches of those blocks are anchored to Bitcoin in an 80-byte `OP_RETURN` whose magic is `TACH`.
 
 The native coin is TCH. Bridge deposits never mint TCH. They credit xSAT. Withdrawals burn xSAT. Fees are TCH.
 

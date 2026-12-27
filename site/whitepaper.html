@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TachyonCoin Whitepaper: ML-DSA-44 default wallets</title>
+<meta name="description" content="TachyonCoin whitepaper notes: new wallets default to ML-DSA-44 post-quantum signatures. Legacy Ed25519 wallets remain valid.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main class="wrap narrow doc">
+<p class="muted" style="font-size:13px;letter-spacing:.14em;text-transform:uppercase">Whitepaper note · 27 December 2026</p>
+<h1>New wallets default to ML-DSA-44</h1>
+<p>This page records the wallet-default change. The full paper is in <a href="../docs/WHITEPAPER.md">docs/WHITEPAPER.md</a>. The live public whitepaper is published separately from this repository.</p>
+<p>NIST FIPS 204 ML-DSA-44 has been consensus-active on TachyonCoin mainnet since block 12,300. Live nodes report <code>pq_active</code> after that height. A transfer to a <code>tchq1</code> address, and a later ML-DSA-44 spend from that address, are accepted by current mainnet rules. This change does not alter consensus.</p>
+<p>Newly created command-line, miner-screen, and miner-package wallets default to ML-DSA-44. Those addresses start with <code>tchq1</code>. <code>tachyoncoin-wallet keygen --ed25519</code> still creates a legacy <code>tch1</code> wallet. Existing Ed25519 wallets keep loading, signing, and receiving.</p>
+<p>Holders migrate by creating a new ML-DSA-44 wallet and sending the balance to its <code>tchq1</code> address. TachyonCoin is not fully quantum-proof. Coins left on an old <code>tch1</code> address whose Ed25519 public key is already known remain exposed to a future quantum attack on that signature scheme until they are moved.</p>
+<p>ML-DSA-44 transactions are larger, about 4 KB, because the public key and signature count in full toward the 1,000,000-weight block limit. The consensus minimum fee remains an absolute floor. An uncongested chain currently accepts a fee of 4 base units. <code>tachyoncoin_estimatefee</code> can quote a recommended fee for that larger weight.</p>
+<p><a href="mine-index.html">Mine TCH</a></p>
+</main>
+</body>
+</html>

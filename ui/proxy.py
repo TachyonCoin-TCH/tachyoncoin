@@ -37,6 +37,7 @@ import wallet  # noqa: E402
 from wallet import (  # noqa: E402
     HALVING_INTERVAL,
     INITIAL_SUBSIDY,
+    SCHEME_MLDSA44,
     Wallet,
     decode_address,
     difficulty_from_bits,
@@ -46,6 +47,7 @@ from wallet import (  # noqa: E402
     next_halving_height,
     parse_amount,
     subsidy_at,
+    wallet_from_data,
 )
 
 STATIC = ROOT / "static"
@@ -386,7 +388,7 @@ def _mainnet_conf_text(data_dir: Path) -> str:
 
 
 def configured_payout(data_dir: Path) -> str | None:
-    m = re.search(r'(?m)^miner_payout\s*=\s*"(tch1[0-9a-f]{72})"', _mainnet_conf_text(data_dir))
+    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:tchq1|tch1)[0-9a-f]{72})"', _mainnet_conf_text(data_dir))
     return m.group(1) if m else None
 
 
@@ -686,16 +688,18 @@ class Bridge:
         text = secret.strip()
         if text.startswith("{"):
             payload = json.loads(text)
-            if wallet.is_encrypted_wallet(payload):
-                # Encrypted backup: decrypt with TACHYON_WALLET_PASSWORD.
-                text = wallet.seed_from_wallet_data(payload).hex()
-            else:
-                text = str(payload.get("secret_hex") or "")
+            path = self.data_dir / "wallet.json"
+            imported = wallet_from_data(payload, path=path)
+            imported.save()
+            self._swap_wallet(imported)
+            return {"ok": True, "address": imported.address}
         text = text.strip().lower()
         if len(text) != 64:
             raise ValueError("key must be 64 hex characters")
         seed = bytes.fromhex(text)
         path = self.data_dir / "wallet.json"
+        # Bare 64-hex imports stay Ed25519 so existing backups keep working.
+        # ML-DSA-44 wallets are imported from the JSON key file.
         wallet = Wallet(seed, path)
         wallet.save()
         self._swap_wallet(wallet)
@@ -767,6 +771,16 @@ class Bridge:
         )
         fees = rpc_call(self._require_url(), "tachyoncoin_getFeeSchedule", timeout=4)
         fee = as_int(fees.get("min_fee"), 1)
+        try:
+            est = rpc_call(
+                self._require_url(),
+                "tachyoncoin_estimatefee",
+                {"weight": self.wallet.transfer_weight_hint(), "scheme": self.wallet.scheme},
+                timeout=4,
+            )
+            fee = max(fee, as_int(est.get("recommended_fee"), fee), as_int(est.get("min_fee"), fee))
+        except Exception:
+            pass
         balance = as_int(account.get("balance"))
         if value + fee > balance:
             raise ValueError("not enough TCH")

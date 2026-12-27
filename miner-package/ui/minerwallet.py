@@ -25,12 +25,12 @@ from wallet import (  # noqa: E402
     file_is_encrypted_wallet,
     is_encrypted_wallet,
     seed_from_wallet_data,
+    wallet_from_data,
     wallet_password,
-    wallet_payload,
     write_private_file,
 )
 
-ADDR_RE = re.compile(r"tch1[0-9a-f]{72}")
+ADDR_RE = re.compile(r"(?:tchq1|tch1)[0-9a-f]{72}")
 
 
 def write_private(path: Path, text: str) -> None:
@@ -50,7 +50,7 @@ def load_wallet_file(path: Path):
         return None
     try:
         data = json.loads(path.read_text())
-        wallet = Wallet(seed_from_wallet_data(data, None, path), path)
+        wallet = wallet_from_data(data, None, path)
         if data.get("address") != wallet.address:
             raise ValueError("address mismatch")
         # Upgrade a legacy plaintext miner wallet once a password is configured.
@@ -68,7 +68,7 @@ def conf_payout(home: Path) -> str | None:
     conf = home / "mainnet.conf"
     if not conf.is_file():
         return None
-    m = re.search(r'(?m)^miner_payout\s*=\s*"(tch1[0-9a-f]{72})"', conf.read_text())
+    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:tchq1|tch1)[0-9a-f]{72})"', conf.read_text())
     return m.group(1) if m else None
 
 
@@ -77,13 +77,11 @@ def node_payout_key(home: Path):
 
 
 def save_local(path: Path, wallet: Wallet) -> None:
-    keep_encrypted = path.exists() and file_is_encrypted_wallet(path)
+    wallet.path = path
     try:
-        payload = wallet_payload(wallet.seed, wallet.public.hex(), wallet.address,
-                                 None, keep_encrypted=keep_encrypted, path=path)
+        wallet.save()
     except WalletPasswordError as exc:
         sys.exit(str(exc) + ". Nothing was changed.")
-    write_private(path, json.dumps(payload, indent=2) + "\n")
 
 
 def save_choice(home: Path, address: str, mode: str) -> None:
@@ -112,7 +110,9 @@ def sync_screen_wallet(home: Path, ui_dir: Path, wallet: Wallet | None) -> None:
 def key_holder(home: Path, ui_dir: Path, address: str) -> Path | None:
     for cand in (home / "miner-wallet.json", home / "mainnet-keys" / "payout.json", ui_dir / "wallet.json"):
         data = read_json(cand) if cand.exists() else None
-        if data and data.get("address") == address and (data.get("secret_hex") or is_encrypted_wallet(data)):
+        if data and data.get("address") == address and (
+            data.get("secret_hex") or data.get("seed_hex") or is_encrypted_wallet(data)
+        ):
             return cand
     return None
 
@@ -189,7 +189,8 @@ def describe(home: Path, ui_dir: Path, show_secret: bool = False) -> str:
                     secret = "(encrypted: " + str(exc) + ")"
                 out.append("Secret key (keep private): " + secret)
             else:
-                out.append("Secret key (keep private): " + str(data.get("secret_hex")))
+                secret = data.get("seed_hex") or data.get("secret_hex")
+                out.append("Secret key (keep private): " + str(secret))
     else:
         out.append("Key file:       not on this computer. The key for this address is in the wallet")
         out.append("                where the address was made (for example the web wallet's 24 words).")

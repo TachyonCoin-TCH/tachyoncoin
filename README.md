@@ -26,7 +26,7 @@ This builds the node, wallet and miner if they are missing (2 compile jobs; set 
 
 ## Transaction lifecycle
 
-1. A client builds `{sender, receiver, amount, fee, nonce}`, hashes the canonical bytes with SHA-256, signs that hash with Ed25519, and submits the transaction to the leader over JSON-RPC (`tachyoncoin_sendTransaction`).
+1. A client builds `{sender, receiver, amount, fee, nonce}`, hashes the canonical bytes with SHA-256, signs that hash, and submits the transaction to the leader over JSON-RPC (`tachyoncoin_sendTransaction`). New wallets default to NIST FIPS 204 ML-DSA-44 (`tchq1` addresses, `TACH.tx.v3`). Existing Ed25519 wallets keep signing `TACH.tx.v2` with `tch1` addresses.
 2. The leader checks the signature and the nonce, then executes the slot. Transactions declare the accounts they write. Non-overlapping lock sets run in one parallel wave; conflicting transactions run in later waves of the same slot. State is an account-based sparse Merkle tree. The leader returns a signed preconfirmation. That preconfirmation is soft.
 3. The same slot is sealed into a proof-of-work block. The header is double-SHA256. The miner who finds a nonce under the compact target receives the block subsidy plus the fees in that block. The post-state root is stored in LevelDB.
 4. When enough blocks, transactions, or time have accumulated, the leader writes the batch blob to the local data-availability directory and signs a statement with the mock prover. The statement covers `prev_root`, `new_root`, `batch_hash`, and `da_commitment`.
@@ -163,7 +163,7 @@ Running a follower without a Bitcoin RPC endpoint means that follower trusts the
 
 ## Layout
 
-C++20, one static library, four binaries. Persistence is LevelDB. Crypto is OpenSSL (SHA-256), libsodium (Ed25519), and libsecp256k1 (the federation bridge). JSON is nlohmann/json. Tests are GoogleTest.
+C++20, one static library, four binaries. Persistence is LevelDB. Crypto is OpenSSL (SHA-256), libsodium (Ed25519), vendored ML-DSA-44, and libsecp256k1 (the federation bridge). JSON is nlohmann/json. Tests are GoogleTest.
 
 | Piece | Role |
 | --- | --- |
@@ -213,6 +213,7 @@ Long-running nodes, after the demo has written configs under its data directory:
 ./build/tachyoncoin-node --config data/demo/leader.toml
 ./build/tachyoncoin-node --mine --config data/demo/leader.toml
 ./build/tachyoncoin-wallet keygen --out wallet.json
+./build/tachyoncoin-wallet keygen --ed25519 --out legacy-wallet.json
 ./build/tachyoncoin-wallet balance --wallet wallet.json --rpc http://127.0.0.1:PORT
 ./build/tachyoncoin-wallet fees --rpc http://127.0.0.1:PORT
 ./build/tachyon-miner --rpc http://127.0.0.1:PORT --blocks 1
@@ -224,7 +225,17 @@ Long-running nodes, after the demo has written configs under its data directory:
 
 The miner is a single page under `ui/`. A loopback bridge serves it, holds the wallet key, and speaks JSON-RPC to a local node. Every figure on the screen comes from that node. If nothing answers, the screen says NODE OFFLINE and START MINING stays off. The bridge binds to 127.0.0.1.
 
-`./ui/run.sh` serves the page without starting a node. `TACHYON_UI_PORT` changes the port (default 8080). `TACHYON_RPC` sets the node URL. The key is `ui/data/wallet.json`.
+`./ui/run.sh` serves the page without starting a node. `TACHYON_UI_PORT` changes the port (default 8080). `TACHYON_RPC` sets the node URL. The key is `ui/data/wallet.json`. A newly created UI wallet is ML-DSA-44. An existing Ed25519 `wallet.json` still loads and can send and receive.
+
+## Wallets and post-quantum signatures
+
+New wallets created by `tachyoncoin-wallet keygen`, the miner screen, and the miner package default to ML-DSA-44. Those addresses start with `tchq1`. Pass `--ed25519` to `keygen` to make a legacy `tch1` wallet. Existing Ed25519 wallets keep loading, signing, and receiving.
+
+ML-DSA-44 has been consensus-active on mainnet since block 12,300. Live nodes already accept a transfer to a `tchq1` address and a later ML-DSA-44 spend from that address. This change does not alter consensus rules.
+
+ML-DSA-44 transactions are larger (about 4 KB) because the public key and signature count in full toward block weight. The consensus minimum fee is still an absolute floor, currently 4 base units on an uncongested chain, so a wallet that pays `min_fee` still produces an accepted transaction. `tachyoncoin_estimatefee` can take `weight` or `scheme=ml-dsa-44` so the recommended fee follows that larger size.
+
+This does **not** make TachyonCoin fully quantum-proof. Coins left on an old `tch1` address stay spendable with Ed25519. If that Ed25519 public key is already known, a future quantum computer that can break Ed25519 could forge spends from that address. Moving the balance to a new `tchq1` address removes that particular exposure for coins that have not yet revealed an ML-DSA secret. Holders migrate by creating a new ML-DSA-44 wallet and sending the balance to its `tchq1` address.
 
 START MINING asks the leader to extend the chain. The large figure is the wallet balance in TCH. The first visit creates or imports a key, picks testnet or regtest, and sets the payout address to that wallet. M toggles mining and C copies the address when a text field is not focused. The reward line follows the node. On the production schedule that is 50 TCH, halved every 300,000 blocks.
 

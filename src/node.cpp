@@ -4418,6 +4418,18 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             }
             uint64_t sample_weight = 200;
             if (!node.mempool.empty()) sample_weight = tx_weight(node.mempool.front().tx);
+            if (params.is_object() && params.contains("weight")) {
+                uint64_t asked = 0;
+                if (params["weight"].is_number_unsigned()) asked = params["weight"].get<uint64_t>();
+                else if (params["weight"].is_number_integer() && params["weight"].get<int64_t>() > 0)
+                    asked = static_cast<uint64_t>(params["weight"].get<int64_t>());
+                else if (params["weight"].is_string()) asked = std::stoull(params["weight"].get<std::string>());
+                const uint64_t cap = node.cfg.consensus.max_block_weight ? node.cfg.consensus.max_block_weight : kMaxBlockWeight;
+                if (asked > 0 && asked <= cap) sample_weight = asked;
+            } else if (params.is_object() && params.contains("scheme")) {
+                const std::string scheme = params["scheme"].is_string() ? params["scheme"].get<std::string>() : "";
+                if (scheme == "ml-dsa-44" || scheme == "mldsa44" || scheme == "pq") sample_weight = 4100;
+            }
             const uint64_t rec = recommended_fee(floor, sample_weight, median_rate);
             uint64_t tip_weight = block_weight(node.tip());
             result = {{"min_fee", std::to_string(floor)},

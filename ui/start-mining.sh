@@ -9,7 +9,7 @@
 #   TACHYON_HOME=...      key, config and chain folder (default ~/.tachyoncoin)
 #   TACHYON_NODE_MINE=1   let the node seal a block every slot on its own, with no START MINING click
 #   TACHYON_UI_PORT=8080  port of the miner screen
-#   TACHYON_PAYOUT=tch1...    pay the block subsidy to this wallet address (for example from the web wallet)
+#   TACHYON_PAYOUT=tchq1...   pay the block subsidy to this wallet address (legacy tch1 addresses also work)
 #   TACHYON_ADDNODE=HOST:9733 join this peer (comma-separate several)
 #   TACHYON_NODE_START_TIMEOUT=600  seconds to wait for RPC while the node loads its saved chain
 set -euo pipefail
@@ -81,7 +81,7 @@ if [[ "$NETWORK" == "mainnet" ]]; then
     rm -rf "$ROOT/build"
   fi
   WANT=()
-  for target in tachyoncoin-node tachyoncoin-wallet tachyon-miner; do
+  for target in tachyoncoin-node tachyoncoin-wallet tachyon-miner tachyon_pow; do
     find_bin "$target" >/dev/null || WANT+=("$target")
   done
   if (( ${#WANT[@]} > 0 )); then
@@ -128,8 +128,8 @@ print("Wrote " + str(conf))
 PY
   fi
 
-  # Optional: TACHYON_PAYOUT=tch1... pays the block subsidy to a wallet you already have (for example the
-  # Receive address of the web wallet), and TACHYON_ADDNODE=HOST:9733[,HOST2:9733] joins those peers.
+  # Optional: TACHYON_PAYOUT=tchq1... (or a legacy tch1 address) pays the block subsidy to a wallet you
+  # already have, and TACHYON_ADDNODE=HOST:9733[,HOST2:9733] joins those peers.
   # Both are written into your local config on every start.
   if [[ -n "${TACHYON_PAYOUT:-}" || -n "${TACHYON_ADDNODE:-}" ]]; then
     python3 - "$CONF" <<'PY'
@@ -140,8 +140,8 @@ text = conf.read_text()
 payout = os.environ.get("TACHYON_PAYOUT", "").strip()
 peers = [p.strip() for p in os.environ.get("TACHYON_ADDNODE", "").split(",") if p.strip()]
 if payout:
-    if not re.fullmatch(r"tch1[0-9a-f]{72}", payout):
-        sys.exit("TACHYON_PAYOUT is not a TachyonCoin address (it starts with tch1 and is 76 characters long).")
+    if not re.fullmatch(r"(?:tchq1|tch1)[0-9a-f]{72}", payout):
+        sys.exit("TACHYON_PAYOUT is not a TachyonCoin address (new wallets start with tchq1; legacy wallets start with tch1).")
     text, n = re.subn(r'(?m)^miner_payout = .*$', 'miner_payout = "' + payout + '"', text, count=1)
     if n != 1:
         sys.exit("miner_payout line not found in " + str(conf))
@@ -208,7 +208,7 @@ wallet = data / "wallet.json"
 if not wallet.exists():
     fd = os.open(wallet, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as handle:
-        json.dump({"secret_hex": payout["secret_hex"], "public_hex": payout["public_hex"], "address": payout["address"]}, handle, indent=2)
+        json.dump(payout, handle, indent=2)
         handle.write("\n")
 elif json.loads(wallet.read_text()).get("address") not in (payout["address"], os.environ.get("TACHYON_PAYOUT", "").strip()):
     print("WARNING: the screen wallet is not the payout wallet, so its balance will not show your mining income.", file=sys.stderr)
@@ -236,10 +236,10 @@ else
     rm -rf "$ROOT/build"
   fi
   NODE="$(find_bin tachyoncoin-node || true)"
-  if [[ -z "$NODE" ]]; then
+  if [[ -z "$NODE" || ! -f "$ROOT/build/libtachyon_pow.so" ]]; then
     echo "Building tachyoncoin-node..."
     cmake -S "$ROOT" -B "$ROOT/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$(pick_cxx)"
-    cmake --build "$ROOT/build" -j"$(nproc)" --target tachyoncoin-node
+    cmake --build "$ROOT/build" -j"$(nproc)" --target tachyoncoin-node tachyoncoin-wallet tachyon_pow
     NODE="$ROOT/build/tachyoncoin-node"
   fi
   UI_DATA="$UI/data"

@@ -41,6 +41,24 @@ target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44 ${SODI
 target_link_libraries(tachyoncoin_mldsa44 PUBLIC ${SODIUM_LIBRARIES})
 set_property(TARGET tachyoncoin_mldsa44 PROPERTY POSITION_INDEPENDENT_CODE ON)
 
+# ML-KEM-768 (FIPS 203), PQClean clean C, vendored like third_party/mldsa44.
+add_library(tachyoncoin_mlkem768 STATIC
+    third_party/mlkem768/cbd.c
+    third_party/mlkem768/fips202.c
+    third_party/mlkem768/indcpa.c
+    third_party/mlkem768/kem.c
+    third_party/mlkem768/ntt.c
+    third_party/mlkem768/poly.c
+    third_party/mlkem768/polyvec.c
+    third_party/mlkem768/randombytes.c
+    third_party/mlkem768/reduce.c
+    third_party/mlkem768/symmetric-shake.c
+    third_party/mlkem768/verify.c
+)
+target_include_directories(tachyoncoin_mlkem768 PUBLIC third_party/mlkem768 ${SODIUM_INCLUDE_DIRS})
+target_link_libraries(tachyoncoin_mlkem768 PUBLIC ${SODIUM_LIBRARIES})
+set_property(TARGET tachyoncoin_mlkem768 PROPERTY POSITION_INDEPENDENT_CODE ON)
+
 # RandomX v1.2.1, vendored like third_party/mldsa44. Portable interpreter plus
 # x86-64 JIT when the host is amd64. Light mode uses the 256 MB cache; fast mode
 # builds the ~2 GB dataset.
@@ -106,6 +124,7 @@ add_library(tachyoncoin
     src/sha256_ni.cpp
     src/network.cpp
     src/p2p.cpp
+    src/p2p_crypto.cpp
     src/pow.cpp
     src/randomx.cpp
     src/fees.cpp
@@ -122,7 +141,7 @@ add_library(tachyoncoin
     src/demo.cpp
 )
 target_include_directories(tachyoncoin PUBLIC include ${SODIUM_INCLUDE_DIRS} ${SECP256K1_INCLUDE_DIRS} ${LEVELDB_INCLUDE})
-target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 tachyoncoin_randomx OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
+target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 tachyoncoin_mlkem768 tachyoncoin_randomx OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
     nlohmann_json::nlohmann_json CURL::libcurl ${LEVELDB_LIB} pthread)
 
 add_executable(tachyoncoin-node src/main_node.cpp)
@@ -146,7 +165,7 @@ add_executable(tachyoncoin-demo src/main_demo.cpp)
 target_link_libraries(tachyoncoin-demo PRIVATE tachyoncoin)
 
 enable_testing()
-add_executable(tachyoncoin_tests tests/tachyoncoin_tests.cpp)
+add_executable(tachyoncoin_tests tests/tachyoncoin_tests.cpp tests/p2p_crypto_tests.cpp)
 target_compile_definitions(tachyoncoin_tests PRIVATE TACHYONCOIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tachyoncoin_tests PRIVATE tachyoncoin GTest::gtest GTest::gtest_main)
 include(GoogleTest)
@@ -158,6 +177,9 @@ target_link_libraries(tachyoncoin-gen-corpus PRIVATE tachyoncoin)
 add_executable(tachyoncoin-bench bench/state_transition_bench.cpp)
 target_link_libraries(tachyoncoin-bench PRIVATE tachyoncoin)
 
+add_executable(tachyoncoin-p2p-bench bench/p2p_crypto_bench.cpp)
+target_link_libraries(tachyoncoin-p2p-bench PRIVATE tachyoncoin)
+
 if(TACHYON_FUZZ)
     foreach(fuzz_target
             fuzz_tx_deserialize
@@ -165,7 +187,8 @@ if(TACHYON_FUZZ)
             fuzz_rpc_json
             fuzz_merkle_proof
             fuzz_tach_opreturn
-            fuzz_state_transition)
+            fuzz_state_transition
+            fuzz_p2p_frame)
         add_executable(${fuzz_target} fuzz/${fuzz_target}.cpp)
         target_compile_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)
         target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)

@@ -1,4 +1,5 @@
 #include "tachyoncoin/p2p.hpp"
+#include "tachyoncoin/p2p_crypto.hpp"
 #include "tachyoncoin/types.hpp"
 
 #include <arpa/inet.h>
@@ -10,6 +11,7 @@
 #include <unistd.h>
 
 #include <nlohmann/json.hpp>
+#include <sodium.h>
 
 #include <algorithm>
 #include <array>
@@ -325,6 +327,17 @@ struct P2pNode::Impl {
         std::atomic<uint16_t> listen_port{0};
         std::atomic<uint64_t> txs{0}, blocks{0};
         std::atomic<uint64_t> est_height{0};  // v1 peers: best guess of their height (version + what they fetched)
+        std::atomic<bool> encrypted{false};
+        std::string session_id;
+        std::string peer_identity;
+        std::array<uint8_t, 32> send_key{};
+        std::array<uint8_t, 32> recv_key{};
+        uint64_t send_nonce = 0;
+        uint64_t recv_nonce = 0;
+        uint64_t send_bytes = 0;
+        uint64_t recv_bytes = 0;
+        std::vector<uint8_t> local_version;
+        std::vector<uint8_t> remote_version;
         std::mutex wmu;  // serializes writes and guards fd against close/reuse
         std::mutex kmu;
         std::set<Hash> known;
@@ -409,6 +422,8 @@ struct P2pNode::Impl {
     uint64_t local_nonce = 0;
     int64_t last_dns = 0;
     std::atomic<bool> dirty{false};  // address book changed since the last save
+    P2pIdentity identity{};
+    std::atomic<int> handshakes{0};
 
     std::mutex qmu;
     std::condition_variable qcv;
@@ -574,6 +589,21 @@ struct P2pNode::Impl {
         if (bytes.size() > 8 * 1024 * 1024) return false;  // bounded send: refuse oversized frames
         std::lock_guard lock(p->wmu);
         if (p->fd < 0) return false;
+        if (p->encrypted.load()) {
+            if (p->send_nonce == UINT64_MAX) return false;
+            auto boxed = p2p_aead_seal(p->send_key, p->send_nonce, bytes.data(), bytes.size());
+            std::vector<uint8_t> rec;
+            append_u32(rec, static_cast<uint32_t>(boxed.size()));
+            rec.insert(rec.end(), boxed.begin(), boxed.end());
+            if (!write_all(p->fd, rec.data(), rec.size())) return false;
+            p->send_bytes += bytes.size();
+            ++p->send_nonce;
+            if (p->send_nonce % kP2pRekeyMessages == 0 || p->send_bytes >= kP2pRekeyBytes) {
+                p2p_rekey(p->send_key, p->send_nonce);
+                p->send_bytes = 0;
+            }
+            return true;
+        }
         return write_all(p->fd, bytes.data(), bytes.size());
     }
     std::vector<std::shared_ptr<Peer>> ready_peers() const {
@@ -1737,6 +1767,156 @@ struct P2pNode::Impl {
         qcv.notify_one();
     }
 
+    bool identity_pinned(const std::shared_ptr<Peer>& p, const Pubkey& id) const {
+        if (cfg.identity_pins.empty()) return true;
+        std::string hex = hex_encode(id);
+        std::string ep = p->inbound ? p->name : p->dialed;
+        bool any_for_peer = false;
+        for (const auto& pin : cfg.identity_pins) {
+            auto eq = pin.find('=');
+            if (eq == std::string::npos) {
+                if (pin == hex) return true;
+                continue;
+            }
+            if (pin.substr(0, eq) == ep || pin.substr(0, eq) == p->ip) {
+                any_for_peer = true;
+                if (pin.substr(eq + 1) == hex) return true;
+            }
+        }
+        // A bare identity pin list requires a match. host:port pins apply only to that peer.
+        if (!any_for_peer) {
+            for (const auto& pin : cfg.identity_pins)
+                if (pin.find('=') == std::string::npos) return false;
+            return true;
+        }
+        return false;
+    }
+
+    bool read_plain_frame(int fd, std::string& name, std::vector<uint8_t>& payload, const std::shared_ptr<Peer>& p) {
+        uint8_t hdr[24];
+        if (!read_all(fd, hdr, 24)) return false;
+        if (!std::equal(cfg.magic.begin(), cfg.magic.end(), hdr)) return false;
+        char cmd[13]{};
+        std::memcpy(cmd, hdr + 4, 12);
+        uint32_t len = read_u32(hdr + 16);
+        if (len > 2'000'000) {
+            misbehave(p, 20, "oversized message");
+            return false;
+        }
+        payload.assign(len, 0);
+        if (len && !read_all(fd, payload.data(), len)) return false;
+        Hash sum = sha256d(payload.data(), payload.size());
+        if (!p2p_const_equal(sum.data(), hdr + 20, 4)) {
+            misbehave(p, 20, "bad checksum");
+            return false;
+        }
+        name = cmd;
+        return true;
+    }
+
+    bool read_encrypted_frame(int fd, std::string& name, std::vector<uint8_t>& payload, const std::shared_ptr<Peer>& p) {
+        uint8_t lenb[4];
+        if (!read_all(fd, lenb, 4)) return false;
+        uint32_t len = read_u32(lenb);
+        if (len > kP2pMaxEncPayload || len < kP2pEncTagBytes + 24) {
+            misbehave(p, 20, "oversized encrypted frame");
+            return false;
+        }
+        std::vector<uint8_t> boxed(len);
+        if (!read_all(fd, boxed.data(), len)) return false;
+        if (p->recv_nonce == UINT64_MAX) return false;
+        auto plain = p2p_aead_open(p->recv_key, p->recv_nonce, boxed.data(), boxed.size());
+        if (!plain) {
+            misbehave(p, 20, "encrypted frame auth failed");
+            return false;
+        }
+        ++p->recv_nonce;
+        p->recv_bytes += plain->size();
+        if ((p->recv_nonce % kP2pRekeyMessages) == 0 || p->recv_bytes >= kP2pRekeyBytes) {
+            p2p_rekey(p->recv_key, p->recv_nonce);
+            p->recv_bytes = 0;
+        }
+        auto decoded = p2p_decode_plain_frame(plain->data(), plain->size(), cfg.magic);
+        if (decoded.status != P2pFrameStatus::Ok) {
+            misbehave(p, 20, "bad encrypted inner frame");
+            return false;
+        }
+        name = decoded.command;
+        payload = std::move(decoded.payload);
+        return true;
+    }
+
+    bool read_frame(int fd, std::string& name, std::vector<uint8_t>& payload, const std::shared_ptr<Peer>& p) {
+        if (p->encrypted.load()) return read_encrypted_frame(fd, name, payload, p);
+        return read_plain_frame(fd, name, payload, p);
+    }
+
+    bool run_handshake(const std::shared_ptr<Peer>& p) {
+        if (handshakes.load() >= kP2pMaxConcurrentHandshakes) return false;
+        ++handshakes;
+        struct Guard {
+            std::atomic<int>& n;
+            ~Guard() { --n; }
+        } guard{handshakes};
+        int fd = p->fd;
+        timeval tv{};
+        tv.tv_sec = kP2pHandshakeTimeoutMs / 1000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string name;
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> hello, reply;
+        P2pHybridKeys keys;
+        if (!p->inbound) {
+            auto init = p2p_hybrid_begin();
+            hello = init.hello;
+            if (!send(p, "ekex1", hello)) return false;
+            if (!read_plain_frame(fd, name, payload, p) || name != "ekex2") return false;
+            reply = payload;
+            auto transcript = p2p_handshake_transcript(cfg.magic, p->local_version, p->remote_version, hello, reply);
+            auto derived = p2p_hybrid_finish_initiator(init, reply, transcript, true);
+            if (!derived) return false;
+            keys = *derived;
+            sodium_memzero(init.x_sk.data(), init.x_sk.size());
+            if (!init.kem_sk.empty()) sodium_memzero(init.kem_sk.data(), init.kem_sk.size());
+        } else {
+            if (!read_plain_frame(fd, name, payload, p) || name != "ekex1") return false;
+            hello = payload;
+            auto resp = p2p_hybrid_respond(hello);
+            if (!resp) return false;
+            reply = resp->reply;
+            if (!send(p, "ekex2", reply)) return false;
+            auto transcript = p2p_handshake_transcript(cfg.magic, p->remote_version, p->local_version, hello, reply);
+            auto derived = p2p_hybrid_finish_responder(*resp, hello, transcript, true);
+            if (!derived) return false;
+            keys = *derived;
+            sodium_memzero(resp->x_sk.data(), resp->x_sk.size());
+            sodium_memzero(resp->x_ss.data(), resp->x_ss.size());
+            sodium_memzero(resp->kem_ss.data(), resp->kem_ss.size());
+        }
+        p->send_key = keys.send;
+        p->recv_key = keys.recv;
+        p->send_nonce = 0;
+        p->recv_nonce = 0;
+        p->session_id = hex_encode(keys.session_id);
+        // Key confirmation under the new directional keys, still carried as framed commands.
+        auto transcript = p2p_handshake_transcript(
+            cfg.magic, p->inbound ? p->remote_version : p->local_version,
+            p->inbound ? p->local_version : p->remote_version, hello, reply);
+        Hash conf = sha256(std::vector<uint8_t>(transcript.begin(), transcript.end()));
+        std::vector<uint8_t> mac(conf.begin(), conf.begin() + 16);
+        p->encrypted = true;
+        if (!p->inbound) {
+            if (!send(p, "ekexf", mac)) return false;
+            if (!read_frame(fd, name, payload, p) || name != "ekexf" || payload.size() != 16) return false;
+            if (!p2p_const_equal(payload.data(), mac.data(), 16)) return false;
+        } else {
+            if (!read_frame(fd, name, payload, p) || name != "ekexf" || payload.size() != 16) return false;
+            if (!p2p_const_equal(payload.data(), mac.data(), 16)) return false;
+            if (!send(p, "ekexf", mac)) return false;
+        }
+        return true;
+    }
+
     void session(const std::shared_ptr<Peer>& p) {
         int fd = p->fd;
         timeval tv{};
@@ -1747,39 +1927,46 @@ struct P2pNode::Impl {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        std::vector<uint8_t> version;
-        append_u32(version, kP2pProtocolVersion);  // old nodes do not read this field
-        append_u64(version, 1);
-        append_u64(version, now_ms() / 1000);
-        append_u64(version, cfg.height ? cfg.height() : 0);
-        version.insert(version.end(), cfg.genesis.begin(), cfg.genesis.end());  // must stay last (old nodes read the tail)
+        P2pVersionAd ad;
+        ad.version = kP2pProtocolVersion;
+        ad.services = 1;
+        ad.time = now_ms() / 1000;
+        ad.height = cfg.height ? cfg.height() : 0;
+        ad.features = cfg.encryption == P2pEncryptionMode::Off ? 0 : kP2pFeatureEncrypt;
+        ad.nonce = local_nonce;
+        ad.enc_mode = p2p_encryption_code(cfg.encryption);
+        ad.genesis = cfg.genesis;
+        auto version = encode_p2p_version(ad, cfg.magic, &identity);
+        p->local_version = version;
         if (!send(p, "version", version)) return;
+        bool version_done = false;
         while (!stop.load()) {
-            uint8_t hdr[24];
-            if (!read_all(fd, hdr, 24)) break;
-            if (!std::equal(cfg.magic.begin(), cfg.magic.end(), hdr)) break;
+            std::string name;
+            std::vector<uint8_t> payload;
+            if (!read_frame(fd, name, payload, p)) break;
             char cmd[13]{};
-            std::memcpy(cmd, hdr + 4, 12);
-            uint32_t len = read_u32(hdr + 16);
-            if (len > 2'000'000) {
-                misbehave(p, 20, "oversized message");
-                break;
-            }
-            std::vector<uint8_t> payload(len);
-            if (len && !read_all(fd, payload.data(), len)) break;
-            Hash sum = sha256d(payload.data(), payload.size());
-            if (!std::equal(sum.begin(), sum.begin() + 4, hdr + 20)) {
-                misbehave(p, 20, "bad checksum");
-                break;
-            }
-            std::string name(cmd);
+            std::memcpy(cmd, name.c_str(), std::min<size_t>(12, name.size()));
+            (void)cmd;
             if (name == "version") {
-                if (payload.size() < 4 + 8 + 8 + 8 + 32) break;
-                Hash remote{};
-                std::memcpy(remote.data(), payload.data() + payload.size() - 32, 32);
-                if (remote != cfg.genesis) break;
-                p->version = read_u32(payload.data());
-                p->est_height = read_u64(payload.data() + 20);
+                auto decoded = decode_p2p_version(payload, cfg.magic);
+                if (!decoded) break;
+                if (decoded->genesis != cfg.genesis) break;
+                p->remote_version = payload;
+                p->version = decoded->version;
+                p->est_height = decoded->height;
+                if (decoded->v4) p->peer_identity = hex_encode(decoded->identity);
+                if (decoded->v4 && !identity_pinned(p, decoded->identity)) break;
+                bool local_enc = cfg.encryption != P2pEncryptionMode::Off;
+                bool peer_enc = decoded->encrypt;
+                if (cfg.encryption == P2pEncryptionMode::Require && !peer_enc) break;
+                if (local_enc && peer_enc) {
+                    if (version_done) break;
+                    if (!run_handshake(p)) break;
+                    timeval idle{};
+                    idle.tv_sec = kIdleSeconds;
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
+                }
+                version_done = true;
                 if (!send(p, "verack", {})) break;
                 if (p->version.load() >= 2) {
                     std::vector<uint8_t> hello;
@@ -1791,7 +1978,10 @@ struct P2pNode::Impl {
                     append_u64(hello, 0);  // reserved
                     send(p, "hello2", hello);
                 }
-            } else if (name == "verack") {
+                continue;
+            }
+            if (!version_done) break;
+            if (name == "verack") {
                 if (p->ready.exchange(true)) continue;
                 if (!p->inbound && !p->dialed.empty()) dial_ok(p->dialed);
                 // Ask from a little below our tip, so a peer on a different branch sends the fork point.
@@ -2302,6 +2492,7 @@ void P2pNode::start() {
     getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
     impl_->listen_fd = fd;
     impl_->bound = impl_->cfg.bind_host + ":" + std::to_string(ntohs(addr.sin_port));
+    impl_->identity = P2pIdentity::load_or_create(impl_->cfg.identity_file);
     impl_->load_peers();
     impl_->track(std::thread([this] { impl_->accept_loop(); }));
     impl_->track(std::thread([this] { impl_->maintain(); }));
@@ -2353,6 +2544,9 @@ std::vector<PeerInfo> P2pNode::peers() const {
         i.txs_received = p->txs.load();
         i.blocks_received = p->blocks.load();
         i.height = p->est_height.load();
+        i.encrypted = p->encrypted.load();
+        i.session_id = p->session_id;
+        i.peer_identity = p->peer_identity;
         out.push_back(i);
     }
     return out;

@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 target="${1:-}"
 seconds="${2:-60}"
 if [[ -z "$target" ]]; then
-  echo "usage: $0 <fuzz_tx_deserialize|fuzz_block_deserialize|fuzz_rpc_json|fuzz_merkle_proof|fuzz_tach_opreturn|fuzz_state_transition> [seconds]" >&2
+  echo "usage: $0 <fuzz_tx_deserialize|fuzz_block_deserialize|fuzz_rpc_json|fuzz_merkle_proof|fuzz_tach_opreturn|fuzz_state_transition|fuzz_p2p_frame> [seconds]" >&2
   exit 2
 fi
 

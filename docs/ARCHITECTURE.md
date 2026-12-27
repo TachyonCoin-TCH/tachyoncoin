@@ -108,6 +108,8 @@ The anchor transaction pays for itself from the anchor wallet and carries the 80
 
 ## Nodes
 
+P2P protocol v4 adds optional session encryption on top of the v3 relay. After `version`, two nodes that both offer encryption run X25519 and ML-KEM-768, derive directional ChaCha20-Poly1305 keys from both shared secrets and a transcript that includes the advertised `version` bytes, and then encrypt every later frame. `p2p_encryption = prefer` keeps plaintext fallback for v3 peers. The change is not a consensus rule.
+
 The leader holds the sequencer, prover, and federation secrets. It writes blocks, batches, and the mempool to LevelDB. On startup it loads the newest valid state snapshot when one is present, then replays only the tail. If the snapshot is missing or corrupt, it falls back to a full genesis replay. Either path checks stored state roots and restores the same GHOSTDAG metadata, selected chain, and account state. RPC port 9732 is bound only after that bootstrap finishes, so clients are refused instead of queued while the node is still loading. Periodic snapshots are written every 1000 blocks and on a clean stop.
 
 The follower has the same genesis block and the same public keys. It pulls blocks and batches over the leader's JSON-RPC, checks proof of work, re-executes every block, and checks every proof. With Bitcoin RPC configured, it also refuses a deposit credit unless Core shows the payment, the `TACH` deposit marker, and enough confirmations.

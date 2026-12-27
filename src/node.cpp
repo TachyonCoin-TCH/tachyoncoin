@@ -3758,6 +3758,9 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     else cfg.p2p_enabled = cfg.network != NetworkKind::Regtest;
     cfg.p2p_listen = get("root", "p2p_listen");
     if (cfg.p2p_listen.empty() && cfg.p2p_enabled) cfg.p2p_listen = "127.0.0.1:" + std::to_string(params.p2p_port);
+    cfg.p2p_encryption = get("root", "p2p_encryption", "prefer");
+    if (cfg.p2p_encryption != "prefer" && cfg.p2p_encryption != "require" && cfg.p2p_encryption != "off")
+        throw Error("p2p_encryption must be prefer, require, or off");
     auto csv = [](std::string raw) {
         std::vector<std::string> out;
         raw = trim(raw);
@@ -3774,6 +3777,7 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.connect_peers = csv(get("root", "connect"));
     cfg.dns_seeds = csv(get("root", "dnsseed"));
     cfg.seed_nodes = csv(get("root", "seednode"));
+    cfg.p2p_pins = csv(get("root", "p2p_pin"));
     cfg.mode = get("root", "mode", "leader");
     cfg.rpc_token = get("root", "rpc_token");
     cfg.peer_url = get("root", "peer_url");
@@ -4927,11 +4931,15 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                                    {"listen_port", p.listen_port}, {"ban_score", p.ban_score},
                                    {"connected_ms", p.connected_ms}, {"txs_received", p.txs_received},
                                    {"blocks_received", p.blocks_received},
-                                   {"height", p.height}});
+                                   {"height", p.height},
+                                   {"encrypted", p.encrypted},
+                                   {"session_id", p.session_id},
+                                   {"peer_identity", p.peer_identity}});
             }
             result = {{"count", arr.size()}, {"peers", arr}};
         } else if (method == "tachyoncoin_getNetworkInfo") {
             nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
+            net["p2p_encryption"] = shared.node->cfg.p2p_encryption;
             if (shared.p2p) {
                 auto st = shared.p2p->stats();
                 net["listen"] = shared.p2p->bound();
@@ -5655,6 +5663,8 @@ Handle start(NodeConfig cfg) {
         pc.connect = shared->node->cfg.connect_peers;
         pc.dns_seeds = shared->node->cfg.dns_seeds;
         pc.seed_nodes = shared->node->cfg.seed_nodes;
+        pc.encryption = parse_p2p_encryption(shared->node->cfg.p2p_encryption);
+        pc.identity_pins = shared->node->cfg.p2p_pins;
         // Extra seeds, one HOST:PORT per line, in <datadir>/seeds.txt (lines starting with # are skipped).
         if (!shared->node->cfg.data_dir.empty()) {
             std::ifstream seeds(shared->node->cfg.data_dir + "/seeds.txt");
@@ -5664,6 +5674,7 @@ Handle start(NodeConfig cfg) {
                 if (!line.empty() && line[0] != '#') pc.seed_nodes.push_back(line);
             }
             pc.peers_file = shared->node->cfg.data_dir + "/peers.json";
+            pc.identity_file = shared->node->cfg.data_dir + "/p2p_identity";
         }
         pc.max_reorg_depth = kMaxReorgDepth;
         pc.height = [shared] {

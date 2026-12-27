@@ -905,7 +905,7 @@ TEST(Net, ThreeNodesRelayDiscoveryAndSoftReceipt) {
     EXPECT_EQ(mp["size"], 0);
     auto net = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
     EXPECT_GE(net["outbound"].get<int>(), 2) << net.dump();
-    EXPECT_EQ(net["protocol_version"], 3);
+    EXPECT_EQ(net["protocol_version"], 4);
     A.stop(); B.stop(); C.stop();
     // The address book is persisted and includes C (learned by gossip).
     std::ifstream peers(da / "peers.json");
@@ -4343,7 +4343,7 @@ TEST(Phase1, PersistentGossipAndCompactBlocks) {
     auto peers = l2_call(B.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
     ASSERT_GE(peers["count"].get<uint64_t>(), 1u);
     EXPECT_EQ(peers["peers"][0]["ready"], true);
-    EXPECT_EQ(peers["peers"][0]["version"], 3);
+    EXPECT_EQ(peers["peers"][0]["version"], 4);
 
     auto head = l2_call(A.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
     const std::string cid = head["chain_id"].get<std::string>();

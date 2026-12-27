@@ -4,6 +4,9 @@
 chain_id = "tachyoncoin-dev"
 data_dir = "data/leader"
 listen = "127.0.0.1:18420"
+# prefer encrypts with upgraded peers and still talks plaintext to older nodes.
+# require refuses a plaintext peer. off disables encryption.
+p2p_encryption = "prefer"
 mode = "leader"
 peer_url = ""
 slot_ms = 400

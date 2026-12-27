@@ -92,6 +92,8 @@ struct NodeConfig {
     std::string listen = "127.0.0.1:0";
     std::string p2p_listen;
     bool p2p_enabled = false;
+    std::string p2p_encryption = "prefer";  // prefer | require | off
+    std::vector<std::string> p2p_pins;
     std::vector<std::string> addnode;
     std::vector<std::string> connect_peers;
     std::vector<std::string> dns_seeds;

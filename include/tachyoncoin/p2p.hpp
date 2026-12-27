@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tachyoncoin/network.hpp"
+#include "tachyoncoin/p2p_crypto.hpp"
 #include "tachyoncoin/types.hpp"
 
 #include <algorithm>
@@ -19,7 +20,9 @@ namespace tachyoncoin {
 //   3 = persistent sessions with ping/pong, compact blocks (cmpctblock/getblocktxn/blocktxn),
 //       and DAG-tip inventory. Old nodes ignore commands they do not know, so a v3 node talks
 //       to a v1/v2 node using only the messages that peer understands.
-inline constexpr uint32_t kP2pProtocolVersion = 3;
+//   4 = optional hybrid X25519+ML-KEM-768 session encryption. The version payload keeps the
+//       genesis hash last so v3 nodes still accept it. Encryption is negotiated after version.
+inline constexpr uint32_t kP2pProtocolVersion = 4;
 
 enum class TxVerdict {
     Accepted,     // new valid tx, added to the mempool: relay it
@@ -44,6 +47,9 @@ struct PeerInfo {
     uint64_t txs_received = 0;
     uint64_t blocks_received = 0;
     uint64_t height = 0;  // best estimate of the peer's chain height (from its version message); RPC info only
+    bool encrypted = false;
+    std::string session_id;     // hex of the handshake transcript KDF output; empty if plaintext
+    std::string peer_identity;  // hex Ed25519 identity advertised in a v4 version message
 };
 
 // Select up to max_select candidate IPv4 addresses while capping non-loopback
@@ -112,6 +118,9 @@ struct P2pConfig {
     std::function<std::optional<uint64_t>(const Hash&)> block_height;  // height of a block on our best chain
     std::function<std::vector<Hash>()> dag_tips;
     std::function<std::vector<Transaction>()> mempool_txs;
+    P2pEncryptionMode encryption = P2pEncryptionMode::Prefer;
+    std::string identity_file;            // 32-byte seed; created if missing
+    std::vector<std::string> identity_pins;  // hex identity, or host:port=hex
 };
 
 class P2pNode {

@@ -163,7 +163,15 @@ Running a follower without a Bitcoin RPC endpoint means that follower trusts the
 
 ## Layout
 
-C++20, one static library, four binaries. Persistence is LevelDB. Crypto is OpenSSL (SHA-256), libsodium (Ed25519), vendored ML-DSA-44, and libsecp256k1 (the federation bridge). JSON is nlohmann/json. Tests are GoogleTest.
+C++20, one static library, four binaries. Persistence is LevelDB. Crypto is OpenSSL (SHA-256), libsodium (Ed25519 and the P2P AEAD), vendored ML-DSA-44, vendored ML-KEM-768, and libsecp256k1 (the federation bridge). JSON is nlohmann/json. Tests are GoogleTest.
+
+## Peer-to-peer encryption
+
+Protocol v4 can encrypt a session after the existing `version` exchange. Two upgraded nodes run a hybrid handshake: X25519 plus ML-KEM-768 (FIPS 203), with both shared secrets combined by HKDF-SHA256 over a transcript hash, in the same spirit as TLS X25519MLKEM768. Application messages then use ChaCha20-Poly1305 with a separate key and counter for each direction. The genesis hash stays the last 32 bytes of `version`, so a v3 node still accepts a v4 advertisement and the two sides continue in plaintext.
+
+`p2p_encryption` is `prefer` (default), `require`, or `off`. `prefer` encrypts when the peer also offers encryption and otherwise stays compatible with older nodes. `require` drops a peer that will not encrypt. `off` speaks plaintext. This is a relay change. It does not change consensus.
+
+The session protects against passive eavesdropping, including harvest-now-decrypt-later of recorded traffic, and against an on-path attacker who can only tamper with ciphertext. Each node has an Ed25519 identity key used to sign its v4 `version` fields, and operators can pin those keys for seed nodes. `tachyoncoin_getPeerInfo` reports whether a peer is encrypted, the session id, and the peer identity. Without a pin, the handshake is not a substitute for a public-key directory: an active man-in-the-middle can still sit between two peers that do not authenticate each other. Encryption also does not stop Sybil identities or eclipse attacks. A `prefer` node that is shown a rewritten v3 `version` will still fall back to plaintext, which is required so old nodes can sync during rollout.
 
 | Piece | Role |
 | --- | --- |
@@ -289,6 +297,7 @@ Targets:
 | `fuzz_merkle_proof` | Merkle branches, plus `prove` against a small state |
 | `fuzz_tach_opreturn` | `TACH` anchor and deposit payloads, including inside a script |
 | `fuzz_state_transition` | A sequence of transactions or one block, applied by the parallel executor and a sequential executor. It aborts if the state roots diverge, if minted TCH passes 30,000,000, or if a balance wraps |
+| `fuzz_p2p_frame` | Plain and encrypted P2P frame headers, including oversized length prefixes, plus v4 `version` payloads |
 
 Reproduce a saved crash with the same binary:
 

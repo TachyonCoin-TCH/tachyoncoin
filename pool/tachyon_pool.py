@@ -28,6 +28,12 @@ LOG = logging.getLogger("tachyon_pool")
 TCH_DECIMALS = 100_000_000
 MAX_TARGET_256 = (1 << 256) - 1
 ADDR_RE = re.compile(r"^tch1[a-z0-9]{20,90}$")
+# Chain reconciliation of unresolved 'in_flight' payouts. A row younger than this is left
+# alone so a wallet_bin that is still running (or was orphaned by a pool restart) can finish.
+# wallet_bin is killed after 30 s, and each of its RPC calls times out after 30 s.
+PAYOUT_RECONCILE_GRACE_SEC = 180
+# Selected-chain blocks inspected per reconcile pass when looking for the tx that used a nonce.
+PAYOUT_SCAN_BLOCKS_PER_PASS = 400
 # Refresh the template timestamp on a long heartbeat. Same-tip jobs stay valid so a
 # miner that is still hashing earlier work can submit a network-target share.
 JOB_HEARTBEAT_SEC = 300.0
@@ -321,6 +327,14 @@ class PoolLedger:
             self.conn.execute("ALTER TABLE payouts ADD COLUMN updated_ts INTEGER")
         if "note" not in cols:
             self.conn.execute("ALTER TABLE payouts ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        # Chain reconciliation: pool-wallet nonce the transfer was signed with (confirmed nonce
+        # read just before wallet_bin ran), the chain height at that moment, and the scan cursor.
+        if "wallet_nonce" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN wallet_nonce INTEGER")
+        if "start_height" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN start_height INTEGER")
+        if "scan_height" not in cols:
+            self.conn.execute("ALTER TABLE payouts ADD COLUMN scan_height INTEGER")
         self.conn.commit()
 
     def touch_miner(self, address: str, ts: int):
@@ -564,6 +578,25 @@ class PoolLedger:
 
     def in_flight_payouts(self) -> List[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM payouts WHERE status = 'in_flight' ORDER BY id ASC"))
+
+    def set_payout_chain_anchor(self, payout_id: int, wallet_nonce: int, start_height: int):
+        self.conn.execute(
+            "UPDATE payouts SET wallet_nonce = ?, start_height = ? WHERE id = ? AND status = 'in_flight'",
+            (int(wallet_nonce), int(start_height), payout_id),
+        )
+        self.conn.commit()
+
+    def set_payout_scan_height(self, payout_id: int, scan_height: int):
+        self.conn.execute(
+            "UPDATE payouts SET scan_height = ? WHERE id = ? AND status = 'in_flight'",
+            (int(scan_height), payout_id),
+        )
+        self.conn.commit()
+
+    def sent_payout_before(self, payout_id: int) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM payouts WHERE status = 'sent' AND id < ? ORDER BY id DESC LIMIT 1", (payout_id,)
+        ).fetchone()
 
     def last_sent_payout(self) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -1336,6 +1369,7 @@ class TachyonPoolServer:
         if not self.args.pool_wallet or not os.path.exists(self.args.pool_wallet):
             return
         self._auto_reconcile_definite_pre_broadcast_inflight()
+        await self._reconcile_in_flight_payouts()
         self._warn_in_flight_payouts()
         if self.args.dry_run_payouts:
             for row in self.ledger.payable_balances(min_payout_base):
@@ -1389,6 +1423,143 @@ class TachyonPoolServer:
                 format_tch(int(row["amount_base"])),
                 note,
             )
+
+
+    async def _reconcile_in_flight_payouts(self):
+        """Settle unresolved 'in_flight' payouts from chain state instead of error strings.
+
+        For each old enough in_flight row with a known signing nonce N:
+          * pool wallet confirmed nonce <= N and no pending/conflict tx from it:
+              nonce N was never used, so the transfer is not on chain and not waiting -> refund.
+          * pool wallet confirmed nonce > N:
+              find the tx that used nonce N. If it pays this row's address and amount, the
+              payout landed -> mark sent. If a different tx used nonce N, this transfer can
+              never be included (its nonce is spent) -> refund. If not found yet, keep scanning.
+          * anything pending from the pool wallet, or any RPC error: leave it and retry later.
+        Rows from before nonce anchoring (wallet_nonce NULL, e.g. payout #274) infer N from the
+        previous sent payout's on-chain nonce + 1.
+        """
+        rows = self.ledger.in_flight_payouts()
+        if not rows:
+            return
+        pool_addr = self._read_pool_wallet_address()
+        if not pool_addr:
+            return
+        now = int(time.time())
+        for row in rows:
+            try:
+                await self._reconcile_one_in_flight(row, pool_addr, now)
+            except Exception as exc:
+                LOG.warning("Reconcile of payout #%s deferred (will retry): %s", row["id"], exc)
+
+    async def _reconcile_one_in_flight(self, row: sqlite3.Row, pool_addr: str, now: int):
+        pid = int(row["id"])
+        last_touch = max(int(row["ts"] or 0), int(row["updated_ts"] or 0))
+        if now - last_touch < PAYOUT_RECONCILE_GRACE_SEC:
+            return
+        keys = row.keys()
+        nonce = row["wallet_nonce"] if "wallet_nonce" in keys else None
+        start_height = row["start_height"] if "start_height" in keys else None
+        if nonce is None:
+            inferred = await self._infer_legacy_anchor(row, pool_addr)
+            if inferred is None:
+                return
+            nonce, start_height = inferred
+        nonce = int(nonce)
+
+        # Read pending BEFORE the account nonce: a tx that confirms between the two reads then
+        # shows up as an advanced nonce (-> scan) instead of as "nonce unused, nothing pending".
+        pending = await asyncio.to_thread(
+            self.rpc.call, "tachyoncoin_getPendingTransactions", {"address": pool_addr, "limit": 50}
+        )
+        acct = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getAccount", {"address": pool_addr})
+        confirmed = int(acct["nonce"])
+        outgoing = [t for t in (pending or {}).get("txs") or [] if str(t.get("sender") or "") == pool_addr]
+        if outgoing:
+            # Something from the pool wallet is still waiting (possibly this transfer, possibly
+            # while no blocks are being produced). Decide only once it is included or dropped.
+            return
+
+        if confirmed <= nonce:
+            self.ledger.fail_payout_refund(
+                pid, now,
+                f"chain-reconciled: pool wallet nonce {confirmed} never passed {nonce}, nothing pending; refunded",
+            )
+            LOG.warning(
+                "AUTO-RECONCILED: payout #%d to %s (%s TCH) refunded; pool wallet nonce is %d, transfer nonce %d "
+                "was never included and nothing is pending",
+                pid, row["address"], format_tch(int(row["amount_base"])), confirmed, nonce,
+            )
+            return
+
+        found = await self._find_pool_tx_with_nonce(row, pool_addr, nonce, int(start_height or 0))
+        if found is None:
+            return  # scan incomplete; continue next pass
+        tx, height = found
+        if tx is False:
+            LOG.warning(
+                "RECONCILE NEEDED: payout #%d: pool wallet nonce passed %d but the tx using it was not found "
+                "on the selected chain; left 'in_flight'", pid, nonce,
+            )
+            return
+        same = (
+            str(tx.get("receiver") or "") == str(row["address"])
+            and str(tx.get("amount") or "") == str(int(row["amount_base"]))
+        )
+        if same:
+            self.ledger.finish_payout_sent(pid, str(tx.get("hash") or "reconciled"), now)
+            LOG.warning(
+                "AUTO-RECONCILED: payout #%d to %s (%s TCH) was included in block %d (tx=%s); marked sent",
+                pid, row["address"], format_tch(int(row["amount_base"])), height, str(tx.get("hash") or "")[:16],
+            )
+        else:
+            self.ledger.fail_payout_refund(
+                pid, now,
+                f"chain-reconciled: nonce {nonce} was used by a different tx {str(tx.get('hash') or '')[:16]} in block {height}; refunded",
+            )
+            LOG.warning(
+                "AUTO-RECONCILED: payout #%d to %s (%s TCH) refunded; nonce %d was spent by a different "
+                "transaction, so this transfer can never confirm",
+                pid, row["address"], format_tch(int(row["amount_base"])), nonce,
+            )
+
+    async def _infer_legacy_anchor(self, row: sqlite3.Row, pool_addr: str) -> Optional[Tuple[int, int]]:
+        prev = self.ledger.sent_payout_before(int(row["id"]))
+        if prev is None:
+            return None
+        txh = str(prev["tx_hash"] or "").strip().lower()
+        if len(txh) != 64:
+            return None
+        st = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getTxStatus", {"hash": txh})
+        if str((st or {}).get("state") or "") != "confirmed" or st.get("block_height") is None:
+            return None
+        bh = int(st["block_height"])
+        blk = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockByHeight", {"height": bh})
+        for tx in (blk or {}).get("txs") or []:
+            if str(tx.get("hash") or "").lower() == txh and str(tx.get("sender") or "") == pool_addr:
+                return int(tx["nonce"]) + 1, bh
+        return None
+
+    async def _find_pool_tx_with_nonce(self, row: sqlite3.Row, pool_addr: str, nonce: int, start_height: int):
+        """Scan selected-chain blocks forward. Returns (tx, height), (False, 0) if scanned to tip
+        without finding it, or None if the per-pass budget ran out."""
+        keys = row.keys()
+        cursor = row["scan_height"] if "scan_height" in keys else None
+        h = int(cursor) if cursor else max(0, int(start_height))
+        tip = int(self.network_height or 0)
+        budget = PAYOUT_SCAN_BLOCKS_PER_PASS
+        while h <= tip and budget > 0:
+            blk = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockByHeight", {"height": h})
+            for tx in (blk or {}).get("txs") or []:
+                if str(tx.get("sender") or "") == pool_addr and int(tx.get("nonce", -1)) == nonce:
+                    return tx, h
+            h += 1
+            budget -= 1
+        if h > tip:
+            # Re-check the account nonce is still past N is unnecessary; report not found.
+            return False, 0
+        self.ledger.set_payout_scan_height(int(row["id"]), h)
+        return None
 
     def _read_pool_wallet_address(self) -> str:
         cached = str(getattr(self, "_pool_wallet_addr", "") or "")
@@ -1502,6 +1673,22 @@ class TachyonPoolServer:
         # Audit Medium #14: reserve funds BEFORE invoking wallet_bin, atomically.
         payout_id = self.ledger.begin_payout(now_ts, addr, amt_base, fee_base)
         if payout_id is None:
+            return False
+        # Record the confirmed pool-wallet nonce and height BEFORE wallet_bin runs. The wallet
+        # signs with exactly this confirmed nonce, so afterwards the chain itself tells us
+        # whether this transfer was included, replaced, or never made it, whatever went wrong.
+        try:
+            pool_addr = self._read_pool_wallet_address()
+            if not pool_addr:
+                raise RuntimeError("pool wallet address unavailable")
+            acct = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getAccount", {"address": pool_addr})
+            anchor_nonce = int(acct["nonce"])
+            anchor_height = int(self.network_height or 0)
+            self.ledger.set_payout_chain_anchor(payout_id, anchor_nonce, anchor_height)
+        except Exception as exc:
+            # Nothing has been signed or broadcast yet. Release the reservation and try next cycle.
+            self.ledger.fail_payout_refund(payout_id, int(time.time()), f"nonce anchor unavailable before send: {exc}")
+            LOG.warning("Payout #%d to %s not sent (refunded): cannot read pool wallet nonce: %s", payout_id, addr, exc)
             return False
         amt_tch = format_tch(send_base)
         cmd = [

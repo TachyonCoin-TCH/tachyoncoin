@@ -60,7 +60,7 @@ share difficulty toward one share every 8 seconds, and keeps the existing
 most one transfer per cycle and wait until the previous pool-wallet
 transaction is confirmed, because the wallet signs with the confirmed account
 nonce. A node rejection such as `that nonce is already pending` is treated as
-a pre-broadcast failure and refunded. Pass `--dry-run-payouts` to record
+a pre-broadcast failure and refunded. A payout left `in_flight` (wallet timeout, connection reset, crash or restart mid-send, unknown error) is reconciled from chain state after 180 seconds: the pool records the pool-wallet nonce before sending, refunds the row when that nonce was never used and nothing from the pool wallet is pending, marks it sent when the matching transfer is found on chain, and refunds it when a different transaction spent that nonce. While any pool-wallet transaction is pending (for example while no blocks are being produced) it waits. Rows created before this change infer the nonce from the previous sent payout. Pass `--dry-run-payouts` to record
 payouts without sending them. The pool wallet file holds a private
 key; keep it readable only by the pool user.
 

@@ -83,6 +83,7 @@ class FakeRpc:
         self.fee_schedule = {"min_fee": "1000"}
         self.tx_status = {}
         self.pending_txs = []
+        self.account_nonce = 0
         self.submit_result = {
             "accepted": True,
             "extended": True,
@@ -123,6 +124,8 @@ class FakeRpc:
             if h in self.tx_status:
                 return dict(self.tx_status[h])
             return {"hash": h, "state": "unknown"}
+        if method == "tachyoncoin_getAccount":
+            return {"address": params.get("address", ""), "nonce": self.account_nonce, "balance": "0"}
         if method == "tachyoncoin_getPendingTransactions":
             addr = params.get("address", "")
             txs = [dict(tx) for tx in self.pending_txs if tx.get("sender") == addr or tx.get("receiver") == addr]
@@ -895,6 +898,173 @@ def json_loads(raw):
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     return json.loads(raw)
+
+
+
+PREV_TX = "cd" * 32
+LANDED_TX = "ef" * 32
+OTHER_TX = "12" * 32
+
+
+class ChainReconcileTests(PayoutNonceSafetyTests):
+    """Unresolved in_flight payouts settle from chain state, whatever left them stuck."""
+
+    def _old(self):
+        return int(time.time()) - tachyon_pool.PAYOUT_RECONCILE_GRACE_SEC - 60
+
+    def _status(self, pid):
+        return self.server.ledger.conn.execute("SELECT * FROM payouts WHERE id=?", (pid,)).fetchone()
+
+    def _stuck(self, address, debit, ts, nonce=None, height=None, note="wallet_bin timeout"):
+        pid = self.server.ledger.begin_payout(ts, address, debit, 1000)
+        if note:
+            self.server.ledger.note_payout_unresolved(pid, ts, note)
+        if nonce is not None:
+            self.server.ledger.set_payout_chain_anchor(pid, nonce, height or 0)
+        return pid
+
+    def _timeout_wallet(self, cmd, capture_output=True, text=True, timeout=30):
+        self.wallet_calls.append(list(cmd))
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    async def test_anchor_nonce_is_recorded_before_send(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 271
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._timeout_wallet):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        row = self._payout_rows(MINER)[0]
+        self.assertEqual(row["status"], "in_flight")
+        self.assertEqual(row["wallet_nonce"], 271)
+
+    async def test_timeout_row_refunded_once_chain_shows_nonce_unused(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 271
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=271)
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(self._status(pid)["status"], "failed")
+        self.assertIn("chain-reconciled", self._status(pid)["note"])
+        # Refunded balance is paid again in the same cycle.
+        self.assertEqual(len(self.wallet_calls), 1)
+        self.assertEqual(rows[-1]["status"], "sent")
+
+    async def test_crash_row_with_empty_note_is_refunded(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 5
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=5, note="")
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "failed")
+        self.assertEqual(self._balance(MINER), 200_000_000)
+
+    async def test_young_row_is_left_alone(self):
+        self._credit(MINER, 200_000_000)
+        pid = self._stuck(MINER, 200_000_000, int(time.time()), nonce=0)
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "in_flight")
+
+    async def test_pending_pool_tx_keeps_row_in_flight_even_without_blocks(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 7
+        self.rpc.pending_txs = [{"sender": POOL_ADDR, "receiver": MINER, "nonce": 7}]
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=7)
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "in_flight")
+        self.assertEqual(self._balance(MINER), 0)
+
+    async def test_landed_transfer_is_marked_sent_not_refunded(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 8
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=7, height=20)
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 22, "dag_active": True}
+        self.server.network_height = 22
+        for h in (20, 22):
+            self.rpc.by_height.setdefault(h, {"hash": PARENT_A, "txs": []})
+        self.rpc.by_height[21] = {"hash": SIDE_HASH, "txs": [
+            {"hash": LANDED_TX, "sender": POOL_ADDR, "receiver": MINER, "nonce": 7, "amount": "199999000"}]}
+        await self.server._reconcile_in_flight_payouts()
+        row = self._status(pid)
+        self.assertEqual(row["status"], "sent")
+        self.assertEqual(row["tx_hash"], LANDED_TX)
+        self.assertEqual(self._balance(MINER), 0)
+
+    async def test_nonce_spent_by_other_tx_refunds(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 8
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=7, height=20)
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 22, "dag_active": True}
+        self.server.network_height = 22
+        for h in (20, 22):
+            self.rpc.by_height.setdefault(h, {"hash": PARENT_A, "txs": []})
+        self.rpc.by_height[21] = {"hash": SIDE_HASH, "txs": [
+            {"hash": OTHER_TX, "sender": POOL_ADDR, "receiver": MINER_B, "nonce": 7, "amount": "5"}]}
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "failed")
+        self.assertEqual(self._balance(MINER), 200_000_000)
+
+    async def test_nonce_advanced_but_tx_not_found_stays_in_flight(self):
+        self._credit(MINER, 200_000_000)
+        self.rpc.account_nonce = 8
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=7, height=20)
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 22, "dag_active": True}
+        self.server.network_height = 22
+        for h in (20, 22):
+            self.rpc.by_height.setdefault(h, {"hash": PARENT_A, "txs": []})
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "in_flight")
+        self.assertEqual(self._balance(MINER), 0)
+
+    async def test_rpc_failure_never_refunds(self):
+        self._credit(MINER, 200_000_000)
+        pid = self._stuck(MINER, 200_000_000, self._old(), nonce=3)
+        def boom(method, params=None, timeout=15.0):
+            if method == "tachyoncoin_getAccount":
+                raise RuntimeError("rpc down")
+            return FakeRpc.call(self.rpc, method, params, timeout)
+        with patch.object(self.rpc, "call", side_effect=boom):
+            await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "in_flight")
+
+    def _legacy_274(self):
+        # payout #273 sent with pool nonce 270 in block 49049; #274 stuck with no anchor.
+        old = self._old()
+        self.server.ledger.record_payout(old - 20, MINER, 131_999_984, PREV_TX, "sent")
+        self._credit(MINER, 165_000_000)
+        pid = self.server.ledger.begin_payout(old, MINER, 165_000_000, 4)
+        self.rpc.tx_status[PREV_TX] = {"hash": PREV_TX, "state": "confirmed", "block_height": 49049}
+        self.rpc.by_height[49049] = {"hash": SIDE_HASH, "txs": [
+            {"hash": PREV_TX, "sender": POOL_ADDR, "receiver": MINER, "nonce": 270, "amount": "131999984"}]}
+        return pid
+
+    async def test_legacy_row_like_274_refunded_when_nonce_never_advanced(self):
+        pid = self._legacy_274()
+        self.assertIsNone(self._status(pid)["wallet_nonce"])
+        self.rpc.account_nonce = 271
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "failed")
+        self.assertEqual(self._balance(MINER), 165_000_000)
+        self.assertEqual(len(self.server.ledger.payable_balances(100_000_000)), 1)
+
+    async def test_legacy_row_kept_while_previous_payout_unconfirmed(self):
+        pid = self._legacy_274()
+        self.rpc.tx_status[PREV_TX] = {"hash": PREV_TX, "state": "mempool"}
+        self.rpc.account_nonce = 270
+        await self.server._reconcile_in_flight_payouts()
+        self.assertEqual(self._status(pid)["status"], "in_flight")
+
+    async def test_anchor_rpc_failure_refunds_without_calling_wallet(self):
+        self._credit(MINER, 200_000_000)
+        def boom(method, params=None, timeout=15.0):
+            if method == "tachyoncoin_getAccount":
+                raise RuntimeError("rpc down")
+            return FakeRpc.call(self.rpc, method, params, timeout)
+        with patch.object(self.rpc, "call", side_effect=boom), \
+                patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            attempted = await self.server._pay_one(MINER, 200_000_000, int(time.time()))
+        self.assertFalse(attempted)
+        self.assertEqual(self.wallet_calls, [])
+        self.assertEqual(self._balance(MINER), 200_000_000)
+        self.assertEqual(self._payout_rows(MINER)[0]["status"], "failed")
 
 
 if __name__ == "__main__":

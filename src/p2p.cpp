@@ -338,6 +338,7 @@ struct P2pNode::Impl {
         std::atomic<bool> catching_up{false};
         std::atomic<int64_t> last_ibd_progress_ms{0};
         int64_t last_orphan_ask = 0;
+        int64_t last_orphan_log_ms = 0;
         int64_t last_addr = 0;
         int64_t last_getaddr_reply = 0;
         double tx_tokens = 5000, inv_tokens = 10000;
@@ -456,6 +457,9 @@ struct P2pNode::Impl {
     static constexpr int kMaxParentFetchDepth = 96;  // one getblocks page plus overlap from a second peer
     static constexpr size_t kMaxParentAsks = 1024;
     static constexpr int64_t kParentAskTimeoutMs = 8000;
+    static constexpr int64_t kParentAskGiveUpMs = 24000;  // three getdata retries, then stop
+    static constexpr int64_t kFailedParentCooldownMs = 60000;
+    static constexpr int64_t kOrphanLogIntervalMs = 1000;
     static constexpr int64_t kOrphanTtlMs = 60000;
     static constexpr int64_t kIbdCatchUpTtlMs = 120000;  // drop a stale catch-up flag if paging stalls
     static constexpr int64_t kBlockRequestTtlMs = 60000;
@@ -484,6 +488,7 @@ struct P2pNode::Impl {
     std::deque<Hash> orphan_order;
     size_t orphan_bytes = 0;
     std::map<Hash, ParentAsk> parent_asks;
+    std::map<Hash, int64_t> failed_parents;  // hashes that never arrived; cooldown before asking again
     struct BlockRequest {
         int64_t asked_ms = 0;
         uint64_t peer = 0;
@@ -1016,8 +1021,14 @@ struct P2pNode::Impl {
     uint64_t local_height() const { return cfg.height ? cfg.height() : 0; }
 
     void note_ibd_progress(const std::shared_ptr<Peer>& p) {
-        p->catching_up = true;
-        p->last_ibd_progress_ms = mono_ms();
+        // Start catch-up on the first multi-hash inv of unknown blocks. Do not refresh
+        // the timer merely because a peer keeps advertising hashes that never connect:
+        // a forked miner answering getblocks would otherwise stay "in IBD" forever and
+        // skip orphan scoring. Accepted blocks refresh the timer in handle_block_bytes.
+        if (!p->catching_up.load()) {
+            p->catching_up = true;
+            p->last_ibd_progress_ms = mono_ms();
+        }
     }
 
     bool peer_in_ibd(const std::shared_ptr<Peer>& p) {
@@ -1042,8 +1053,20 @@ struct P2pNode::Impl {
         }
     }
 
+    bool parent_recently_failed(const Hash& parent) {
+        std::lock_guard lock(omu);
+        auto it = failed_parents.find(parent);
+        if (it == failed_parents.end()) return false;
+        if (mono_ms() - it->second >= kFailedParentCooldownMs) {
+            failed_parents.erase(it);
+            return false;
+        }
+        return true;
+    }
+
     void ask_parent(const std::shared_ptr<Peer>& preferred, const Hash& parent, int depth) {
         if (have_block(parent) || depth > kMaxParentFetchDepth) return;
+        if (parent_recently_failed(parent)) return;
         std::shared_ptr<Peer> target = preferred;
         {
             std::lock_guard lock(omu);
@@ -1097,6 +1120,10 @@ struct P2pNode::Impl {
             if (now - it->second.created_ms > kOrphanTtlMs) it = parent_asks.erase(it);
             else ++it;
         }
+        for (auto it = failed_parents.begin(); it != failed_parents.end();) {
+            if (now - it->second >= kFailedParentCooldownMs) it = failed_parents.erase(it);
+            else ++it;
+        }
     }
 
     bool store_orphan(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw, int depth) {
@@ -1110,6 +1137,9 @@ struct P2pNode::Impl {
         Hash hash = block.hash();
         auto parents = parents_of_raw(raw);
         if (parents.empty()) return false;
+        for (const auto& parent : parents) {
+            if (!have_block(parent) && parent_recently_failed(parent)) return false;
+        }
         std::lock_guard lock(omu);
         if (orphans.count(hash)) return true;
         orphans[hash] = OrphanEntry{raw, hash, parents, p->id, depth, mono_ms(), false};
@@ -1137,6 +1167,7 @@ struct P2pNode::Impl {
         {
             std::lock_guard lock(omu);
             parent_asks.erase(parent);
+            failed_parents.erase(parent);
             requested_blocks.erase(parent);
             auto it = orphans_by_parent.find(parent);
             if (it == orphans_by_parent.end()) return;
@@ -1209,7 +1240,6 @@ struct P2pNode::Impl {
     BlockVerdict handle_block_bytes(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload,
                                     bool announced = false) {
         ++p->blocks;
-        note_peer_height(p, payload);
         Hash hash{};
         try {
             hash = Block::from_bytes(payload).hash();
@@ -1244,10 +1274,21 @@ struct P2pNode::Impl {
                 log_line("info", "p2p: deferring far-ahead block from " + p->ip + " until IBD reaches it");
                 return v;
             }
+            bool already = false;
+            if (hash != Hash{}) {
+                std::lock_guard lock(omu);
+                already = orphans.count(hash) != 0;
+            }
+            if (already) return v;
             if (store_orphan(p, payload, depth)) request_missing_parents(p, payload, depth);
             else if (!catching_up) misbehave(p, 10, "unresolvable orphan block");
-            log_line("info", "p2p: orphan block from " + p->ip + "; requesting missing DAG parents");
+            int64_t now = mono_ms();
+            if (now - p->last_orphan_log_ms >= kOrphanLogIntervalMs) {
+                p->last_orphan_log_ms = now;
+                log_line("info", "p2p: orphan block from " + p->ip + "; requesting missing DAG parents");
+            }
         } else if (v == BlockVerdict::Ok) {
+            note_peer_height(p, payload);
             if (hash != Hash{}) resolve_orphans_for(hash);
             if (p->catching_up.load()) p->last_ibd_progress_ms = mono_ms();
         } else if (v == BlockVerdict::Invalid) {
@@ -1297,15 +1338,23 @@ struct P2pNode::Impl {
             unresolved.swap(still);
         }
         auto live = ready_peers();
+        std::vector<Hash> give_up;
         for (auto& [hash, ask] : due) {
+            const bool ibd = node_in_ibd();
+            const bool expired = ask.created_ms != 0 && now - ask.created_ms >= kParentAskGiveUpMs;
             std::shared_ptr<Peer> next;
             for (const auto& p : live) {
                 if (ask.tried.count(p->id)) continue;
                 next = p;
                 break;
             }
-            if (!next && !live.empty()) next = live.front();
-            if (!next) continue;
+            // During IBD keep asking: paging may still deliver the parent. A synced
+            // node retries the same peer only until the give-up deadline.
+            if (!next && !live.empty() && (ibd || !expired)) next = live.front();
+            if (!next || (!ibd && expired)) {
+                if (!ibd) give_up.push_back(hash);
+                continue;
+            }
             {
                 std::lock_guard lock(omu);
                 auto it = parent_asks.find(hash);
@@ -1316,6 +1365,25 @@ struct P2pNode::Impl {
             }
             note_block_requests({hash}, next->id);
             send_hash_list(next, "getdata", {hash}, 1);
+        }
+        for (const auto& hash : give_up) {
+            uint64_t from_peer = 0;
+            std::vector<Hash> drop;
+            {
+                std::lock_guard lock(omu);
+                auto ait = parent_asks.find(hash);
+                if (ait != parent_asks.end()) {
+                    from_peer = ait->second.asked_peer;
+                    parent_asks.erase(ait);
+                }
+                failed_parents[hash] = now;
+                requested_blocks.erase(hash);
+                auto oit = orphans_by_parent.find(hash);
+                if (oit != orphans_by_parent.end()) drop.assign(oit->second.begin(), oit->second.end());
+                for (const auto& kid : drop) drop_orphan_locked(kid);
+            }
+            auto p = peer_by_id(from_peer);
+            if (p && !peer_in_ibd(p) && !node_in_ibd()) misbehave(p, 10, "requested DAG parent never arrived");
         }
         for (const auto& item : unresolved) {
             auto p = peer_by_id(item.from_peer);
@@ -2178,6 +2246,11 @@ P2pStats P2pNode::stats() const {
     P2pStats s;
     if (!impl_) return s;
     s.tx_requests_in_flight = impl_->inflight_count();
+    {
+        std::lock_guard lock(impl_->omu);
+        s.orphan_pool = impl_->orphans.size();
+        s.parent_asks = impl_->parent_asks.size();
+    }
     std::lock_guard lock(impl_->mu);
     s.known_addresses = impl_->addrs.size();
     for (const auto& [ip, sc] : impl_->scores)

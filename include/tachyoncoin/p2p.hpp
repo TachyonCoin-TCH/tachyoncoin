@@ -79,6 +79,8 @@ struct P2pStats {
     uint64_t compact_blocks_received = 0;
     uint64_t mempool_hit_count = 0;
     uint64_t missing_tx_recoveries = 0;
+    size_t orphan_pool = 0;
+    size_t parent_asks = 0;
 };
 
 struct P2pConfig {

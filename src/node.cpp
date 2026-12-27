@@ -285,7 +285,12 @@ public:
     static constexpr uint64_t kMiningSyncTolerance = 2;
     static constexpr int64_t kMiningSyncStallMs = 120000;
     int64_t mining_sync_stall_ms = kMiningSyncStallMs;
-    int64_t last_peer_chain_progress_ms = 0;
+    // Clock starts when this node first observes that ready peers are ahead. Only a
+    // peer-delivered block that advances the tip refreshes it. Local/pool blocks must
+    // not, or a forked peer can re-pause mining after every submitted template.
+    int64_t mining_behind_since_ms = 0;
+    int64_t last_p2p_sync_progress_ms = 0;
+    int64_t mining_stall_latched_at_ms = 0;
     bool mining_sync_stall_latched = false;
 
     explicit Node(NodeConfig c)
@@ -311,7 +316,6 @@ public:
         verify_genesis(genesis);
         bootstrap(std::move(genesis));
         last_seal_ms = now_ms();
-        last_peer_chain_progress_ms = static_cast<int64_t>(last_seal_ms);
     }
 
     Block load_genesis() {
@@ -1452,8 +1456,12 @@ public:
     }
 
     void note_peer_chain_progress() {
-        last_peer_chain_progress_ms = static_cast<int64_t>(now_ms());
+        last_p2p_sync_progress_ms = static_cast<int64_t>(now_ms());
+        // A newly delivered peer block is evidence of a real chain. If mining had
+        // stalled on an unconnectable claim, resume the catch-up pause until synced
+        // or the new claim also stalls.
         mining_sync_stall_latched = false;
+        mining_stall_latched_at_ms = 0;
     }
 
     std::optional<uint64_t> ready_peer_height_estimate() const {
@@ -1461,38 +1469,57 @@ public:
         return network_peer_height();
     }
 
-    bool syncing_with_peers() const {
+    // latch=true is the mining/getBlockTemplate path. getNetworkInfo stays read-only
+    // and must not set the stall latch.
+    bool mining_sync_should_pause(bool latch) {
         auto best = ready_peer_height_estimate();
-        if (!best) return false;
-        if (!(tip().height + kMiningSyncTolerance < *best)) return false;
-        if (mining_sync_stall_latched) return false;
+        if (!best) {  // 0 ready peers: isolated / test mining is allowed
+            mining_behind_since_ms = 0;
+            if (latch) {
+                mining_sync_stall_latched = false;
+                mining_stall_latched_at_ms = 0;
+            }
+            return false;
+        }
+        if (!(tip().height + kMiningSyncTolerance < *best)) {
+            mining_behind_since_ms = 0;
+            if (latch) {
+                mining_sync_stall_latched = false;
+                mining_stall_latched_at_ms = 0;
+            }
+            return false;
+        }
         const int64_t now = static_cast<int64_t>(now_ms());
-        if (last_peer_chain_progress_ms != 0 && now - last_peer_chain_progress_ms >= mining_sync_stall_ms) {
+        if (mining_behind_since_ms == 0) mining_behind_since_ms = now;
+
+        const bool recent_p2p = last_p2p_sync_progress_ms != 0 &&
+                                now - last_p2p_sync_progress_ms < mining_sync_stall_ms;
+        if (mining_sync_stall_latched) {
+            // Only peer-delivered progress after the stall can re-enter catch-up.
+            if (recent_p2p && last_p2p_sync_progress_ms > mining_stall_latched_at_ms) {
+                if (latch) {
+                    mining_sync_stall_latched = false;
+                    mining_stall_latched_at_ms = 0;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        const int64_t anchor = std::max(mining_behind_since_ms, last_p2p_sync_progress_ms);
+        if (now - anchor >= mining_sync_stall_ms) {
+            if (latch) {
+                mining_sync_stall_latched = true;
+                mining_stall_latched_at_ms = now;
+            }
             return false;
         }
         return true;
     }
 
-    bool behind_connected_peers() {
-        auto best = ready_peer_height_estimate();
-        if (!best) {  // 0 ready peers: isolated / test mining is allowed
-            mining_sync_stall_latched = false;
-            return false;
-        }
-        if (!(tip().height + kMiningSyncTolerance < *best)) {
-            mining_sync_stall_latched = false;
-            return false;
-        }
-        // A higher median still pauses mining while connectable blocks are arriving.
-        // If the claimed chain never connects, latch a stall so one liar cannot halt mining forever.
-        if (mining_sync_stall_latched) return false;
-        const int64_t now = static_cast<int64_t>(now_ms());
-        if (last_peer_chain_progress_ms != 0 && now - last_peer_chain_progress_ms >= mining_sync_stall_ms) {
-            mining_sync_stall_latched = true;
-            return false;
-        }
-        return true;
-    }
+    bool syncing_with_peers() { return mining_sync_should_pause(false); }
+
+    bool behind_connected_peers() { return mining_sync_should_pause(true); }
 
     void persist_dag_meta(const Hash& hash) {
         auto bit = all_blocks.find(hash);
@@ -2386,7 +2413,7 @@ public:
         }
     }
 
-    bool accept_block(Block block, bool pow_hash_done = false) {
+    bool accept_block(Block block, bool pow_hash_done = false, bool from_peer = false) {
         Hash hash = block.hash();
         if (all_blocks.count(hash)) return false;
         skip_pow_hash = pow_hash_done;
@@ -2397,10 +2424,11 @@ public:
         struct NotePeerProgress {
             Node* node;
             uint64_t before;
+            bool from_peer;
             ~NotePeerProgress() {
-                if (node->tip().height > before) node->note_peer_chain_progress();
+                if (from_peer && node->tip().height > before) node->note_peer_chain_progress();
             }
-        } note_progress{this, tip().height};
+        } note_progress{this, tip().height, from_peer};
         // Every block that gets into all_blocks has passed the body check, so a stored block always
         // matches its hash. A mutated twin therefore never shadows the real block (the old code stored
         // side blocks after the PoW check only, so one could poison a branch and make a later reorg fail).
@@ -4927,6 +4955,8 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                 net["compact_blocks_received"] = st.compact_blocks_received;
                 net["mempool_hit_count"] = st.mempool_hit_count;
                 net["missing_tx_recoveries"] = st.missing_tx_recoveries;
+                net["orphan_pool"] = st.orphan_pool;
+                net["parent_asks"] = st.parent_asks;
                 net["known_addresses"] = st.known_addresses;
                 net["banned"] = st.banned;
             }
@@ -5239,7 +5269,7 @@ void sync_follower(Handle::Shared& shared, const std::string& peer, const std::o
             height = shared.node->tip().height;
             continue;
         }
-        shared.node->accept_block(std::move(block), true);
+        shared.node->accept_block(std::move(block), true, true);
         height = shared.node->tip().height;
         shared.cv.notify_all();
     }
@@ -5686,7 +5716,7 @@ Handle start(NodeConfig cfg) {
                 }
                 detail::Node::verify_pow_job(pow);
                 std::lock_guard lock(shared->mu);
-                shared->node->accept_block(std::move(block), true);
+                shared->node->accept_block(std::move(block), true, true);
                 shared->cv.notify_all();
                 return BlockVerdict::Ok;
             } catch (const BlockBodyError& e) {

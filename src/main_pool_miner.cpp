@@ -6,14 +6,17 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -56,7 +59,11 @@ int connect_tcp(const std::string& host, uint16_t port) {
         tv.tv_sec = 5;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            break;
+        }
         ::close(fd);
         fd = -1;
     }
@@ -152,6 +159,10 @@ int main(int argc, char** argv) {
     std::mutex sock_mu;
     std::atomic<int> active_fd{-1};
     std::atomic<uint64_t> rpc_id{10};
+    std::mutex queue_mu;
+    std::condition_variable queue_cv;
+    std::deque<std::string> submit_q;
+    constexpr size_t kMaxQueuedSubmits = 256;
 
     auto submit_share = [&](const std::string& job_id, uint32_t nonce) {
         uint64_t id = rpc_id.fetch_add(1);
@@ -161,12 +172,36 @@ int main(int argc, char** argv) {
             {"params", nlohmann::json::array({login, job_id, nonce})},
         };
         std::string line = req.dump() + "\n";
-        std::lock_guard lk(sock_mu);
-        int fd = active_fd.load();
-        if (fd >= 0 && send_all(fd, line)) {
-            shares_submitted.fetch_add(1);
+        {
+            std::lock_guard lk(queue_mu);
+            if (submit_q.size() >= kMaxQueuedSubmits) {
+                submit_q.pop_front();
+            }
+            submit_q.push_back(std::move(line));
         }
+        queue_cv.notify_one();
+        shares_submitted.fetch_add(1);
     };
+
+    std::thread submit_thread([&] {
+        while (!g_stop.load()) {
+            std::string line;
+            {
+                std::unique_lock lk(queue_mu);
+                queue_cv.wait_for(lk, std::chrono::milliseconds(200), [&] {
+                    return g_stop.load() || !submit_q.empty();
+                });
+                if (submit_q.empty()) continue;
+                line = std::move(submit_q.front());
+                submit_q.pop_front();
+            }
+            std::lock_guard lk(sock_mu);
+            int fd = active_fd.load();
+            if (fd < 0 || !send_all(fd, line)) {
+                continue;
+            }
+        }
+    });
 
     // Start worker threads
     std::vector<std::thread> workers;
@@ -288,6 +323,10 @@ int main(int argc, char** argv) {
             }
             if (n == 0) break;
             buf.append(chunk, static_cast<size_t>(n));
+            if (buf.size() > 1 << 20) {
+                std::cerr << "[pool-miner] Stratum receive buffer overflow, reconnecting\n";
+                break;
+            }
             size_t pos = 0;
             while ((pos = buf.find('\n')) != std::string::npos) {
                 std::string line = buf.substr(0, pos);
@@ -357,6 +396,10 @@ int main(int argc, char** argv) {
             active_fd.store(-1);
             ::close(fd);
         }
+        {
+            std::lock_guard lk(queue_mu);
+            submit_q.clear();
+        }
         job_gen.store(0, std::memory_order_release);
         if (!g_stop.load()) {
             std::cerr << "[pool-miner] Disconnected from pool, reconnecting in 2s...\n";
@@ -364,7 +407,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    queue_cv.notify_all();
     for (auto& t : workers) t.join();
+    if (submit_thread.joinable()) submit_thread.join();
     if (stats_thread.joinable()) stats_thread.join();
     tachyoncoin::randomx_shutdown();
     return 0;

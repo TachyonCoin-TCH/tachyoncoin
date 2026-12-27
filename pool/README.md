@@ -51,15 +51,20 @@ python3 pool/tachyon_pool.py \
 ```
 
 Defaults: PPLNS with a 1% pool fee, minimum payout 1 TCH, payouts after 6
-confirmations, share difficulty multiplier 4. Pass `--dry-run-payouts` to
-record payouts without sending them. The pool wallet file holds a private key;
-keep it readable only by the pool user.
+confirmations and at least 60 seconds, share difficulty multiplier 4, and a
+minimum share difficulty of 16 (never harder than the live network). The pool
+rejects stale-tip shares before RandomX verification, retargets per-worker
+share difficulty toward one share every 8 seconds, and keeps the existing
+`/api/pool/stats` keys while also publishing MiningPoolStats aliases
+(`hashrate`, `workers`, `fee`, `height`, `last_block`). Pass `--dry-run-payouts`
+to record payouts without sending them. The pool wallet file holds a private
+key; keep it readable only by the pool user.
 
 ## Read-only stats API
 
 The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 
-- `/api/pool/stats` pool miners, workers, hashrate, blocks found, fee and payout settings
+- `/api/pool/stats` pool miners, workers, hashrate, blocks found, fee and payout settings, plus MiningPoolStats aliases (`hashrate`, `workers`, `fee`, `height`, `last_block`, `last_block_time`)
 - `/api/pool/blocks` recent blocks found by the pool
 - `/api/pool/payouts` recent payouts
 - `/api/pool/miner/<tch1 address>` stats for one miner

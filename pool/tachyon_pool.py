@@ -31,6 +31,25 @@ ADDR_RE = re.compile(r"^tch1[a-z0-9]{20,90}$")
 # Refresh the template timestamp on a long heartbeat. Same-tip jobs stay valid so a
 # miner that is still hashing earlier work can submit a network-target share.
 JOB_HEARTBEAT_SEC = 300.0
+# Keep a bounded same-tip job history so a heartbeat rotation cannot drop in-flight
+# work, and so seen_nonces cannot grow without limit across tip changes.
+MAX_LIVE_JOBS = 32
+MAX_STRATUM_CLIENTS = 512
+MAX_STRATUM_LINE = 8192
+STRATUM_IDLE_SEC = 900.0
+MAX_HTTP_HEADER_LINES = 64
+MAX_HTTP_LINE = 8192
+# Per-connection submit flood guard. RandomX verification is serialized in
+# libtachyon_pow.so, so one noisy miner must not enqueue unbounded hashes.
+CLIENT_SUBMIT_BURST = 32
+VARDIFF_TARGET_SEC = 8.0
+VARDIFF_RETARGET_SHARES = 12
+WORKER_ACTIVE_SEC = 600.0
+SHARE_PRUNE_SEC = 2 * 24 * 3600
+# RandomX mainnet floor is 0x200fffff (~16 expected hashes). Never advertise a
+# share target easier than that floor unless the network itself is easier.
+DEFAULT_MIN_SHARE_DIFF = 16.0
+BROADCAST_TIMEOUT_SEC = 5.0
 
 
 def format_tch(base: int) -> str:
@@ -60,6 +79,48 @@ def target_difficulty(target_bytes: bytes) -> float:
         return 0.0
     # Expected hashes per share/block = 2^256 / (target + 1)
     return float(1 << 256) / float(t + 1)
+
+
+def difficulty_to_target(diff: float) -> bytes:
+    if diff <= 0:
+        return clamp_target(MAX_TARGET_256)
+    target_int = int(float(1 << 256) / float(diff)) - 1
+    return clamp_target(target_int)
+
+
+def share_target_from_network(
+    network_target: bytes,
+    share_diff_mult: float,
+    min_share_diff: float = DEFAULT_MIN_SHARE_DIFF,
+    desired_diff: Optional[float] = None,
+) -> bytes:
+    """Return a share target that is never harder than the network target.
+
+    `share_diff_mult` is the easiest allowed share difficulty relative to the
+    network (default 4 => shares are 4x easier than blocks). `min_share_diff`
+    raises that floor when the network is easy, and is itself capped by the
+    network difficulty so miners still submit every block candidate.
+    `desired_diff` is an optional per-client vardiff target.
+    """
+    net_int = int.from_bytes(network_target, "big")
+    if net_int < 1:
+        net_int = 1
+    net_diff = float(1 << 256) / float(net_int + 1)
+    mult = float(share_diff_mult) if share_diff_mult and share_diff_mult > 0 else 1.0
+    easiest_diff = net_diff / mult
+    hardest_diff = net_diff
+    diff = easiest_diff
+    if min_share_diff and min_share_diff > 0:
+        diff = max(diff, float(min_share_diff))
+    if desired_diff and desired_diff > 0:
+        diff = float(desired_diff)
+    diff = min(max(diff, easiest_diff), hardest_diff)
+    if diff >= hardest_diff * 0.999:
+        return clamp_target(net_int)
+    share_int = int.from_bytes(difficulty_to_target(diff), "big")
+    if share_int < net_int:
+        share_int = net_int
+    return clamp_target(share_int)
 
 
 # Errors that prove the transfer was never broadcast: local wallet/argument errors,
@@ -158,9 +219,11 @@ class PoolLedger:
     """SQLite ledger for miners, PPLNS shares, found blocks, balances, and payouts."""
 
     def __init__(self, db_path: str):
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
     def _init_schema(self):
@@ -293,45 +356,54 @@ class PoolLedger:
         return list(self.conn.execute("SELECT * FROM blocks WHERE status='pending' ORDER BY height ASC"))
 
     def credit_block_pplns(self, block_id: int, block_created_ts: int, reward_base: int, fee_pct: float, pplns_window: int, now_ts: int):
-        net_reward = int(reward_base * (100.0 - fee_pct) / 100.0)
-        rows = list(
-            self.conn.execute(
-                "SELECT address, weight FROM shares WHERE ts <= ? ORDER BY id DESC LIMIT ?",
-                (block_created_ts + 2, pplns_window),
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            blk = conn.execute("SELECT id, finder, status FROM blocks WHERE id=?", (block_id,)).fetchone()
+            if blk is None or blk["status"] != "pending":
+                conn.execute("ROLLBACK")
+                return False
+            net_reward = int(reward_base * (100.0 - fee_pct) / 100.0)
+            rows = list(
+                conn.execute(
+                    "SELECT address, weight FROM shares WHERE ts <= ? ORDER BY id DESC LIMIT ?",
+                    (block_created_ts + 2, pplns_window),
+                )
             )
-        )
-        if not rows:
-            # Fallback: credit finder if shares table was somehow empty
-            blk = self.conn.execute("SELECT finder FROM blocks WHERE id=?", (block_id,)).fetchone()
-            if blk:
+            if not rows:
+                # Fallback: credit finder if shares table was somehow empty
                 rows = [{"address": blk["finder"], "weight": 1.0}]
-        total_w = sum(float(r["weight"]) for r in rows)
-        if total_w > 0 and net_reward > 0:
-            per_addr: Dict[str, float] = {}
-            for r in rows:
-                per_addr[r["address"]] = per_addr.get(r["address"], 0.0) + float(r["weight"])
-            distributed = 0
-            addrs = sorted(per_addr.keys())
-            for i, addr in enumerate(addrs):
-                if i == len(addrs) - 1:
-                    credit = max(0, net_reward - distributed)
-                else:
-                    credit = int(net_reward * (per_addr[addr] / total_w))
-                    distributed += credit
-                if credit > 0:
-                    self.conn.execute(
-                        """
-                        INSERT INTO balances(address, pending_base, paid_base)
-                        VALUES(?, ?, 0)
-                        ON CONFLICT(address) DO UPDATE SET pending_base=balances.pending_base + excluded.pending_base
-                        """,
-                        (addr, credit),
-                    )
-        self.conn.execute(
-            "UPDATE blocks SET status='confirmed', confirmed_ts=? WHERE id=?",
-            (now_ts, block_id),
-        )
-        self.conn.commit()
+            total_w = sum(float(r["weight"]) for r in rows)
+            if total_w > 0 and net_reward > 0:
+                per_addr: Dict[str, float] = {}
+                for r in rows:
+                    per_addr[r["address"]] = per_addr.get(r["address"], 0.0) + float(r["weight"])
+                distributed = 0
+                addrs = sorted(per_addr.keys())
+                for i, addr in enumerate(addrs):
+                    if i == len(addrs) - 1:
+                        credit = max(0, net_reward - distributed)
+                    else:
+                        credit = int(net_reward * (per_addr[addr] / total_w))
+                        distributed += credit
+                    if credit > 0:
+                        conn.execute(
+                            """
+                            INSERT INTO balances(address, pending_base, paid_base)
+                            VALUES(?, ?, 0)
+                            ON CONFLICT(address) DO UPDATE SET pending_base=balances.pending_base + excluded.pending_base
+                            """,
+                            (addr, credit),
+                        )
+            conn.execute(
+                "UPDATE blocks SET status='confirmed', confirmed_ts=? WHERE id=? AND status='pending'",
+                (now_ts, block_id),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     def mark_block_orphaned(self, block_id: int, now_ts: int):
         self.conn.execute(
@@ -487,8 +559,12 @@ class PoolLedger:
         if total_hashes <= 0:
             return 0.0
         first_ts = int(row["first_ts"] or now)
-        span = max(10, min(window_sec, now - first_ts + 1))
-        return total_hashes / float(span)
+        elapsed = max(1, now - first_ts + 1)
+        # Use the configured window once it has filled. For a young window, divide
+        # by elapsed time so a miner that just connected is not under-reported by
+        # a 10-second floor, while still avoiding a 1-second spike from one share.
+        span = float(window_sec) if elapsed >= window_sec else float(max(elapsed, 15))
+        return total_hashes / span
 
     def recent_blocks(self, limit: int = 50) -> List[dict]:
         rows = self.conn.execute(
@@ -566,6 +642,31 @@ class PoolLedger:
             out["total"] += int(r["c"])
         return out
 
+    def last_block(self) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT height, block_hash, created_ts, status FROM blocks ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "height": int(row["height"]),
+            "hash": row["block_hash"],
+            "timestamp": int(row["created_ts"]),
+            "status": row["status"],
+        }
+
+    def prune_old_shares(self, now_ts: int, keep_sec: int = SHARE_PRUNE_SEC, keep_recent: int = 5000):
+        cutoff = int(now_ts) - int(keep_sec)
+        self.conn.execute(
+            """
+            DELETE FROM shares WHERE ts < ? AND id NOT IN (
+                SELECT id FROM shares ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (cutoff, int(keep_recent)),
+        )
+        self.conn.commit()
+
 
 @dataclass
 class ActiveJob:
@@ -598,7 +699,15 @@ class StratumClient:
     address: str = ""
     worker: str = "default"
     share_mult_override: Optional[float] = None
+    share_diff: float = 0.0
+    share_target: bytes = b""
+    prev_share_target: bytes = b""
+    shares_since_retarget: int = 0
+    vardiff_hashes: float = 0.0
+    vardiff_started: float = 0.0
+    submit_times: deque = field(default_factory=lambda: deque(maxlen=64))
     last_activity: float = field(default_factory=time.time)
+    last_share_ts: float = 0.0
 
     async def send_json(self, obj: dict):
         data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
@@ -628,9 +737,11 @@ class TachyonPoolServer:
         self.job_seq += 1
         job_id = f"{self.job_seq:08x}"
         net_target = bytes.fromhex(tpl["target_hex"])
-        net_int = int.from_bytes(net_target, "big")
-        share_int = int(net_int * self.args.share_diff_mult)
-        share_target = clamp_target(share_int)
+        share_target = share_target_from_network(
+            net_target,
+            float(getattr(self.args, "share_diff_mult", 4.0) or 4.0),
+            float(getattr(self.args, "min_share_diff", DEFAULT_MIN_SHARE_DIFF) or 0.0),
+        )
         rx_hex = tpl.get("randomx_seed_hex", "") or ""
         rx_bytes = bytes.fromhex(rx_hex) if len(rx_hex) == 64 else None
         prev_hash = str(tpl["prev_hash"])
@@ -712,10 +823,8 @@ class TachyonPoolServer:
             job = self._build_job_from_template(tpl)
             self.jobs[job.job_id] = job
             self.job_order.append(job.job_id)
-            while len(self.job_order) > 32:
-                old_id = self.job_order.popleft()
-                self.jobs.pop(old_id, None)
             self.current_job = job
+            self._evict_inactive_jobs()
 
             LOG.info(
                 "New job %s | height=%d | algo=%s | bits=0x%08x | clients=%d",
@@ -727,7 +836,93 @@ class TachyonPoolServer:
             )
             await self.broadcast_job(job)
 
-    def _notify_payload(self, job: ActiveJob) -> dict:
+    def _job_is_live(self, job: ActiveJob) -> bool:
+        current = self.current_job
+        if current is None or job.job_id not in self.jobs:
+            return False
+        if job.height != current.height or job.prev_hash != current.prev_hash:
+            return False
+        return self._job_tip_hash(job) == self._job_tip_hash(current)
+
+    def _evict_inactive_jobs(self):
+        live_ids = []
+        for job_id in list(self.job_order):
+            job = self.jobs.get(job_id)
+            if job is None:
+                continue
+            if self.current_job is not None and not (
+                job.height == self.current_job.height
+                and job.prev_hash == self.current_job.prev_hash
+                and self._job_tip_hash(job) == self._job_tip_hash(self.current_job)
+            ):
+                self.jobs.pop(job_id, None)
+                continue
+            live_ids.append(job_id)
+        while len(live_ids) > MAX_LIVE_JOBS:
+            old_id = live_ids.pop(0)
+            self.jobs.pop(old_id, None)
+        self.job_order = deque(live_ids)
+
+    def _client_share_target(self, client: StratumClient, job: ActiveJob) -> bytes:
+        desired = client.share_diff if client.share_diff > 0 else None
+        return share_target_from_network(
+            job.network_target,
+            float(getattr(self.args, "share_diff_mult", 4.0) or 4.0),
+            float(getattr(self.args, "min_share_diff", DEFAULT_MIN_SHARE_DIFF) or 0.0),
+            desired,
+        )
+
+    def _assign_client_share_target(self, client: StratumClient, job: ActiveJob) -> bytes:
+        new_target = self._client_share_target(client, job)
+        if client.share_target and client.share_target != new_target:
+            client.prev_share_target = client.share_target
+        client.share_target = new_target
+        client.share_diff = target_difficulty(new_target)
+        return new_target
+
+    def _maybe_retarget_client(self, client: StratumClient, job: ActiveJob, weight: float) -> bool:
+        now = time.time()
+        if client.vardiff_started <= 0:
+            client.vardiff_started = now
+        client.vardiff_hashes += max(0.0, float(weight))
+        client.shares_since_retarget += 1
+        if client.shares_since_retarget < VARDIFF_RETARGET_SHARES:
+            return False
+        elapsed = max(1.0, now - client.vardiff_started)
+        hps = client.vardiff_hashes / elapsed
+        desired = max(1.0, hps * VARDIFF_TARGET_SEC)
+        new_target = share_target_from_network(
+            job.network_target,
+            float(getattr(self.args, "share_diff_mult", 4.0) or 4.0),
+            float(getattr(self.args, "min_share_diff", DEFAULT_MIN_SHARE_DIFF) or 0.0),
+            desired,
+        )
+        client.shares_since_retarget = 0
+        client.vardiff_hashes = 0.0
+        client.vardiff_started = now
+        if new_target == client.share_target:
+            return False
+        old_diff = target_difficulty(client.share_target) if client.share_target else 0.0
+        new_diff = target_difficulty(new_target)
+        # Ignore tiny vardiff noise so miners are not spammed with notifies.
+        if old_diff > 0 and abs(new_diff - old_diff) / old_diff < 0.20:
+            return False
+        client.prev_share_target = client.share_target
+        client.share_target = new_target
+        client.share_diff = new_diff
+        return True
+
+    def _client_allows_submit(self, client: StratumClient) -> bool:
+        now = time.time()
+        while client.submit_times and (now - client.submit_times[0]) > 1.0:
+            client.submit_times.popleft()
+        if len(client.submit_times) >= CLIENT_SUBMIT_BURST:
+            return False
+        client.submit_times.append(now)
+        return True
+
+    def _notify_payload(self, job: ActiveJob, share_target: Optional[bytes] = None) -> dict:
+        target = share_target if share_target else job.share_target
         return {
             "id": None,
             "method": "mining.notify",
@@ -737,7 +932,7 @@ class TachyonPoolServer:
                 job.nonce_offset,
                 job.pow_algorithm,
                 job.rx_seed_hex,
-                job.share_target.hex(),
+                target.hex(),
                 job.network_target.hex(),
                 job.height,
                 True,
@@ -745,13 +940,13 @@ class TachyonPoolServer:
         }
 
     async def broadcast_job(self, job: ActiveJob):
-        payload = self._notify_payload(job)
         dead = []
         for c in list(self.clients):
             if not c.authorized:
                 continue
             try:
-                await c.send_json(payload)
+                target = self._assign_client_share_target(c, job)
+                await asyncio.wait_for(c.send_json(self._notify_payload(job, target)), timeout=BROADCAST_TIMEOUT_SEC)
             except Exception:
                 dead.append(c)
         for c in dead:
@@ -760,13 +955,31 @@ class TachyonPoolServer:
     async def handle_stratum_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer_info = writer.get_extra_info("peername")
         peer = f"{peer_info[0]}:{peer_info[1]}" if peer_info else "unknown"
+        if len(self.clients) >= MAX_STRATUM_CLIENTS:
+            LOG.warning("Rejecting stratum client %s: connection limit reached", peer)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
         client = StratumClient(reader=reader, writer=writer, peer=peer)
         self.clients.add(client)
         LOG.info("Stratum client connected: %s", peer)
         try:
             while not self.stop_event.is_set():
-                line = await reader.readline()
+                try:
+                    line = await asyncio.wait_for(reader.readline(), timeout=STRATUM_IDLE_SEC)
+                except asyncio.TimeoutError:
+                    LOG.info("Stratum client %s idle timeout", peer)
+                    break
+                except (asyncio.LimitOverrunError, ValueError):
+                    LOG.info("Stratum client %s sent an oversized line", peer)
+                    break
                 if not line:
+                    break
+                if len(line) > MAX_STRATUM_LINE:
+                    await client.send_json({"id": None, "result": None, "error": [-32700, "request too large"]})
                     break
                 client.last_activity = time.time()
                 try:
@@ -802,7 +1015,8 @@ class TachyonPoolServer:
                     self.ledger.touch_miner(addr, int(time.time()))
                     await client.send_json({"id": req_id, "result": True, "error": None})
                     if self.current_job:
-                        await client.send_json(self._notify_payload(self.current_job))
+                        target = self._assign_client_share_target(client, self.current_job)
+                        await client.send_json(self._notify_payload(self.current_job, target))
 
                 elif method == "mining.submit":
                     if not client.authorized:
@@ -828,9 +1042,15 @@ class TachyonPoolServer:
                         continue
 
                     job = self.jobs.get(job_id)
-                    if job is None:
-                        self.ledger.record_invalid_share(int(time.time()), client.address)
+                    if job is None or not self._job_is_live(job):
+                        # Reject stale work before RandomX hashing. After a tip change the
+                        # TCP backlog is almost entirely previous-job shares; hashing them
+                        # is what made block intervals grow without bound.
                         await client.send_json({"id": req_id, "result": False, "error": [-32001, "stale or unknown job"]})
+                        continue
+
+                    if not self._client_allows_submit(client):
+                        await client.send_json({"id": req_id, "result": False, "error": [-32005, "submit rate exceeded"]})
                         continue
 
                     # Audit High #5: check AND reserve the nonce synchronously (no await in
@@ -841,6 +1061,9 @@ class TachyonPoolServer:
                         await client.send_json({"id": req_id, "result": False, "error": [-32002, "duplicate share"]})
                         continue
                     job.seen_nonces.add(nonce)
+
+                    share_target = client.share_target or job.share_target
+                    prev_share_target = client.prev_share_target
 
                     # Patch 4-byte LE nonce at nonce_offset and verify real PoW via libtachyon_pow.so
                     hdr = bytearray(job.header_bytes)
@@ -853,14 +1076,19 @@ class TachyonPoolServer:
                         job.seen_nonces.discard(nonce)
                         raise
 
-                    if not self.pow.meets_target(h, job.share_target):
+                    meets_share = self.pow.meets_target(h, share_target)
+                    if not meets_share and prev_share_target:
+                        meets_share = self.pow.meets_target(h, prev_share_target)
+                        if meets_share:
+                            share_target = prev_share_target
+                    if not meets_share:
                         self.ledger.record_invalid_share(int(time.time()), client.address)
                         await client.send_json({"id": req_id, "result": False, "error": [-32003, "low difficulty share"]})
                         continue
 
-                    job.seen_nonces.add(nonce)
                     now_ts = int(time.time())
-                    weight = target_difficulty(job.share_target)
+                    client.last_share_ts = time.time()
+                    weight = target_difficulty(share_target)
                     is_block = self.pow.meets_target(h, job.network_target)
                     accepted_block = False
 
@@ -874,6 +1102,8 @@ class TachyonPoolServer:
 
                     if accepted_block:
                         await self.refresh_template(force_broadcast=True)
+                    elif self.current_job is not None and self._maybe_retarget_client(client, self.current_job, weight):
+                        await client.send_json(self._notify_payload(self.current_job, client.share_target))
                 else:
                     await client.send_json({"id": req_id, "result": None, "error": [-32601, f"unknown method {method}"]})
         except asyncio.CancelledError:
@@ -897,7 +1127,7 @@ class TachyonPoolServer:
         if job.job_id not in self.jobs:
             LOG.info("Ignoring network-target share for unknown job %s height=%d", job.job_id, job.height)
             return False
-        if current is not None and (job.prev_hash != current.prev_hash or job.height != current.height):
+        if current is not None and not self._job_is_live(job):
             LOG.info(
                 "Ignoring network-target share for stale job %s (current=%s height=%d)",
                 job.job_id,
@@ -1002,16 +1232,20 @@ class TachyonPoolServer:
         self.network_height = tip_h
         now_ts = int(time.time())
 
+        min_confirm_age = float(getattr(self.args, "min_confirm_age", 0.0) or 0.0)
+
         # 1. Confirm or orphan pending blocks
         for blk in self.ledger.pending_blocks():
             if tip_h < int(blk["height"]) + self.args.confirmations:
+                continue
+            if min_confirm_age > 0 and (now_ts - int(blk["created_ts"])) < min_confirm_age:
                 continue
             try:
                 onchain = await asyncio.to_thread(
                     self.rpc.call, "tachyoncoin_getBlockByHeight", {"height": int(blk["height"])}
                 )
                 if onchain.get("hash") == blk["block_hash"]:
-                    self.ledger.credit_block_pplns(
+                    credited = self.ledger.credit_block_pplns(
                         int(blk["id"]),
                         int(blk["created_ts"]),
                         int(blk["reward_base"]),
@@ -1019,12 +1253,20 @@ class TachyonPoolServer:
                         self.args.pplns_window,
                         now_ts,
                     )
-                    LOG.info("Confirmed block %d (%s) and credited PPLNS shares", blk["height"], blk["block_hash"][:16])
+                    if credited:
+                        LOG.info("Confirmed block %d (%s) and credited PPLNS shares", blk["height"], blk["block_hash"][:16])
                     continue
 
                 dag_member = await self._block_in_dag(str(blk["block_hash"]))
+                if dag_member is None:
+                    LOG.warning(
+                        "Leaving block %d (%s) pending: DAG membership RPC failed",
+                        blk["height"],
+                        blk["block_hash"][:16],
+                    )
+                    continue
                 if dag_member:
-                    self.ledger.credit_block_pplns(
+                    credited = self.ledger.credit_block_pplns(
                         int(blk["id"]),
                         int(blk["created_ts"]),
                         int(blk["reward_base"]),
@@ -1032,17 +1274,23 @@ class TachyonPoolServer:
                         self.args.pplns_window,
                         now_ts,
                     )
-                    self.ledger.mark_block_merged(int(blk["id"]), now_ts)
-                    LOG.info(
-                        "Merged DAG side block %d (%s); credited PPLNS and not counted as orphaned",
-                        blk["height"],
-                        blk["block_hash"][:16],
-                    )
+                    if credited:
+                        self.ledger.mark_block_merged(int(blk["id"]), now_ts)
+                        LOG.info(
+                            "Merged DAG side block %d (%s); credited PPLNS and not counted as orphaned",
+                            blk["height"],
+                            blk["block_hash"][:16],
+                        )
                 else:
                     self.ledger.mark_block_orphaned(int(blk["id"]), now_ts)
                     LOG.info("Orphaned block %d (%s)", blk["height"], blk["block_hash"][:16])
             except Exception as exc:
                 LOG.warning("Error verifying block %d: %s", blk["height"], exc)
+
+        try:
+            self.ledger.prune_old_shares(now_ts, keep_recent=max(5000, int(self.args.pplns_window) * 4))
+        except Exception as exc:
+            LOG.warning("share prune failed: %s", exc)
 
         # 2. Pay out balances >= min_payout_base
         if not self.args.pool_wallet or not os.path.exists(self.args.pool_wallet):
@@ -1075,13 +1323,19 @@ class TachyonPoolServer:
                 (" note=" + r["note"]) if r["note"] else "",
             )
 
-    async def _block_in_dag(self, block_hash: str) -> bool:
+    async def _block_in_dag(self, block_hash: str) -> Optional[bool]:
         # getBlockByHash only returns the selected chain. getBlockGhostdag is an existing
         # node RPC that succeeds for any stored DAG block, including merged side blocks.
+        # Return None on transport/RPC failure so a timeout cannot permanently orphan a
+        # block that is still on the DAG.
         try:
             gd = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getBlockGhostdag", {"hash": block_hash})
-        except Exception:
-            return False
+        except Exception as exc:
+            text = str(exc).lower()
+            if "unknown block" in text:
+                return False
+            LOG.warning("getBlockGhostdag failed for %s: %s", block_hash[:16], exc)
+            return None
         return str(gd.get("hash", "")) == block_hash
 
     async def _network_min_fee(self) -> Optional[int]:
@@ -1166,14 +1420,27 @@ class TachyonPoolServer:
             )
 
     def stats_payload(self) -> dict:
-        active_addrs = {c.address for c in self.clients if c.authorized}
-        active_workers = sum(1 for c in self.clients if c.authorized)
+        now = time.time()
+        live_clients = [
+            c
+            for c in self.clients
+            if c.authorized and (now - max(c.last_share_ts, c.last_activity)) <= WORKER_ACTIVE_SEC
+        ]
+        active_addrs = {c.address for c in live_clients}
+        active_workers = len(live_clients)
         bcounts = self.ledger.block_counts()
-        return {
+        hashrate = round(self.ledger.estimate_hashrate(300), 2)
+        last = self.ledger.last_block()
+        host, _, port_s = str(self.args.public_stratum).partition(":")
+        try:
+            stratum_port = int(port_s) if port_s else int(self.args.stratum_port)
+        except ValueError:
+            stratum_port = int(self.args.stratum_port)
+        payload = {
             "pool_name": "TachyonCoin Official Pool",
             "stratum_endpoint": self.args.public_stratum,
             "pow_algorithm": self.network_algo,
-            "pool_hashrate_hps": round(self.ledger.estimate_hashrate(300), 2),
+            "pool_hashrate_hps": hashrate,
             "active_miners": len(active_addrs),
             "active_workers": active_workers,
             "network_height": self.network_height,
@@ -1187,21 +1454,41 @@ class TachyonPoolServer:
             "min_payout_tch": self.args.min_payout,
             "confirmations": self.args.confirmations,
             "payout_scheme": "PPLNS",
-            "timestamp": int(time.time()),
+            "timestamp": int(now),
+            # MiningPoolStats / tracker aliases. Existing website keys above stay unchanged.
+            "coin": "TCH",
+            "algo": self.network_algo,
+            "hashrate": hashrate,
+            "workers": active_workers,
+            "miners": len(active_addrs),
+            "fee": self.args.fee_pct,
+            "min_pay": self.args.min_payout,
+            "height": self.network_height,
+            "stratum_host": host or self.args.public_stratum,
+            "stratum_port": stratum_port,
+            "last_block": last["height"] if last else None,
+            "last_block_time": last["timestamp"] if last else None,
         }
+        return payload
 
     async def handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not req_line:
                 return
+            if len(req_line) > MAX_HTTP_LINE:
+                return
             parts = req_line.decode("utf-8", errors="replace").strip().split(" ")
             if len(parts) < 2:
                 return
             method, raw_path = parts[0], parts[1]
             # Drain headers
+            header_lines = 0
             while True:
                 h = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                header_lines += 1
+                if header_lines > MAX_HTTP_HEADER_LINES or (h and len(h) > MAX_HTTP_LINE):
+                    return
                 if not h or h in (b"\r\n", b"\n"):
                     break
 
@@ -1297,10 +1584,13 @@ class TachyonPoolServer:
 
     async def run(self):
         stratum_srv = await asyncio.start_server(
-            self.handle_stratum_client, self.args.stratum_host, self.args.stratum_port
+            self.handle_stratum_client,
+            self.args.stratum_host,
+            self.args.stratum_port,
+            limit=MAX_STRATUM_LINE,
         )
         http_srv = await asyncio.start_server(
-            self.handle_http_client, self.args.api_host, self.args.api_port
+            self.handle_http_client, self.args.api_host, self.args.api_port, limit=MAX_HTTP_LINE
         )
         LOG.info(
             "TachyonCoin Pool live | Stratum=%s:%d | API=http://%s:%d | RPC=%s",
@@ -1337,10 +1627,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--public-stratum", default="pool.tachyon-coin.com:3333")
     p.add_argument("--api-host", default="127.0.0.1")
     p.add_argument("--api-port", type=int, default=8090)
-    p.add_argument("--share-diff-mult", type=float, default=4.0, help="Share target = network_target * mult (clamped)")
+    p.add_argument("--share-diff-mult", type=float, default=4.0, help="Easiest share difficulty = network_diff / mult")
+    p.add_argument(
+        "--min-share-diff",
+        type=float,
+        default=DEFAULT_MIN_SHARE_DIFF,
+        help="Minimum share difficulty, capped by the live network difficulty",
+    )
     p.add_argument("--fee-pct", type=float, default=1.0)
     p.add_argument("--min-payout", type=float, default=1.0)
     p.add_argument("--confirmations", type=int, default=6)
+    p.add_argument(
+        "--min-confirm-age",
+        type=float,
+        default=60.0,
+        help="Minimum seconds after a found block before confirmation/payout credit (DAG blocks are ~1s)",
+    )
     p.add_argument("--pplns-window", type=int, default=1000)
     p.add_argument("--poll-interval", type=float, default=1.5)
     p.add_argument("--payout-interval", type=float, default=10.0)

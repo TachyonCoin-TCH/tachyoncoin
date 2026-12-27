@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -54,8 +55,13 @@ def _template(
 class FakePow:
     def __init__(self, lib_path: str = ""):
         self.lib_path = lib_path
+        self.hash_calls = 0
+        self.hash_delay = 0.0
 
     def compute_hash(self, header: bytes, is_randomx: bool, rx_seed: Optional[bytes]) -> bytes:
+        self.hash_calls += 1
+        if self.hash_delay:
+            time.sleep(self.hash_delay)
         return b"\x00" * 32
 
     def meets_target(self, hash32: bytes, target32: bytes) -> bool:
@@ -135,9 +141,11 @@ def _args(db_path: str) -> argparse.Namespace:
         api_host="127.0.0.1",
         api_port=0,
         share_diff_mult=4.0,
+        min_share_diff=16.0,
         fee_pct=1.0,
         min_payout=1.0,
         confirmations=1,
+        min_confirm_age=0.0,
         pplns_window=1000,
         poll_interval=1.5,
         payout_interval=10.0,
@@ -373,6 +381,261 @@ class OrphanAccountingTests(PoolTestCase):
         self.assertEqual(counts["confirmed"], 1)
         self.assertEqual(counts["orphaned"], 0)
         self.assertEqual(counts["merged"], 0)
+
+
+class ShareTargetClampTests(unittest.TestCase):
+    def test_easy_network_does_not_advertise_easier_share_target(self):
+        # 0x200fffff floor: ~16 expected hashes. Multiplying the target by 4 would
+        # make ~1 in 4 hashes a share and flood the verifier.
+        floor_target = bytes.fromhex("0fffff" + ("00" * 29))
+        share = tachyon_pool.share_target_from_network(floor_target, 4.0, 16.0)
+        self.assertEqual(share, tachyon_pool.clamp_target(int.from_bytes(floor_target, "big")))
+        self.assertGreaterEqual(int.from_bytes(share, "big"), int.from_bytes(floor_target, "big"))
+        self.assertGreaterEqual(tachyon_pool.target_difficulty(share), 15.0)
+        easier = tachyon_pool.clamp_target(int.from_bytes(floor_target, "big") * 4)
+        self.assertNotEqual(share, easier)
+
+    def test_hard_network_keeps_configured_share_multiplier(self):
+        net = (1 << 240).to_bytes(32, "big")
+        share = tachyon_pool.share_target_from_network(net, 4.0, 16.0)
+        net_diff = tachyon_pool.target_difficulty(net)
+        share_diff = tachyon_pool.target_difficulty(share)
+        self.assertAlmostEqual(share_diff, net_diff / 4.0, delta=net_diff / 40.0)
+        self.assertGreater(int.from_bytes(share, "big"), int.from_bytes(net, "big"))
+
+    def test_vardiff_cannot_make_shares_harder_than_network(self):
+        net = (1 << 240).to_bytes(32, "big")
+        share = tachyon_pool.share_target_from_network(net, 4.0, 16.0, desired_diff=10**12)
+        self.assertEqual(share, tachyon_pool.clamp_target(int.from_bytes(net, "big")))
+
+
+class StaleShareBacklogTests(PoolTestCase):
+    async def _start_stratum(self):
+        self.server.pow = FakePow()
+        srv = await asyncio.start_server(
+            self.server.handle_stratum_client, "127.0.0.1", 0, limit=tachyon_pool.MAX_STRATUM_LINE
+        )
+        port = srv.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        return srv, reader, writer
+
+    async def _rpc(self, reader, writer, payload):
+        writer.write((json_dumps(payload) + "\n").encode("utf-8"))
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+        return json_loads(line)
+
+    async def _authorize(self, reader, writer):
+        await self._rpc(reader, writer, {"id": 1, "method": "mining.subscribe", "params": []})
+        auth = await self._rpc(reader, writer, {"id": 2, "method": "mining.authorize", "params": [MINER + ".rig1"]})
+        self.assertTrue(auth["result"])
+        notify = json_loads(await asyncio.wait_for(reader.readline(), timeout=2.0))
+        self.assertEqual(notify["method"], "mining.notify")
+        return notify
+
+    async def test_stale_tip_shares_are_rejected_before_pow_hash(self):
+        stale = self._install_job("00000032", "tpl-old", 11, PARENT_A, chain_tip_hash=TIP_A)
+        current = self._install_job("00000039", "tpl-new", 12, PARENT_B, chain_tip_hash=TIP_B)
+        self.server.current_job = current
+        srv, reader, writer = await self._start_stratum()
+        try:
+            await self._authorize(reader, writer)
+            for nonce in range(20):
+                resp = await self._rpc(
+                    reader,
+                    writer,
+                    {"id": 100 + nonce, "method": "mining.submit", "params": [MINER + ".rig1", stale.job_id, nonce]},
+                )
+                self.assertFalse(resp["result"])
+                self.assertEqual(resp["error"][0], -32001)
+            self.assertEqual(self.server.pow.hash_calls, 0)
+            live = await self._rpc(
+                reader,
+                writer,
+                {"id": 200, "method": "mining.submit", "params": [MINER + ".rig1", current.job_id, 7]},
+            )
+            self.assertTrue(live["result"])
+            self.assertEqual(self.server.pow.hash_calls, 1)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_current_job_share_is_not_blocked_by_stale_backlog(self):
+        stale = self._install_job("00000032", "tpl-old", 11, PARENT_A, chain_tip_hash=TIP_A)
+        current = self._install_job("00000039", "tpl-new", 12, PARENT_B, chain_tip_hash=TIP_B)
+        self.server.current_job = current
+        srv, reader, writer = await self._start_stratum()
+        self.server.pow.hash_delay = 0.05
+        try:
+            await self._authorize(reader, writer)
+            started = time.time()
+            for nonce in range(30):
+                writer.write(
+                    (
+                        json_dumps(
+                            {
+                                "id": 300 + nonce,
+                                "method": "mining.submit",
+                                "params": [MINER + ".rig1", stale.job_id, nonce],
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            writer.write(
+                (
+                    json_dumps(
+                        {"id": 400, "method": "mining.submit", "params": [MINER + ".rig1", current.job_id, 9]}
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await writer.drain()
+            accepted_live = False
+            for _ in range(31):
+                resp = json_loads(await asyncio.wait_for(reader.readline(), timeout=2.0))
+                if resp.get("id") == 400:
+                    accepted_live = bool(resp.get("result"))
+                    break
+            elapsed = time.time() - started
+            self.assertTrue(accepted_live)
+            self.assertLess(elapsed, 0.8)
+            self.assertEqual(self.server.pow.hash_calls, 1)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_tip_change_evicts_previous_jobs(self):
+        self.rpc.templates = [_template(11, PARENT_A, "tpl-a", chain_tip_hash=TIP_A)]
+        await self.server.refresh_template(force_broadcast=True)
+        old_id = self.server.current_job.job_id
+        self.rpc.templates = [_template(12, PARENT_B, "tpl-b", chain_tip_hash=TIP_B)]
+        await self.server.refresh_template(force_broadcast=True)
+        self.assertNotIn(old_id, self.server.jobs)
+        self.assertEqual(self.server.current_job.template_id, "tpl-b")
+        self.assertTrue(self.server._job_is_live(self.server.current_job))
+
+
+class ConfirmationAndPayoutTests(PoolTestCase):
+    async def test_ghostdag_rpc_failure_does_not_orphan_pending_block(self):
+        self.server.ledger.record_block(10, SIDE_HASH, 5000000000, MINER, "rig1", int(time.time()) - 30)
+        self.rpc.heads = {"block_hash": TIP_B, "height": 12, "dag_active": True}
+        self.rpc.by_height[10] = {"hash": SELECTED_HASH, "height": 10}
+
+        original = self.rpc.call
+
+        def flaky(method, params=None, timeout=15.0):
+            if method == "tachyoncoin_getBlockGhostdag":
+                raise RuntimeError("RPC timeout")
+            return original(method, params, timeout)
+
+        self.rpc.call = flaky
+        await self.server._run_confirmations_and_payouts(10**18)
+        counts = self.server.ledger.block_counts()
+        self.assertEqual(counts["pending"], 1)
+        self.assertEqual(counts["orphaned"], 0)
+
+    async def test_pplns_credit_is_idempotent_and_applies_fee(self):
+        now = int(time.time())
+        self.server.ledger.record_valid_share(now - 5, MINER, "rig1", "00000001", 10, 10.0, True)
+        other = "tch1" + ("b" * 40)
+        self.server.ledger.record_valid_share(now - 4, other, "rig2", "00000001", 10, 30.0, False)
+        self.server.ledger.record_block(10, SELECTED_HASH, 100000000, MINER, "rig1", now - 3)
+        blk = self.server.ledger.pending_blocks()[0]
+        first = self.server.ledger.credit_block_pplns(int(blk["id"]), int(blk["created_ts"]), 100000000, 1.0, 1000, now)
+        second = self.server.ledger.credit_block_pplns(int(blk["id"]), int(blk["created_ts"]), 100000000, 1.0, 1000, now)
+        self.assertTrue(first)
+        self.assertFalse(second)
+        miner_bal = self.server.ledger.conn.execute("SELECT pending_base FROM balances WHERE address=?", (MINER,)).fetchone()
+        other_bal = self.server.ledger.conn.execute("SELECT pending_base FROM balances WHERE address=?", (other,)).fetchone()
+        # 1% fee => 99_000_000 net. Weights 10 and 30 => 24_750_000 and remainder 74_250_000.
+        self.assertEqual(int(miner_bal["pending_base"]) + int(other_bal["pending_base"]), 99000000)
+        self.assertEqual(int(miner_bal["pending_base"]), 24750000)
+        self.assertEqual(int(other_bal["pending_base"]), 74250000)
+
+    async def test_min_confirm_age_keeps_young_dag_block_pending(self):
+        self.server.args.min_confirm_age = 60.0
+        self.server.ledger.record_block(10, SELECTED_HASH, 5000000000, MINER, "rig1", int(time.time()) - 5)
+        self.rpc.heads = {"block_hash": TIP_B, "height": 20, "dag_active": True}
+        self.rpc.by_height[10] = {"hash": SELECTED_HASH, "height": 10}
+        await self.server._run_confirmations_and_payouts(10**18)
+        counts = self.server.ledger.block_counts()
+        self.assertEqual(counts["pending"], 1)
+        self.assertEqual(counts["confirmed"], 0)
+
+    async def test_payable_balances_respect_min_payout_and_inflight(self):
+        self.server.ledger.touch_miner(MINER, int(time.time()))
+        self.server.ledger.conn.execute("UPDATE balances SET pending_base=? WHERE address=?", (50_000_000, MINER))
+        self.server.ledger.conn.commit()
+        self.assertEqual(self.server.ledger.payable_balances(100_000_000), [])
+        self.server.ledger.conn.execute("UPDATE balances SET pending_base=? WHERE address=?", (200_000_000, MINER))
+        self.server.ledger.conn.commit()
+        payable = self.server.ledger.payable_balances(100_000_000)
+        self.assertEqual(len(payable), 1)
+        pid = self.server.ledger.begin_payout(int(time.time()), MINER, 200_000_000, 1000)
+        self.assertIsNotNone(pid)
+        self.assertEqual(self.server.ledger.payable_balances(100_000_000), [])
+        again = self.server.ledger.begin_payout(int(time.time()), MINER, 200_000_000, 1000)
+        self.assertIsNone(again)
+
+
+class StatsAccuracyTests(PoolTestCase):
+    async def test_stats_payload_keeps_website_keys_and_adds_tracker_aliases(self):
+        self.server.network_height = 39401
+        self.server.network_bits = 0x200FFFFF
+        self.server.network_algo = "randomx"
+        self.server.ledger.record_block(39401, TIP_B, 8333333, MINER, "rig1", 1_700_000_000)
+        payload = self.server.stats_payload()
+        for key in (
+            "pool_name",
+            "stratum_endpoint",
+            "pow_algorithm",
+            "pool_hashrate_hps",
+            "active_miners",
+            "active_workers",
+            "network_height",
+            "network_bits",
+            "blocks_found",
+            "blocks_confirmed",
+            "blocks_merged",
+            "blocks_pending",
+            "blocks_orphaned",
+            "fee_pct",
+            "min_payout_tch",
+            "confirmations",
+            "payout_scheme",
+            "timestamp",
+        ):
+            self.assertIn(key, payload)
+        self.assertEqual(payload["hashrate"], payload["pool_hashrate_hps"])
+        self.assertEqual(payload["workers"], payload["active_workers"])
+        self.assertEqual(payload["fee"], payload["fee_pct"])
+        self.assertEqual(payload["height"], 39401)
+        self.assertEqual(payload["last_block"], 39401)
+        self.assertEqual(payload["network_bits"], "0x200fffff")
+        self.assertEqual(payload["payout_scheme"], "PPLNS")
+
+    async def test_hashrate_uses_share_weight_over_window(self):
+        now = int(time.time())
+        for i in range(10):
+            self.server.ledger.record_valid_share(now - 20 + i, MINER, "rig1", "00000001", 10, 16.0, False)
+        rate = self.server.ledger.estimate_hashrate(300)
+        self.assertGreater(rate, 0.0)
+        self.assertLess(rate, 20.0)
+
+
+def json_dumps(obj):
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def json_loads(raw):
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    return json.loads(raw)
 
 
 if __name__ == "__main__":

@@ -454,18 +454,25 @@ struct P2pNode::Impl {
     // exhausting memory or spinning forever on parent walks.
     static constexpr size_t kMaxOrphans = 512;
     static constexpr size_t kMaxOrphanBytes = 64 * 1024 * 1024;
+    static constexpr size_t kMaxOrphansIbd = 4096;
+    static constexpr size_t kMaxOrphanBytesIbd = 128 * 1024 * 1024;
     static constexpr int kMaxParentFetchDepth = 96;  // one getblocks page plus overlap from a second peer
     static constexpr size_t kMaxParentAsks = 1024;
+    static constexpr size_t kMaxParentAsksIbd = 4096;
     static constexpr int64_t kParentAskTimeoutMs = 8000;
     static constexpr int64_t kParentAskGiveUpMs = 24000;  // three getdata retries, then stop
     static constexpr int64_t kFailedParentCooldownMs = 60000;
     static constexpr int64_t kOrphanLogIntervalMs = 1000;
     static constexpr int64_t kOrphanTtlMs = 60000;
+    static constexpr int64_t kOrphanIbdTtlMs = 600000;  // keep a DAG IBD batch until parents arrive
     static constexpr int64_t kIbdCatchUpTtlMs = 120000;  // drop a stale catch-up flag if paging stalls
     static constexpr int64_t kBlockRequestTtlMs = 60000;
+    static constexpr int64_t kBlockRequestIbdTtlMs = 600000;
     static constexpr int64_t kBlockRequestRetryMs = 8000;
     static constexpr size_t kMaxBlockRequests = 4096;
+    static constexpr size_t kMaxBlockRequestsIbd = 16384;
     static constexpr uint64_t kLiveTipGossipWindow = 64;  // one getblocks page
+    static constexpr uint64_t kIbdHeightTolerance = 2;
     struct OrphanEntry {
         std::vector<uint8_t> raw;
         Hash hash{};
@@ -474,6 +481,7 @@ struct P2pNode::Impl {
         int depth = 0;
         int64_t stored_ms = 0;
         bool scored_unresolved = false;
+        bool solicited = false;
     };
     struct ParentAsk {
         int64_t asked_ms = 0;
@@ -494,6 +502,7 @@ struct P2pNode::Impl {
         uint64_t peer = 0;
     };
     std::map<Hash, BlockRequest> requested_blocks;  // hashes we asked for with getdata
+    std::atomic<int64_t> last_solicited_block_ms{0};
 
     Impl() {
         std::random_device rd;
@@ -971,37 +980,79 @@ struct P2pNode::Impl {
         return cfg.block_bytes && cfg.block_bytes(h).has_value();
     }
 
-    void prune_block_requests_locked(int64_t now) {
+    void prune_block_requests_locked(int64_t now, bool ibd) {
+        const int64_t ttl = ibd ? kBlockRequestIbdTtlMs : kBlockRequestTtlMs;
+        const size_t cap = ibd ? kMaxBlockRequestsIbd : kMaxBlockRequests;
         for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
-            if (now - it->second.asked_ms > kBlockRequestTtlMs) it = requested_blocks.erase(it);
+            if (now - it->second.asked_ms > ttl) it = requested_blocks.erase(it);
             else ++it;
         }
-        while (requested_blocks.size() > kMaxBlockRequests) requested_blocks.erase(requested_blocks.begin());
+        while (requested_blocks.size() > cap) {
+            auto oldest = requested_blocks.begin();
+            for (auto it = requested_blocks.begin(); it != requested_blocks.end(); ++it)
+                if (it->second.asked_ms < oldest->second.asked_ms) oldest = it;
+            requested_blocks.erase(oldest);
+        }
     }
     void note_block_requests(const std::vector<Hash>& hashes, uint64_t peer) {
+        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now);
+        prune_block_requests_locked(now, ibd);
         for (const auto& h : hashes) requested_blocks[h] = BlockRequest{now, peer};
-        prune_block_requests_locked(now);
+        prune_block_requests_locked(now, ibd);
     }
     bool block_request_in_flight(const Hash& h) {
+        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now);
+        prune_block_requests_locked(now, ibd);
         auto it = requested_blocks.find(h);
         return it != requested_blocks.end() && now - it->second.asked_ms < kBlockRequestRetryMs;
     }
     bool take_block_request(const Hash& h) {
         if (h == Hash{}) return false;
+        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
-        prune_block_requests_locked(mono_ms());
+        prune_block_requests_locked(mono_ms(), ibd);
         return requested_blocks.erase(h) != 0;
     }
     bool node_in_ibd() {
         for (const auto& p : ready_peers())
             if (peer_in_ibd(p)) return true;
         return false;
+    }
+    std::optional<uint64_t> median_peer_height() const {
+        std::vector<uint64_t> heights;
+        for (const auto& p : ready_peers()) heights.push_back(p->est_height.load());
+        if (heights.empty()) return std::nullopt;
+        std::sort(heights.begin(), heights.end());
+        return heights[(heights.size() - 1) / 2];
+    }
+    bool behind_median_peers() const {
+        auto median = median_peer_height();
+        return median && local_height() + kIbdHeightTolerance < *median;
+    }
+    // Honest IBD: we are behind the peer median and either paging or recently
+    // received a block we asked for. A forked peer that only floods unsolicited
+    // orphans never refreshes this, so synced-node scoring still applies after
+    // catch-up stalls.
+    bool ibd_sync_active() {
+        if (node_in_ibd()) return true;
+        if (!behind_median_peers()) return false;
+        int64_t last = last_solicited_block_ms.load();
+        return last != 0 && mono_ms() - last <= kIbdCatchUpTtlMs;
+    }
+    bool peer_ibd_sync(const std::shared_ptr<Peer>& p) {
+        if (peer_in_ibd(p) || ibd_sync_active()) return true;
+        return false;
+    }
+    void note_solicited_ibd_progress(const std::shared_ptr<Peer>& p) {
+        int64_t now = mono_ms();
+        last_solicited_block_ms = now;
+        if (!behind_median_peers() && !p->catching_up.load()) return;
+        p->catching_up = true;
+        p->last_ibd_progress_ms = now;
     }
     static std::vector<Hash> parents_of_raw(const std::vector<uint8_t>& raw) {
         Block block = Block::from_bytes(raw);
@@ -1066,14 +1117,16 @@ struct P2pNode::Impl {
 
     void ask_parent(const std::shared_ptr<Peer>& preferred, const Hash& parent, int depth) {
         if (have_block(parent) || depth > kMaxParentFetchDepth) return;
-        if (parent_recently_failed(parent)) return;
+        const bool ibd = ibd_sync_active();
+        if (!ibd && parent_recently_failed(parent)) return;
         std::shared_ptr<Peer> target = preferred;
         {
             std::lock_guard lock(omu);
             int64_t now = mono_ms();
             auto it = parent_asks.find(parent);
             if (it == parent_asks.end()) {
-                if (parent_asks.size() >= kMaxParentAsks) return;
+                const size_t cap = ibd ? kMaxParentAsksIbd : kMaxParentAsks;
+                if (parent_asks.size() >= cap) return;
                 it = parent_asks.emplace(parent, ParentAsk{}).first;
                 it->second.created_ms = now;
             }
@@ -1107,17 +1160,58 @@ struct P2pNode::Impl {
         orphan_order.erase(std::remove(orphan_order.begin(), orphan_order.end(), hash), orphan_order.end());
     }
 
-    void evict_orphans_locked() {
-        int64_t now = mono_ms();
-        while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
-        while (!orphan_order.empty() &&
-               (orphans.size() > kMaxOrphans || orphan_bytes > kMaxOrphanBytes ||
-                now - orphans[orphan_order.front()].stored_ms > kOrphanTtlMs)) {
-            drop_orphan_locked(orphan_order.front());
-            while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+    bool orphan_waiting_on_parent_ask_locked(const OrphanEntry& orphan) const {
+        for (const auto& parent : orphan.parents) {
+            if (parent_asks.count(parent)) return true;
         }
+        return false;
+    }
+
+    void evict_orphans_locked(bool ibd) {
+        int64_t now = mono_ms();
+        const size_t max_n = ibd ? kMaxOrphansIbd : kMaxOrphans;
+        const size_t max_b = ibd ? kMaxOrphanBytesIbd : kMaxOrphanBytes;
+        const int64_t ttl = ibd ? kOrphanIbdTtlMs : kOrphanTtlMs;
+        auto drop_one = [&](bool prefer_unsolicited, bool spare_waiting) {
+            while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+            if (orphan_order.empty()) return false;
+            Hash victim = orphan_order.front();
+            if (prefer_unsolicited || spare_waiting) {
+                bool found = false;
+                for (const auto& hash : orphan_order) {
+                    auto it = orphans.find(hash);
+                    if (it == orphans.end()) continue;
+                    if (prefer_unsolicited && it->second.solicited) continue;
+                    if (spare_waiting && it->second.solicited && orphan_waiting_on_parent_ask_locked(it->second))
+                        continue;
+                    victim = hash;
+                    found = true;
+                    break;
+                }
+                if (!found) victim = orphan_order.front();
+            }
+            drop_orphan_locked(victim);
+            return true;
+        };
+        while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+        while (!orphans.empty()) {
+            while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
+            bool over_cap = orphans.size() > max_n || orphan_bytes > max_b;
+            bool expired = false;
+            if (!orphan_order.empty()) {
+                auto it = orphans.find(orphan_order.front());
+                expired = it != orphans.end() && now - it->second.stored_ms > ttl;
+            }
+            if (!over_cap && !expired) break;
+            if (expired && !over_cap) {
+                drop_orphan_locked(orphan_order.front());
+                continue;
+            }
+            if (!drop_one(true, ibd)) break;
+        }
+        const int64_t ask_ttl = ibd ? kOrphanIbdTtlMs : kOrphanTtlMs;
         for (auto it = parent_asks.begin(); it != parent_asks.end();) {
-            if (now - it->second.created_ms > kOrphanTtlMs) it = parent_asks.erase(it);
+            if (now - it->second.created_ms > ask_ttl) it = parent_asks.erase(it);
             else ++it;
         }
         for (auto it = failed_parents.begin(); it != failed_parents.end();) {
@@ -1126,8 +1220,10 @@ struct P2pNode::Impl {
         }
     }
 
-    bool store_orphan(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw, int depth) {
-        if (depth > kMaxParentFetchDepth) return false;
+    bool store_orphan(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& raw, int depth,
+                      bool solicited = false) {
+        const bool ibd = ibd_sync_active() || solicited;
+        if (depth > kMaxParentFetchDepth && !ibd) return false;
         Block block;
         try {
             block = Block::from_bytes(raw);
@@ -1137,16 +1233,31 @@ struct P2pNode::Impl {
         Hash hash = block.hash();
         auto parents = parents_of_raw(raw);
         if (parents.empty()) return false;
-        for (const auto& parent : parents) {
-            if (!have_block(parent) && parent_recently_failed(parent)) return false;
+        if (!ibd) {
+            for (const auto& parent : parents) {
+                if (!have_block(parent) && parent_recently_failed(parent)) return false;
+            }
         }
         std::lock_guard lock(omu);
         if (orphans.count(hash)) return true;
-        orphans[hash] = OrphanEntry{raw, hash, parents, p->id, depth, mono_ms(), false};
+        orphans[hash] = OrphanEntry{raw, hash, parents, p->id, depth, mono_ms(), false, solicited || ibd};
         orphan_order.push_back(hash);
         orphan_bytes += raw.size();
         for (const auto& parent : parents) orphans_by_parent[parent].insert(hash);
-        evict_orphans_locked();
+        evict_orphans_locked(ibd);
+        if (orphans.count(hash) != 0) return true;
+        // The new orphan lost a cap race. During IBD drop an unsolicited entry and keep this one
+        // so a requested DAG parent cannot disappear before the rest of the batch arrives.
+        if ((solicited || ibd) && !orphans.empty()) {
+            evict_orphans_locked(true);
+            if (!orphans.count(hash)) {
+                orphans[hash] = OrphanEntry{raw, hash, parents, p->id, depth, mono_ms(), false, true};
+                orphan_order.push_back(hash);
+                orphan_bytes += raw.size();
+                for (const auto& parent : parents) orphans_by_parent[parent].insert(hash);
+                evict_orphans_locked(true);
+            }
+        }
         return orphans.count(hash) != 0;
     }
 
@@ -1211,7 +1322,7 @@ struct P2pNode::Impl {
                 }
                 if (accepted != Hash{}) resolve_orphans_for(accepted);
             } else if (v == BlockVerdict::Orphan) {
-                store_orphan(peer, entry.raw, entry.depth + 1);
+                store_orphan(peer, entry.raw, entry.depth + 1, entry.solicited);
                 request_missing_parents(peer, entry.raw, entry.depth + 1);
             } else if (v == BlockVerdict::Invalid) {
                 misbehave(peer, 10, "invalid orphan block");
@@ -1239,6 +1350,7 @@ struct P2pNode::Impl {
 
     BlockVerdict handle_block_bytes(const std::shared_ptr<Peer>& p, const std::vector<uint8_t>& payload,
                                     bool announced = false) {
+        (void)announced;
         ++p->blocks;
         Hash hash{};
         try {
@@ -1246,6 +1358,7 @@ struct P2pNode::Impl {
         } catch (...) {
         }
         bool solicited = take_block_request(hash);
+        if (solicited) note_solicited_ibd_progress(p);
         if (hash != Hash{} && have_block(hash)) return BlockVerdict::Ok;
         BlockVerdict v = BlockVerdict::Invalid;
         try {
@@ -1253,12 +1366,14 @@ struct P2pNode::Impl {
         } catch (...) {
         }
         if (v == BlockVerdict::Orphan) {
-            bool catching_up = peer_in_ibd(p) || node_in_ibd();
+            bool catching_up = peer_ibd_sync(p);
             // Blocks we asked for (IBD pages, parent fetches, inv replies) are expected to
             // arrive out of order, especially with several peers paging at once. They must
             // not spend the unsolicited-orphan flood budget or be dropped mid-sync.
-            // Compact-block tip announcements are expected only while this node is catching up.
-            bool expected = solicited || (announced && catching_up);
+            // During honest IBD, live DAG tips and out-of-order parents are also expected:
+            // selected-chain paging does not deliver merge parents, so those blocks look
+            // like orphans until getdata fills the missing hashes.
+            bool expected = solicited || catching_up;
             if (!expected && !allow_orphan(p)) return v;
             int depth = 0;
             if (hash != Hash{}) {
@@ -1280,7 +1395,7 @@ struct P2pNode::Impl {
                 already = orphans.count(hash) != 0;
             }
             if (already) return v;
-            if (store_orphan(p, payload, depth)) request_missing_parents(p, payload, depth);
+            if (store_orphan(p, payload, depth, solicited || catching_up)) request_missing_parents(p, payload, depth);
             else if (!catching_up) misbehave(p, 10, "unresolvable orphan block");
             int64_t now = mono_ms();
             if (now - p->last_orphan_log_ms >= kOrphanLogIntervalMs) {
@@ -1290,7 +1405,8 @@ struct P2pNode::Impl {
         } else if (v == BlockVerdict::Ok) {
             note_peer_height(p, payload);
             if (hash != Hash{}) resolve_orphans_for(hash);
-            if (p->catching_up.load()) p->last_ibd_progress_ms = mono_ms();
+            if (solicited) note_solicited_ibd_progress(p);
+            else if (p->catching_up.load()) p->last_ibd_progress_ms = mono_ms();
         } else if (v == BlockVerdict::Invalid) {
             misbehave(p, 10, "invalid block");
         } else if (v == BlockVerdict::BadBody) {
@@ -1310,9 +1426,10 @@ struct P2pNode::Impl {
             std::vector<Hash> parents;
         };
         std::vector<UnresolvedOrphan> unresolved;
+        const bool ibd = ibd_sync_active();
         {
             std::lock_guard lock(omu);
-            evict_orphans_locked();
+            evict_orphans_locked(ibd);
             for (auto& [hash, ask] : parent_asks) {
                 if (now - ask.asked_ms < kParentAskTimeoutMs) continue;
                 due.push_back({hash, ask});
@@ -1340,7 +1457,6 @@ struct P2pNode::Impl {
         auto live = ready_peers();
         std::vector<Hash> give_up;
         for (auto& [hash, ask] : due) {
-            const bool ibd = node_in_ibd();
             const bool expired = ask.created_ms != 0 && now - ask.created_ms >= kParentAskGiveUpMs;
             std::shared_ptr<Peer> next;
             for (const auto& p : live) {
@@ -1383,12 +1499,12 @@ struct P2pNode::Impl {
                 for (const auto& kid : drop) drop_orphan_locked(kid);
             }
             auto p = peer_by_id(from_peer);
-            if (p && !peer_in_ibd(p) && !node_in_ibd()) misbehave(p, 10, "requested DAG parent never arrived");
+            if (p && !peer_ibd_sync(p)) misbehave(p, 10, "requested DAG parent never arrived");
         }
         for (const auto& item : unresolved) {
             auto p = peer_by_id(item.from_peer);
             if (!p) continue;
-            if (peer_in_ibd(p) || node_in_ibd()) {
+            if (peer_ibd_sync(p)) {
                 // Catch-up orphans stay unscored. Recheck after IBD so a later stall can still ban.
                 std::lock_guard lock(omu);
                 auto it = orphans.find(item.hash);

@@ -25,28 +25,36 @@ Relay layer only. Nothing here changes block validity, proof of work, rewards, t
   already has that height. A peer's `getblocks` offset does update that estimate. An accepted
   block also updates that estimate; an orphan or invalid payload does not. Cursor paging
   advances only on the `inv` that answers our own `getblocks`, so catch-up offers cannot skip
-  pages. An orphan block is kept in a bounded pool (512 blocks / 64 MiB / 60 s) and the missing
-  parent hashes are requested with `getdata` (depth 96, 1024 in-flight asks). Duplicate copies of
-  an orphan already in the pool are ignored. When a parent arrives, waiting orphans are retried.
-  Parent fetch uses the existing `getdata`/`block` messages, so a patched node can pull missing
-  DAG parents from an unpatched peer that already has them. On a synced node a parent that is
-  still missing after 24 s is given up: dependent orphans are dropped, the hash is not re-asked
-  for 60 s, and the peer is scored.
-- **IBD and live tips.** While a node is catching up (a multi-hash getblocks page still has missing
-  hashes), unsolicited blocks more than 96 heights ahead of the local tip are deferred until IBD
-  reaches them. Blocks this node asked for are kept even when they arrive out of order or ahead of
-  the local tip, because dropping them would stall catch-up. Unresolved parents of catch-up orphans
-  do not add ban score. This is receiver-side, so an updated miner can sync from an unpatched seed
-  that still gossips live tips. The catch-up flag starts on the first multi-hash `inv` of unknown
-  blocks and is refreshed only when a block is accepted. Advertising hashes that never connect
-  does not keep the flag alive, and it expires if paging stalls for 120 s.
+  pages. An orphan block is kept in a bounded pool (512 blocks / 64 MiB / 60 s when synced;
+  4096 blocks / 128 MiB / 10 min during IBD) and the missing parent hashes are requested with
+  `getdata` (depth 96, 1024 in-flight asks, 4096 during IBD). Duplicate copies of an orphan
+  already in the pool are ignored. When a parent arrives, waiting orphans are retried. During
+  IBD the pool prefers to evict unsolicited entries and keeps orphans whose parents are still
+  being fetched, so a DAG batch is not dropped before those parents arrive. Parent fetch uses
+  the existing `getdata`/`block` messages, so a patched node can pull missing DAG parents from
+  an unpatched peer that already has them. On a synced node a parent that is still missing
+  after 24 s is given up: dependent orphans are dropped, the hash is not re-asked for 60 s,
+  and the peer is scored.
+- **IBD and live tips.** A node is in IBD while a catch-up page is outstanding, or while it is
+  behind the median ready-peer height and has recently received a block it requested. While
+  catching up, unsolicited blocks more than 96 heights ahead of the local tip are deferred
+  until IBD reaches them. Blocks this node asked for are kept even when they arrive out of
+  order or ahead of the local tip, because dropping them would stall catch-up. Requested-block
+  tracking lasts 10 minutes during IBD so a slow DAG/RandomX page cannot turn a solicited
+  parent into an unsolicited orphan. Unresolved parents of catch-up orphans do not add ban
+  score. This is receiver-side, so an updated miner can sync from an unpatched seed that still
+  gossips live tips. The catch-up flag starts on the first multi-hash `inv` of unknown blocks
+  or on the first solicited block while behind peers, and is refreshed when a solicited or
+  accepted block arrives. Advertising hashes that never connect does not keep the flag alive,
+  and it expires if paging stalls for 120 s.
 - **Orphan floods.** Each peer has an orphan token bucket (burst 24, refill 2/s) for unsolicited
-  orphan `block` messages. Excess unsolicited orphans are dropped. Blocks this node requested with
-  `getdata` do not spend that bucket, so interleaved multi-peer IBD and out-of-order page delivery
-  cannot ban an honest seed. If requested parents stay unknown at a synced node, the sender gains
-  ban score and is banned at 100. A synced node still bans a peer that floods unsolicited
-  unresolvable or divergent-fork orphans, and still scores invalid blocks, bad proof of work,
-  mutated bodies, bad checksums, and oversized messages.
+  orphan `block` messages. Excess unsolicited orphans are dropped. Blocks this node requested
+  with `getdata`, and out-of-order DAG blocks that arrive during honest IBD, do not spend that
+  bucket, so interleaved multi-peer IBD and out-of-order page delivery cannot ban an honest
+  seed. If requested parents stay unknown at a synced node, the sender gains ban score and is
+  banned at 100. A synced node still bans a peer that floods unsolicited unresolvable or
+  divergent-fork orphans, and still scores invalid blocks, bad proof of work, mutated bodies,
+  bad checksums, and oversized messages.
 - **Reorgs.** Txs from disconnected blocks return to the mempool if still valid. A pending tx whose
   nonce was used by a different confirmed tx is dropped and reported as "conflicted". Undo logs make
   the state rollback O(disconnected + reconnected); genesis replay is used only when a pre-upgrade

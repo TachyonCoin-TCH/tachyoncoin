@@ -5156,6 +5156,7 @@ struct FakeIbdSeed {
     bool announce_tips = true;
     bool serve_chain = true;
     bool push_unresolvable_orphans = false;
+    bool burst_unsolicited_chain = false;
     uint64_t advertised_height = 0;
     uint64_t claimed_height() const { return advertised_height ? advertised_height : tip_height(); }
     std::atomic<bool> stop{false};
@@ -5177,6 +5178,11 @@ struct FakeIbdSeed {
             by_hash[block.hash()] = raw;
             raw_by_height.push_back(std::move(raw));
         }
+    }
+
+    void add_block(const Block& block) {
+        auto raw = block.to_bytes();
+        by_hash[block.hash()] = raw;
     }
 
     void start() {
@@ -5250,7 +5256,17 @@ struct FakeIbdSeed {
         if (!p2p_send(fd, magic, "version", version) || !p2p_send(fd, magic, "verack", {})) return;
         int64_t last_announce = 0;
         int orphan_seq = 0;
+        bool burst_sent = false;
+        bool saw_getblocks = false;
         while (!stop.load()) {
+            if (burst_unsolicited_chain && saw_getblocks && !burst_sent && !raw_by_height.empty()) {
+                burst_sent = true;
+                size_t sent = 0;
+                for (size_t i = raw_by_height.size(); i-- > 0 && sent < 40;) {
+                    if (!p2p_send(fd, magic, "block", raw_by_height[i])) return;
+                    ++sent;
+                }
+            }
             if (announce_tips || push_unresolvable_orphans) {
                 auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
@@ -5286,6 +5302,7 @@ struct FakeIbdSeed {
             if (cmd == "ping" && payload.size() >= 8) {
                 if (!p2p_send(fd, magic, "pong", payload)) return;
             } else if (cmd == "getblocks" && payload.size() >= 8) {
+                saw_getblocks = true;
                 uint64_t have = 0;
                 for (int i = 0; i < 8; ++i) have |= static_cast<uint64_t>(payload[i]) << (8 * i);
                 std::vector<Hash> hashes;
@@ -5470,6 +5487,181 @@ TEST(P2pFix, OutOfOrderIbdOrphanBurstDoesNotBanSeed) {
     seed_b.shutdown();
     std::filesystem::remove_all(dir_src);
     std::filesystem::remove_all(dir_b);
+}
+
+TEST(P2pFix, DagIbdOutOfOrderParentBurstDoesNotBanSeed) {
+    auto dir_src = std::filesystem::temp_directory_path() / "tch-ibd-dag-burst-src";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-ibd-dag-burst-b";
+    auto scratch_dir = std::filesystem::temp_directory_path() / "tch-ibd-dag-burst-scratch";
+    std::filesystem::remove_all(dir_src);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(scratch_dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_src, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_src, seq, prover, faucet, fed, ghex, 1));
+    auto miner = start(cfg);
+    l2_call(miner.rpc_url(), "tachyoncoin_generate", {{"blocks", 8}});
+    ASSERT_GE(miner.tip().height, 8u);
+    Block orig_tip = miner.tip();
+
+    Block tip = miner.tip();
+    auto parent_json = l2_call(miner.rpc_url(), "tachyoncoin_getBlockByHash", {{"hash", hex_encode(tip.parent)}});
+    Block tip_parent = Block::from_bytes(hex_decode(parent_json["hex"].get<std::string>()));
+    auto scratch = start(NodeConfig::from_toml(dag_toml(scratch_dir, seq, prover, faucet, fed, ghex, 1)));
+    for (uint64_t h = 1; h < tip.height; ++h) {
+        auto raw = l2_call(miner.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", h}});
+        ASSERT_EQ(scratch.testing_accept(Block::from_bytes(hex_decode(raw["hex"].get<std::string>()))), "extended");
+    }
+    ASSERT_EQ(scratch.tip().hash(), tip.parent);
+    State parent_state = scratch.state();
+    scratch.stop();
+    std::filesystem::remove_all(scratch_dir);
+
+    Block side1 = mine_manual_dag(cfg, tip_parent, {tip_parent.hash()}, tip.timestamp_ms + 5, parent_state, seq);
+    auto stored1 = miner.testing_accept(side1);
+    ASSERT_TRUE(stored1 == "stored" || stored1 == "extended") << stored1;
+    State side1_state = parent_state;
+    {
+        uint64_t subsidy = dag_blue_subsidy(cfg.consensus.emission(), tip_parent.height + 1,
+                                            cfg.consensus.dag_activation_height, side1_state.tch_minted, true);
+        side1_state = apply_coinbase_subsidy(std::move(side1_state), side1.miner, side1.coinbase, 0, subsidy,
+                                             cfg.consensus.max_supply);
+    }
+    Block side2 = mine_manual_dag(cfg, side1, {side1.hash()}, side1.timestamp_ms + 5, side1_state, seq);
+    auto stored2 = miner.testing_accept(side2);
+    ASSERT_TRUE(stored2 == "stored" || stored2 == "extended") << stored2;
+    l2_call(miner.rpc_url(), "tachyoncoin_generate", {{"blocks", 40}});
+    ASSERT_GE(miner.tip().height, 48u);
+
+    FakeIbdSeed seed;
+    seed.load_chain(miner);
+    seed.add_block(orig_tip);
+    seed.add_block(side1);
+    seed.add_block(side2);
+    seed.reverse_getdata = true;
+    seed.announce_tips = true;
+    seed.burst_unsolicited_chain = true;
+    seed.start();
+    Hash tip_hash = miner.tip().hash();
+    uint64_t tip_height = miner.tip().height;
+    miner.stop();
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {seed.bound};
+    auto behind = start(bcfg);
+
+    bool banned = false;
+    auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::seconds(45)) {
+        auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        if (net.value("banned", 0) > 0) {
+            banned = true;
+            break;
+        }
+        if (behind.tip().hash() == tip_hash) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_FALSE(banned) << "DAG IBD burst banned the sync peer; height=" << behind.tip().height
+                         << " ban_score=" << peer_ban_score(behind);
+    EXPECT_TRUE(wait_ms([&] { return behind.tip().hash() == tip_hash; }, 25000))
+        << "behind height=" << behind.tip().height << " target=" << tip_height;
+    EXPECT_TRUE(rpc_has_ghostdag(behind, side1.hash()));
+    EXPECT_TRUE(rpc_has_ghostdag(behind, side2.hash()));
+    EXPECT_EQ(peer_ban_score(behind), 0);
+    EXPECT_GE(peer_count(behind), 1u);
+    auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0);
+
+    behind.stop();
+    seed.shutdown();
+    std::filesystem::remove_all(dir_src);
+    std::filesystem::remove_all(dir_b);
+}
+
+TEST(P2pFix, MultiParentDagIbdFollowsHigherWorkChain) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-ibd-dag-work-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-ibd-dag-work-b";
+    auto dir_c = std::filesystem::temp_directory_path() / "tch-ibd-dag-work-c";
+    auto scratch_dir = std::filesystem::temp_directory_path() / "tch-ibd-dag-work-scratch";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+    std::filesystem::remove_all(scratch_dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    auto high = start(cfg);
+    l2_call(high.rpc_url(), "tachyoncoin_generate", {{"blocks", 6}});
+    ASSERT_GE(high.tip().height, 6u);
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    auto low = start(bcfg);
+    for (uint64_t h = 1; h <= high.tip().height; ++h)
+        ASSERT_EQ(low.testing_accept(block_at(high, h)), "extended");
+    l2_call(low.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+    ASSERT_GT(low.tip().height, 6u);
+
+    Block tip = high.tip();
+    auto parent_json = l2_call(high.rpc_url(), "tachyoncoin_getBlockByHash", {{"hash", hex_encode(tip.parent)}});
+    Block tip_parent = Block::from_bytes(hex_decode(parent_json["hex"].get<std::string>()));
+    auto scratch = start(NodeConfig::from_toml(dag_toml(scratch_dir, seq, prover, faucet, fed, ghex, 1)));
+    for (uint64_t h = 1; h < tip.height; ++h) {
+        auto raw = l2_call(high.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", h}});
+        ASSERT_EQ(scratch.testing_accept(Block::from_bytes(hex_decode(raw["hex"].get<std::string>()))), "extended");
+    }
+    State parent_state = scratch.state();
+    scratch.stop();
+    std::filesystem::remove_all(scratch_dir);
+    Block side1 = mine_manual_dag(cfg, tip_parent, {tip_parent.hash()}, tip.timestamp_ms + 5, parent_state, seq);
+    auto stored1 = high.testing_accept(side1);
+    ASSERT_TRUE(stored1 == "stored" || stored1 == "extended") << stored1;
+    l2_call(high.rpc_url(), "tachyoncoin_generate", {{"blocks", 16}});
+    ASSERT_GT(high.tip().height, low.tip().height);
+
+    auto ccfg = NodeConfig::from_toml(dag_toml(dir_c, seq, prover, faucet, fed, ghex, 1));
+    ccfg.p2p_enabled = true;
+    ccfg.p2p_listen = "127.0.0.1:0";
+    ccfg.mode = "follower";
+    ccfg.keys = {};
+    ccfg.connect_peers = {low.p2p_bound(), high.p2p_bound()};
+    auto behind = start(ccfg);
+    ASSERT_TRUE(wait_ms([&] { return peer_count(behind) >= 2; }, 10000));
+    EXPECT_TRUE(wait_ms([&] { return behind.tip().hash() == high.tip().hash(); }, 30000))
+        << "behind stuck on lower-work fork; height=" << behind.tip().height
+        << " high=" << high.tip().height << " low=" << low.tip().height
+        << " hash_match_low=" << (behind.tip().hash() == low.tip().hash());
+    EXPECT_EQ(behind.tip().hash(), high.tip().hash());
+    EXPECT_TRUE(rpc_has_ghostdag(behind, side1.hash()));
+    EXPECT_EQ(peer_ban_score(behind), 0);
+    auto net = l2_call(behind.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0);
+
+    high.stop();
+    low.stop();
+    behind.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
 }
 
 TEST(P2pFix, SyncedNodeBansInvalidBlocksAndKeepsHonestPeer) {

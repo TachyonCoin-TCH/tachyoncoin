@@ -126,26 +126,59 @@ def share_target_from_network(
 # Errors that prove the transfer was never broadcast: local wallet/argument errors,
 # failures while reading account/fee/head (before signing), or an explicit rejection
 # by the node / mempool. Anything else (timeouts, resets, unknown errors) is ambiguous.
+# Node strings below are the exact sendTransaction / wallet / mempool rejections from src/.
 _PRE_BROADCAST_MARKERS = (
     "cannot read",
     "could not open",
     "no such file",
     "is required",
     "bad amount",
+    "empty amount",
+    "amount overflow",
+    "at most 8 decimal places",
     "invalid address",
+    "bad address",
+    "invalid public key",
+    "invalid post-quantum address",
     "insufficient",
     "not enough",
     "fee too low",
     "fee is too low",
+    "fee below minimum",
     "rejected",
     "nonce too",
+    "nonce is too far ahead",
+    "already pending",
+    "nonce is already pending",
     "bad nonce",
     "invalid signature",
+    "bad signature",
     "duplicate",
-    "already in",
     "mempool full",
+    "mempool is full",
     "connection refused",
+    "failed to connect",
+    "couldn't connect",
     "unknown method",
+    "wrong chain",
+    "system key is not an account",
+    "lock set size",
+    "locks must be strictly sorted",
+    "declared locks are missing",
+    "transfer carries settlement-chain fields",
+    "unknown tx kind",
+    "malformed bytes",
+    "malformed pq transaction witness",
+    "post-quantum transactions are not active yet",
+    "admin method requires the local rpc token",
+    "admin rpc methods are disabled",
+)
+
+# Same-hash Known results mean this exact transfer is already on the node.
+# Refunding those would risk a double-pay, so they stay ambiguous / in_flight.
+_ALREADY_ACCEPTED_MARKERS = (
+    "already in the mempool",
+    "already in a block",
 )
 
 
@@ -156,6 +189,8 @@ def _definite_pre_broadcast_failure(returncode: int, stderr: str, stdout: str) -
         return True
     text = (stderr + "\n" + stdout).lower()
     if "timed out" in text or "timeout" in text or "reset by peer" in text or "broken pipe" in text:
+        return False
+    if any(m in text for m in _ALREADY_ACCEPTED_MARKERS):
         return False
     return any(m in text for m in _PRE_BROADCAST_MARKERS)
 
@@ -529,6 +564,11 @@ class PoolLedger:
 
     def in_flight_payouts(self) -> List[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM payouts WHERE status = 'in_flight' ORDER BY id ASC"))
+
+    def last_sent_payout(self) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM payouts WHERE status = 'sent' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
 
     def record_payout(self, ts: int, address: str, amount_base: int, tx_hash: str, status: str):
         self.conn.execute(
@@ -1295,16 +1335,113 @@ class TachyonPoolServer:
         # 2. Pay out balances >= min_payout_base
         if not self.args.pool_wallet or not os.path.exists(self.args.pool_wallet):
             return
+        self._auto_reconcile_definite_pre_broadcast_inflight()
         self._warn_in_flight_payouts()
+        if self.args.dry_run_payouts:
+            for row in self.ledger.payable_balances(min_payout_base):
+                addr = row["address"]
+                amt_base = int(row["pending_base"])
+                if amt_base < min_payout_base:
+                    continue
+                LOG.info("[DRY-RUN PAYOUT] Would pay %s TCH to %s", format_tch(amt_base), addr)
+            return
+        # The wallet CLI signs with the confirmed account nonce. A still-pending
+        # outgoing pool tx would make the next transfer reuse that nonce and fail
+        # with "that nonce is already pending". Defer the whole cycle instead of
+        # creating in_flight/failed rows, and send at most one payout per cycle.
+        if await self._prior_pool_payout_pending():
+            now = time.time()
+            if now - getattr(self, "_last_payout_defer_log", 0.0) >= 60.0:
+                self._last_payout_defer_log = now
+                LOG.info(
+                    "Deferring payouts: pool wallet still has an unconfirmed outgoing transaction"
+                )
+            return
         for row in self.ledger.payable_balances(min_payout_base):
             addr = row["address"]
             amt_base = int(row["pending_base"])
             if amt_base < min_payout_base:
                 continue
-            if self.args.dry_run_payouts:
-                LOG.info("[DRY-RUN PAYOUT] Would pay %s TCH to %s", format_tch(amt_base), addr)
+            attempted = await self._pay_one(addr, amt_base, now_ts)
+            if attempted:
+                break
+
+    def _auto_reconcile_definite_pre_broadcast_inflight(self):
+        """Refund stuck in_flight rows only when the note is a definite pre-broadcast rejection."""
+        now_ts = int(time.time())
+        for row in self.ledger.in_flight_payouts():
+            tx_hash = str(row["tx_hash"] or "").strip()
+            note = str(row["note"] or "").strip()
+            if tx_hash or not note:
                 continue
-            await self._pay_one(addr, amt_base, now_ts)
+            if not _definite_pre_broadcast_failure(1, note, ""):
+                continue
+            self.ledger.fail_payout_refund(
+                int(row["id"]),
+                now_ts,
+                f"auto-reconciled pre-broadcast failure: {note}",
+            )
+            LOG.warning(
+                "AUTO-RECONCILED: payout #%s to %s (%s TCH) refunded; recorded note is a definite "
+                "pre-broadcast rejection: %s",
+                row["id"],
+                row["address"],
+                format_tch(int(row["amount_base"])),
+                note,
+            )
+
+    def _read_pool_wallet_address(self) -> str:
+        cached = str(getattr(self, "_pool_wallet_addr", "") or "")
+        if cached:
+            return cached
+        try:
+            with open(self.args.pool_wallet, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            addr = str(data.get("address") or "").strip()
+        except Exception as exc:
+            LOG.warning("cannot read pool wallet address from %s: %s", self.args.pool_wallet, exc)
+            return ""
+        if not addr:
+            addr = str(getattr(self.args, "pool_address", "") or "").strip()
+        if addr:
+            self._pool_wallet_addr = addr
+        return addr
+
+    async def _prior_pool_payout_pending(self) -> bool:
+        # Unresolved in_flight rows may already have been broadcast, so the next
+        # transfer could collide on the same confirmed nonce.
+        if self.ledger.in_flight_payouts():
+            return True
+        addr = self._read_pool_wallet_address()
+        if not addr:
+            LOG.warning("Deferring payouts: pool wallet address unavailable")
+            return True
+        last = self.ledger.last_sent_payout()
+        if last is not None:
+            txh = str(last["tx_hash"] or "").strip().lower()
+            if len(txh) == 64 and all(c in "0123456789abcdef" for c in txh):
+                try:
+                    status = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getTxStatus", {"hash": txh})
+                except Exception as exc:
+                    LOG.warning("Deferring payouts: getTxStatus failed for %s: %s", txh[:16], exc)
+                    return True
+                state = str((status or {}).get("state") or "")
+                if state in ("mempool", "conflicted"):
+                    return True
+        try:
+            pending = await asyncio.to_thread(
+                self.rpc.call,
+                "tachyoncoin_getPendingTransactions",
+                {"address": addr, "limit": 50},
+            )
+        except Exception as exc:
+            LOG.warning("Deferring payouts: getPendingTransactions failed: %s", exc)
+            return True
+        for tx in (pending or {}).get("txs") or []:
+            sender = str(tx.get("sender") or "")
+            if sender == addr:
+                return True
+        return False
 
     def _warn_in_flight_payouts(self):
         rows = self.ledger.in_flight_payouts()
@@ -1347,21 +1484,25 @@ class TachyonPoolServer:
             LOG.warning("getFeeSchedule failed, skipping payouts this cycle: %s", exc)
             return None
 
-    async def _pay_one(self, addr: str, amt_base: int, now_ts: int):
+    async def _pay_one(self, addr: str, amt_base: int, now_ts: int) -> bool:
         # The wallet CLI pays the network min_fee on top of --amount, out of the pool wallet.
         # Withhold that fee from the miner's payout so the pool wallet is debited exactly the
         # amount removed from pending_base (ledger stays in sync with the pool wallet).
+        # Returns True if wallet_bin was invoked (success, refund, or unresolved).
+        if await self._prior_pool_payout_pending():
+            LOG.info("Skipping payout to %s: prior pool wallet transaction still pending", addr)
+            return False
         fee_base = await self._network_min_fee()
         if fee_base is None:
-            return
+            return False
         send_base = amt_base - fee_base
         if send_base <= 0:
             LOG.warning("Payout to %s skipped: %s TCH does not cover the network fee", addr, format_tch(amt_base))
-            return
+            return False
         # Audit Medium #14: reserve funds BEFORE invoking wallet_bin, atomically.
         payout_id = self.ledger.begin_payout(now_ts, addr, amt_base, fee_base)
         if payout_id is None:
-            return
+            return False
         amt_tch = format_tch(send_base)
         cmd = [
             self.args.wallet_bin,
@@ -1385,16 +1526,16 @@ class TachyonPoolServer:
                 "RECONCILE NEEDED: payout #%d to %s (%s TCH) timed out; left 'in_flight' (not refunded, not retried)",
                 payout_id, addr, amt_tch,
             )
-            return
+            return True
         except OSError as exc:
             # The wallet binary could not be started, so nothing was broadcast.
             self.ledger.fail_payout_refund(payout_id, int(time.time()), f"wallet_bin not started: {exc}")
             LOG.warning("Payout #%d to %s failed before broadcast (refunded): %s", payout_id, addr, exc)
-            return
+            return True
         except Exception as exc:
             self.ledger.note_payout_unresolved(payout_id, int(time.time()), f"unexpected error: {exc}")
             LOG.warning("RECONCILE NEEDED: payout #%d to %s errored (%s); left 'in_flight'", payout_id, addr, exc)
-            return
+            return True
 
         if proc.returncode == 0:
             tx_hash = ""
@@ -1406,7 +1547,7 @@ class TachyonPoolServer:
             self.ledger.finish_payout_sent(payout_id, tx_hash or "submitted", int(time.time()))
             LOG.info("PAID %s TCH to %s (tx=%s, fee withheld=%s TCH)", amt_tch, addr, tx_hash, format_tch(fee_base))
             await self.refresh_template(force_broadcast=True)
-            return
+            return True
 
         err = (proc.stderr or "").strip()
         if _definite_pre_broadcast_failure(proc.returncode, err, proc.stdout or ""):
@@ -1418,6 +1559,7 @@ class TachyonPoolServer:
                 "RECONCILE NEEDED: payout #%d to %s (%s TCH) failed ambiguously (exit %d: %s); left 'in_flight'",
                 payout_id, addr, amt_tch, proc.returncode, err,
             )
+        return True
 
     def stats_payload(self) -> dict:
         now = time.time()
@@ -1600,6 +1742,7 @@ class TachyonPoolServer:
             self.args.api_port,
             self.args.rpc_url,
         )
+        self._auto_reconcile_definite_pre_broadcast_inflight()
         await self.refresh_template(force_broadcast=False)
         poll_task = asyncio.create_task(self.template_poll_loop())
         payout_task = asyncio.create_task(self.payout_loop())

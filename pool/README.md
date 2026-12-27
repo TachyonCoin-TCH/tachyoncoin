@@ -56,8 +56,12 @@ minimum share difficulty of 16 (never harder than the live network). The pool
 rejects stale-tip shares before RandomX verification, retargets per-worker
 share difficulty toward one share every 8 seconds, and keeps the existing
 `/api/pool/stats` keys while also publishing MiningPoolStats aliases
-(`hashrate`, `workers`, `fee`, `height`, `last_block`). Pass `--dry-run-payouts`
-to record payouts without sending them. The pool wallet file holds a private
+(`hashrate`, `workers`, `fee`, `height`, `last_block`). Auto-payouts send at
+most one transfer per cycle and wait until the previous pool-wallet
+transaction is confirmed, because the wallet signs with the confirmed account
+nonce. A node rejection such as `that nonce is already pending` is treated as
+a pre-broadcast failure and refunded. Pass `--dry-run-payouts` to record
+payouts without sending them. The pool wallet file holds a private
 key; keep it readable only by the pool user.
 
 ## Read-only stats API

@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,6 +18,9 @@ import tachyon_pool  # noqa: E402
 
 
 MINER = "tch1" + ("a" * 40)
+MINER_B = "tch1" + ("b" * 40)
+POOL_ADDR = "tch1" + ("c" * 40)
+PAYOUT_TX = "ab" * 32
 PARENT_A = "aa" * 32
 PARENT_B = "bb" * 32
 TIP_A = "11" * 32
@@ -76,6 +80,9 @@ class FakeRpc:
         self.heads = {"block_hash": PARENT_A, "height": 10, "dag_active": True}
         self.by_height = {}
         self.ghostdag = {}
+        self.fee_schedule = {"min_fee": "1000"}
+        self.tx_status = {}
+        self.pending_txs = []
         self.submit_result = {
             "accepted": True,
             "extended": True,
@@ -109,6 +116,17 @@ class FakeRpc:
             if h not in self.ghostdag:
                 raise RuntimeError("unknown block")
             return dict(self.ghostdag[h])
+        if method == "tachyoncoin_getFeeSchedule":
+            return dict(self.fee_schedule)
+        if method == "tachyoncoin_getTxStatus":
+            h = str(params.get("hash", "")).lower()
+            if h in self.tx_status:
+                return dict(self.tx_status[h])
+            return {"hash": h, "state": "unknown"}
+        if method == "tachyoncoin_getPendingTransactions":
+            addr = params.get("address", "")
+            txs = [dict(tx) for tx in self.pending_txs if tx.get("sender") == addr or tx.get("receiver") == addr]
+            return {"address": addr, "count": len(txs), "txs": txs, "tip_height": 10}
         raise RuntimeError(f"unexpected method {method}")
 
     def methods(self):
@@ -581,6 +599,247 @@ class ConfirmationAndPayoutTests(PoolTestCase):
         self.assertEqual(self.server.ledger.payable_balances(100_000_000), [])
         again = self.server.ledger.begin_payout(int(time.time()), MINER, 200_000_000, 1000)
         self.assertIsNone(again)
+
+
+class PreBroadcastMarkerTests(unittest.TestCase):
+    def test_nonce_pending_and_node_rejections_are_definite_pre_broadcast(self):
+        live = 'exit 1: error: {"code":-32000,"message":"that nonce is already pending"}'
+        self.assertTrue(tachyon_pool._definite_pre_broadcast_failure(1, live, ""))
+        self.assertTrue(
+            tachyon_pool._definite_pre_broadcast_failure(
+                1, 'error: {"code":-32000,"message":"that nonce is already pending"}', ""
+            )
+        )
+        for msg in (
+            "nonce too low: account is at 4",
+            "nonce is too far ahead of the account",
+            "mempool is full",
+            "fee below minimum",
+            "bad signature",
+            "bad address",
+            "insufficient balance",
+            "wrong chain",
+            "transaction rejected: insufficient balance",
+        ):
+            self.assertTrue(
+                tachyon_pool._definite_pre_broadcast_failure(1, f'error: {{"code":-32000,"message":"{msg}"}}', ""),
+                msg,
+            )
+
+    def test_timeouts_and_resets_stay_ambiguous(self):
+        self.assertFalse(tachyon_pool._definite_pre_broadcast_failure(1, "wallet_bin timeout", ""))
+        self.assertFalse(
+            tachyon_pool._definite_pre_broadcast_failure(
+                1, "error: bitcoin rpc transport: Timeout was reached", ""
+            )
+        )
+        self.assertFalse(
+            tachyon_pool._definite_pre_broadcast_failure(
+                1, "error: bitcoin rpc transport: Recv failure: Connection reset by peer", ""
+            )
+        )
+        self.assertFalse(tachyon_pool._definite_pre_broadcast_failure(1, "broken pipe", ""))
+        self.assertFalse(
+            tachyon_pool._definite_pre_broadcast_failure(
+                1, 'error: {"code":-32000,"message":"transaction is already in the mempool"}', ""
+            )
+        )
+
+
+class PayoutNonceSafetyTests(PoolTestCase):
+    def setUp(self):
+        super().setUp()
+        self.wallet_path = os.path.join(self.tmp.name, "pool-wallet.json")
+        with open(self.wallet_path, "w", encoding="utf-8") as fh:
+            json.dump({"address": POOL_ADDR, "secret_hex": "00" * 32}, fh)
+        self.server.args.pool_wallet = self.wallet_path
+        self.server.args.pool_address = POOL_ADDR
+        self.server.args.dry_run_payouts = False
+        self.server.args.wallet_bin = "tachyoncoin-wallet"
+        self.wallet_calls = []
+
+    def _credit(self, address: str, pending_base: int):
+        self.server.ledger.touch_miner(address, int(time.time()))
+        self.server.ledger.conn.execute(
+            "UPDATE balances SET pending_base=? WHERE address=?", (pending_base, address)
+        )
+        self.server.ledger.conn.commit()
+
+    def _payout_rows(self, address: Optional[str] = None):
+        if address:
+            return list(
+                self.server.ledger.conn.execute(
+                    "SELECT * FROM payouts WHERE address=? ORDER BY id ASC", (address,)
+                )
+            )
+        return list(self.server.ledger.conn.execute("SELECT * FROM payouts ORDER BY id ASC"))
+
+    def _balance(self, address: str) -> int:
+        row = self.server.ledger.conn.execute(
+            "SELECT pending_base FROM balances WHERE address=?", (address,)
+        ).fetchone()
+        return int(row["pending_base"]) if row else 0
+
+    def _wallet_ok(self, cmd, capture_output=True, text=True, timeout=30):
+        self.wallet_calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"status": "pending", "tx_hash": PAYOUT_TX}), stderr=""
+        )
+
+    def _wallet_fail(self, stderr: str, returncode: int = 1):
+        def _run(cmd, capture_output=True, text=True, timeout=30):
+            self.wallet_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
+
+        return _run
+
+    async def test_nonce_pending_refunds_without_leaving_in_flight(self):
+        self._credit(MINER, 200_000_000)
+        err = 'error: {"code":-32000,"message":"that nonce is already pending"}'
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_fail(err)):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(self.server.ledger.in_flight_payouts(), [])
+        self.assertEqual(self._balance(MINER), 200_000_000)
+        self.assertEqual(len(self.wallet_calls), 1)
+
+    async def test_other_node_rejection_also_refunds(self):
+        self._credit(MINER, 200_000_000)
+        err = 'error: {"code":-32000,"message":"fee below minimum"}'
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_fail(err)):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(self._balance(MINER), 200_000_000)
+        self.assertEqual(self.server.ledger.in_flight_payouts(), [])
+
+    async def test_timeout_and_reset_stay_in_flight(self):
+        self._credit(MINER, 200_000_000)
+
+        def timeout_run(cmd, capture_output=True, text=True, timeout=30):
+            self.wallet_calls.append(list(cmd))
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=timeout_run):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "in_flight")
+        self.assertEqual(rows[0]["tx_hash"], "")
+        self.assertEqual(rows[0]["note"], "wallet_bin timeout")
+        self.assertEqual(self._balance(MINER), 0)
+
+        self._credit(MINER_B, 200_000_000)
+        reset_err = "error: bitcoin rpc transport: Recv failure: Connection reset by peer"
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_fail(reset_err)):
+            attempted = await self.server._pay_one(MINER_B, 200_000_000, int(time.time()))
+        # An unresolved timeout row means the pool wallet nonce may still be in use.
+        self.assertFalse(attempted)
+        self.assertEqual(self._payout_rows(MINER_B), [])
+
+    async def test_connection_reset_from_wallet_stays_in_flight(self):
+        self._credit(MINER, 200_000_000)
+        reset_err = "error: bitcoin rpc transport: Recv failure: Connection reset by peer"
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_fail(reset_err)):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "in_flight")
+        self.assertIn("reset by peer", rows[0]["note"])
+        self.assertEqual(self._balance(MINER), 0)
+
+    async def test_payout_loop_defers_while_prior_tx_pending_then_pays_when_confirmed(self):
+        self._credit(MINER, 200_000_000)
+        now = int(time.time())
+        self.server.ledger.conn.execute(
+            """
+            INSERT INTO payouts(ts, address, amount_base, tx_hash, status, debit_base, fee_base, updated_ts, note)
+            VALUES(?, ?, ?, ?, 'sent', ?, ?, ?, '')
+            """,
+            (now, MINER_B, 149_999_000, PAYOUT_TX, 150_000_000, 1000, now),
+        )
+        self.server.ledger.conn.commit()
+        self.rpc.tx_status[PAYOUT_TX] = {"hash": PAYOUT_TX, "state": "mempool"}
+        self.rpc.pending_txs = [
+            {"hash": PAYOUT_TX, "state": "mempool", "sender": POOL_ADDR, "receiver": MINER_B}
+        ]
+
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        self.assertEqual(self.wallet_calls, [])
+        self.assertEqual(self._payout_rows(MINER), [])
+        self.assertEqual(self.server.ledger.in_flight_payouts(), [])
+        failed = [r for r in self._payout_rows() if r["status"] == "failed" and r["address"] == MINER]
+        self.assertEqual(failed, [])
+        self.assertEqual(self._balance(MINER), 200_000_000)
+
+        self.rpc.tx_status[PAYOUT_TX] = {"hash": PAYOUT_TX, "state": "confirmed"}
+        self.rpc.pending_txs = []
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        self.assertEqual(len(self.wallet_calls), 1)
+        rows = self._payout_rows(MINER)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "sent")
+        self.assertEqual(rows[0]["tx_hash"], PAYOUT_TX)
+
+    async def test_multi_miner_cycle_sends_at_most_one_payout(self):
+        self._credit(MINER, 200_000_000)
+        self._credit(MINER_B, 300_000_000)
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        self.assertEqual(len(self.wallet_calls), 1)
+        sent = [r for r in self._payout_rows() if r["status"] == "sent"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.server.ledger.in_flight_payouts(), [])
+        payable = self.server.ledger.payable_balances(100_000_000)
+        self.assertEqual(len(payable), 1)
+
+        # Next cycle still sees the first payout unconfirmed, so the second miner waits.
+        self.rpc.tx_status[PAYOUT_TX] = {"hash": PAYOUT_TX, "state": "mempool"}
+        self.rpc.pending_txs = [
+            {"hash": PAYOUT_TX, "state": "mempool", "sender": POOL_ADDR, "receiver": sent[0]["address"]}
+        ]
+        with patch.object(tachyon_pool.subprocess, "run", side_effect=self._wallet_ok):
+            await self.server._run_confirmations_and_payouts(100_000_000)
+        self.assertEqual(len(self.wallet_calls), 1)
+        self.assertEqual(len(self.server.ledger.payable_balances(100_000_000)), 1)
+
+    async def test_startup_auto_recovery_refunds_only_definite_pre_broadcast_notes(self):
+        now = int(time.time())
+        self._credit(MINER, 200_000_000)
+        nonce_id = self.server.ledger.begin_payout(now, MINER, 200_000_000, 1000)
+        self.server.ledger.note_payout_unresolved(
+            nonce_id,
+            now,
+            'exit 1: error: {"code":-32000,"message":"that nonce is already pending"}',
+        )
+
+        self._credit(MINER_B, 200_000_000)
+        timeout_id = self.server.ledger.begin_payout(now, MINER_B, 200_000_000, 1000)
+        self.server.ledger.note_payout_unresolved(timeout_id, now, "wallet_bin timeout")
+
+        empty_addr = "tch1" + ("d" * 40)
+        self._credit(empty_addr, 200_000_000)
+        empty_id = self.server.ledger.begin_payout(now, empty_addr, 200_000_000, 1000)
+        self.assertIsNotNone(empty_id)
+
+        self.server._auto_reconcile_definite_pre_broadcast_inflight()
+
+        nonce_row = self.server.ledger.conn.execute("SELECT * FROM payouts WHERE id=?", (nonce_id,)).fetchone()
+        timeout_row = self.server.ledger.conn.execute("SELECT * FROM payouts WHERE id=?", (timeout_id,)).fetchone()
+        empty_row = self.server.ledger.conn.execute("SELECT * FROM payouts WHERE id=?", (empty_id,)).fetchone()
+        self.assertEqual(nonce_row["status"], "failed")
+        self.assertIn("auto-reconciled", nonce_row["note"])
+        self.assertEqual(self._balance(MINER), 200_000_000)
+        self.assertEqual(timeout_row["status"], "in_flight")
+        self.assertEqual(timeout_row["note"], "wallet_bin timeout")
+        self.assertEqual(self._balance(MINER_B), 0)
+        self.assertEqual(empty_row["status"], "in_flight")
+        self.assertEqual(empty_row["note"], "")
+        self.assertEqual(self._balance(empty_addr), 0)
 
 
 class StatsAccuracyTests(PoolTestCase):

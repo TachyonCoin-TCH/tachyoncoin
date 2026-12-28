@@ -13,6 +13,9 @@ slot_ms = 400
 max_txs_per_slot = 256
 finality_confirmations = 6
 enable_faucet = false
+# Optional. Pays the block subsidy to this wallet. New wallets use tchq1;
+# legacy tch1 addresses still work. Empty pays the sequencer.
+miner_payout = ""
 display_btc_price_usd = 100000
 genesis_timestamp_ms = 1700000000000
 genesis_block_hex = ""

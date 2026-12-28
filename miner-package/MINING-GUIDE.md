@@ -87,13 +87,15 @@ cd tachyoncoin-miner
 ./start-miner.sh
 ~~~
 
-The first time, it makes a wallet on this computer and prints your `tch1` address and the key file, `~/.tachyoncoin/miner-wallet.json`. **Back up that key file** to a USB stick or another safe place. If you lose it, you lose the TCH in that wallet. Anyone who gets the file can spend your TCH. Later starts reuse the same wallet.
+The first time, it makes a wallet on this computer and prints your `tchq1` address and the key file, `~/.tachyoncoin/miner-wallet.json`. **Back up that key file** to a USB stick or another safe place. If you lose it, you lose the TCH in that wallet. Anyone who gets the file can spend your TCH. Later starts reuse the same wallet.
 
-Already have a web wallet? Mine to its Receive address instead:
+Already have a wallet? Mine to its Receive address instead:
 
 ~~~
-./start-miner.sh tch1PASTE_YOUR_ADDRESS_HERE
+./start-miner.sh tchq1PASTE_YOUR_ADDRESS_HERE
 ~~~
+
+A legacy `tch1` address still works.
 
 The first start builds the software. That takes about 5 to 15 minutes (use `TACHYON_JOBS=1 ./start-miner.sh` on a computer with little memory). Later starts reuse that build. Loading a long saved chain can take a minute or more: the node opens RPC only after that load finishes, and `./start-miner.sh` waits and prints progress while it does. When it is ready it prints your payout address and "Miner http://127.0.0.1:8080".
 

@@ -82,8 +82,9 @@ bool send_all(int fd, const std::string& line) {
 }
 
 void usage() {
-    std::cout << "Usage: tachyoncoin-pool-miner --pool HOST:PORT --address tch1... "
-                 "[--worker NAME] [--threads N] [--mode light|fast] [--max-shares N]\n";
+    std::cout << "Usage: tachyoncoin-pool-miner --pool HOST:PORT --address tchq1... "
+                 "[--worker NAME] [--threads N] [--mode light|fast] [--max-shares N]\n"
+                 "Legacy tch1 addresses still work.\n";
 }
 
 }  // namespace
@@ -128,7 +129,7 @@ int main(int argc, char** argv) {
     try {
         (void)tachyoncoin::decode_address(address);
     } catch (const std::exception& e) {
-        std::cerr << "Invalid tch1 address: " << e.what() << "\n";
+        std::cerr << "Invalid tchq1 or tch1 address: " << e.what() << "\n";
         return 1;
     }
 

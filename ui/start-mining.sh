@@ -4,12 +4,12 @@
 #   ./ui/start-mining.sh regtest    # easy local blocks
 #   ./ui/start-mining.sh mainnet    # the real chain, hosted from this computer
 #
-# mainnet environment (all optional):
+# environment (all optional):
 #   TACHYON_JOBS=2        parallel compile jobs (default 2; a full -j can run a small PC out of memory)
 #   TACHYON_HOME=...      key, config and chain folder (default ~/.tachyoncoin)
 #   TACHYON_NODE_MINE=1   let the node seal a block every slot on its own, with no START MINING click
 #   TACHYON_UI_PORT=8080  port of the miner screen
-#   TACHYON_PAYOUT=tchq1...   pay the block subsidy to this wallet address (legacy tch1 addresses also work)
+#   TACHYON_PAYOUT=tchq1...   pay the block subsidy to this wallet address (legacy tch1, and testnet/regtest ttchq1/rtchq1, also work)
 #   TACHYON_ADDNODE=HOST:9733 join this peer (comma-separate several)
 #   TACHYON_NODE_START_TIMEOUT=600  seconds to wait for RPC while the node loads its saved chain
 set -euo pipefail
@@ -132,15 +132,19 @@ PY
   # already have, and TACHYON_ADDNODE=HOST:9733[,HOST2:9733] joins those peers.
   # Both are written into your local config on every start.
   if [[ -n "${TACHYON_PAYOUT:-}" || -n "${TACHYON_ADDNODE:-}" ]]; then
-    python3 - "$CONF" <<'PY'
+    python3 - "$CONF" "$UI" <<'PY'
 import os, re, sys
 from pathlib import Path
 conf = Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+from wallet import decode_address
 text = conf.read_text()
 payout = os.environ.get("TACHYON_PAYOUT", "").strip()
 peers = [p.strip() for p in os.environ.get("TACHYON_ADDNODE", "").split(",") if p.strip()]
 if payout:
-    if not re.fullmatch(r"(?:tchq1|tch1)[0-9a-f]{72}", payout):
+    try:
+        decode_address(payout)
+    except Exception:
         sys.exit("TACHYON_PAYOUT is not a TachyonCoin address (new wallets start with tchq1; legacy wallets start with tch1).")
     text, n = re.subn(r'(?m)^miner_payout = .*$', 'miner_payout = "' + payout + '"', text, count=1)
     if n != 1:
@@ -245,7 +249,7 @@ else
   UI_DATA="$UI/data"
   mkdir -p "$UI_DATA"
   CONFIG="$(python3 - "$UI" "$NETWORK" <<'PY'
-import sys
+import os, re, sys
 sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 from nodecfg import rpc_url, write_leader
@@ -254,9 +258,23 @@ ui = Path(sys.argv[1])
 network = sys.argv[2]
 wallet = Wallet.load_or_create(ui / "data" / "wallet.json")
 path = write_leader(ui / "data" / "nodes" / network, wallet, network)
+payout = os.environ.get("TACHYON_PAYOUT", "").strip()
+address = wallet.address
+if payout:
+    from wallet import decode_address
+    try:
+        decode_address(payout)
+    except Exception:
+        raise SystemExit("TACHYON_PAYOUT is not a TachyonCoin address (new wallets start with tchq1 or the testnet/regtest forms ttchq1/rtchq1; legacy wallets start with tch1).")
+    text = path.read_text()
+    text, n = re.subn(r'(?m)^miner_payout = .*$', 'miner_payout = "' + payout + '"', text, count=1)
+    if n != 1:
+        raise SystemExit("miner_payout line not found in " + str(path))
+    path.write_text(text)
+    address = payout
 print(path)
 print(rpc_url(network))
-print(wallet.address)
+print(address)
 PY
 )"
   TOML="$(echo "$CONFIG" | sed -n '1p')"

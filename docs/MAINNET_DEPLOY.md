@@ -25,7 +25,7 @@ You launch the node yourself. [Launch from your own computer](#launch-from-your-
 
 `0x1e0ffff0` is easier than `0x1d00ffff`. A new chain with a few CPUs cannot start at that older difficulty, because the first 2016 blocks would not appear. After 2016 blocks the retarget moves the target toward 10 minutes.
 
-Public testnet uses magic `54 43 48 54` (`TCHT`), P2P 19733, RPC 19732, prefix `ttch1`, and `~/.tachyoncoin/testnet`. Regtest uses magic `54 43 48 52` (`TCHR`), P2P 29733, RPC 29732, and prefix `rtch1`. Testnet and regtest genesis blocks are signed by the operator key when that node starts. They are not a shared checkpoint.
+Public testnet uses magic `54 43 48 54` (`TCHT`), P2P 19733, RPC 19732, prefixes `ttch1` / `ttchq1`, and `~/.tachyoncoin/testnet`. Regtest uses magic `54 43 48 52` (`TCHR`), P2P 29733, RPC 29732, and prefixes `rtch1` / `rtchq1`. Testnet and regtest genesis blocks are signed by the operator key when that node starts. They are not a shared checkpoint.
 
 ## Launch from your own computer
 
@@ -88,7 +88,7 @@ The node prints `HOST:9733`. Inside your home network HOST is the laptop's LAN a
 
 `./ui/start-mining.sh mainnet` runs `scripts/gen-mainnet-keys.sh` for you on the first start and keeps the files in `~/.tachyoncoin/mainnet-keys`. You can also run the script yourself after building `tachyoncoin-wallet`. The JSON files contain secrets. Do not commit that directory.
 
-Copy the `tch1` addresses into `config/tachyoncoin.mainnet.conf`. Put `keys.sequencer_secret` and `keys.prover_secret` only on the leader, from those offline files. Set `miner_payout` to the wallet that should receive the subsidy. The faucet stays off and does not mint.
+Copy the sequencer, prover, faucet, and federation `tch1` addresses into `config/tachyoncoin.mainnet.conf`. Put `keys.sequencer_secret` and `keys.prover_secret` only on the leader, from those offline files. Set `miner_payout` to the wallet that should receive the subsidy. That payout address may be a post-quantum `tchq1` wallet or a legacy `tch1` wallet. The faucet stays off and does not mint.
 
 ## Seeds
 

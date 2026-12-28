@@ -453,7 +453,7 @@ Before block 14,700, mining was double SHA-256 on the CPU, a block was targeted 
 
 ### 10.1 Pool mining and solo mining
 
-There are two ways to mine TCH. Both pay to the miner's own self-custodial `tch1` address.
+There are two ways to mine TCH. Both pay to the miner's own self-custodial address: a post-quantum `tchq1` wallet, or a legacy `tch1` wallet.
 
 - True solo mining. The miner runs a full node, as described above, and mines directly on its own copy of the chain. Solo mining helps decentralize the network, because every solo miner adds an independent node.
 - Zero-sync pool mining. Only the pool runs a full node. The miner's computer downloads no chain and runs no local node; it receives RandomX jobs from the pool over the Stratum protocol and returns shares.
@@ -462,7 +462,7 @@ Pool RPCs. The node offers two JSON-RPC methods for external miners and pools, b
 
 The zero-sync Stratum pool. The pool listens on `67.217.243.187:3333` and is described at tachyon-coin.com/pool. It speaks Stratum (`mining.subscribe`, `mining.authorize`, `mining.notify`). Tachyon Coin hashes a 184-byte (pre-DAG) or 216-byte (BlockDAG) header with a 4-byte little-endian nonce at offset 180, which differs from the header layout that generic RandomX miners such as stock XMRig expect, so pool miners use the standalone `tachyoncoin-pool-miner`, built on Tachyon Coin's native RandomX engine. It runs in `light` mode, or in `fast` mode on machines with enough free memory.
 
-Pool payouts. Rewards are shared by PPLNS (pay per last N shares) over a window of the last 1,000 shares, with a 1% pool fee. Balances are paid out automatically to the miner's `tch1` address once they reach 1 TCH, after the pool's found block has 6 confirmations. These are pool settings, not consensus rules.
+Pool payouts. Rewards are shared by PPLNS (pay per last N shares) over a window of the last 1,000 shares, with a 1% pool fee. Balances are paid out automatically to the miner's `tchq1` or legacy `tch1` address once they reach 1 TCH, after the pool's found block has 6 confirmations. These are pool settings, not consensus rules.
 
 ## Appendix A: parameters and where to verify them
 

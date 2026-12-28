@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wallet import (  # noqa: E402
     Wallet,
     WalletPasswordError,
+    decode_address,
     file_is_encrypted_wallet,
     is_encrypted_wallet,
     seed_from_wallet_data,
@@ -30,7 +31,7 @@ from wallet import (  # noqa: E402
     write_private_file,
 )
 
-ADDR_RE = re.compile(r"(?:tchq1|tch1)[0-9a-f]{72}")
+ADDR_RE = re.compile(r"(?:ttchq1|rtchq1|tchq1|ttch1|rtch1|tch1)[0-9a-f]{72}")
 
 
 def write_private(path: Path, text: str) -> None:
@@ -68,7 +69,7 @@ def conf_payout(home: Path) -> str | None:
     conf = home / "mainnet.conf"
     if not conf.is_file():
         return None
-    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:tchq1|tch1)[0-9a-f]{72})"', conf.read_text())
+    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:ttchq1|rtchq1|tchq1|ttch1|rtch1|tch1)[0-9a-f]{72})"', conf.read_text())
     return m.group(1) if m else None
 
 
@@ -210,6 +211,10 @@ def main(argv: list[str]) -> int:
     if cmd == "save-given":
         addr = argv[3]
         if not ADDR_RE.fullmatch(addr):
+            return 2
+        try:
+            decode_address(addr)
+        except Exception:
             return 2
         home.mkdir(parents=True, exist_ok=True)
         save_choice(home, addr, "given")

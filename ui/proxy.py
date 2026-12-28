@@ -388,7 +388,7 @@ def _mainnet_conf_text(data_dir: Path) -> str:
 
 
 def configured_payout(data_dir: Path) -> str | None:
-    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:tchq1|tch1)[0-9a-f]{72})"', _mainnet_conf_text(data_dir))
+    m = re.search(r'(?m)^miner_payout\s*=\s*"((?:ttchq1|rtchq1|tchq1|ttch1|rtch1|tch1)[0-9a-f]{72})"', _mainnet_conf_text(data_dir))
     return m.group(1) if m else None
 
 

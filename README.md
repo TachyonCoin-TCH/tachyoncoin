@@ -221,7 +221,7 @@ Long-running nodes, after the demo has written configs under its data directory:
 ./build/tachyoncoin-node --config data/demo/leader.toml
 ./build/tachyoncoin-node --mine --config data/demo/leader.toml
 ./build/tachyoncoin-wallet keygen --out wallet.json
-./build/tachyoncoin-wallet keygen --ed25519 --out legacy-wallet.json
+./build/tachyoncoin-wallet keygen --type tch1 --out legacy-wallet.json
 ./build/tachyoncoin-wallet balance --wallet wallet.json --rpc http://127.0.0.1:PORT
 ./build/tachyoncoin-wallet fees --rpc http://127.0.0.1:PORT
 ./build/tachyon-miner --rpc http://127.0.0.1:PORT --blocks 1
@@ -233,11 +233,11 @@ Long-running nodes, after the demo has written configs under its data directory:
 
 The miner is a single page under `ui/`. A loopback bridge serves it, holds the wallet key, and speaks JSON-RPC to a local node. Every figure on the screen comes from that node. If nothing answers, the screen says NODE OFFLINE and START MINING stays off. The bridge binds to 127.0.0.1.
 
-`./ui/run.sh` serves the page without starting a node. `TACHYON_UI_PORT` changes the port (default 8080). `TACHYON_RPC` sets the node URL. The key is `ui/data/wallet.json`. A newly created UI wallet is ML-DSA-44. An existing Ed25519 `wallet.json` still loads and can send and receive.
+`./ui/run.sh` serves the page without starting a node. `TACHYON_UI_PORT` changes the port (default 8080). `TACHYON_RPC` sets the node URL. The key is `ui/data/wallet.json`. A newly created UI wallet is ML-DSA-44 (`tchq1`). NEW KEY keeps that default. LEGACY KEY creates a `tch1` wallet. An existing Ed25519 `wallet.json` still loads and can send and receive.
 
 ## Wallets and post-quantum signatures
 
-New wallets created by `tachyoncoin-wallet keygen`, the miner screen, and the miner package default to ML-DSA-44. Those addresses start with `tchq1`. Pass `--ed25519` to `keygen` to make a legacy `tch1` wallet. Existing Ed25519 wallets keep loading, signing, and receiving.
+New wallets created by `tachyoncoin-wallet keygen`, the miner screen, and the miner package default to ML-DSA-44. Those addresses start with `tchq1`. Pass `--type tch1` (or `--ed25519`) to `keygen` to make a legacy `tch1` wallet. The miner screen LEGACY KEY button does the same. `TACHYON_WALLET_TYPE=tch1 ./start-miner.sh` makes a legacy miner wallet on the first start. Existing Ed25519 wallets keep loading, signing, and receiving.
 
 ML-DSA-44 has been consensus-active on mainnet since block 12,300. Live nodes already accept a transfer to a `tchq1` address and a later ML-DSA-44 spend from that address. This change does not alter consensus rules.
 
@@ -253,9 +253,11 @@ START MINING asks the leader to extend the chain. The large figure is the wallet
 
 ```bash
 ctest --test-dir build --output-on-failure
+python3 ui/test_ui.py
+python3 pool/test_tachyon_pool.py
 ```
 
-That covers the 50 TCH / 300,000-block schedule (the sum is 29,999,999.967 TCH), halving boundaries, proof-of-work mining and retarget, an overpaid coinbase, an invalid proof of work, a reorg onto a heavier chain, `tachyoncoin_getsupply` and `tachyoncoin_getmininginfo`, parallel execution, the fee grid, the 2-of-3 P2SH address vector, two nodes agreeing after a restart, and the regtest demo when `bitcoind` can be found. Without `bitcoind`, the regtest test skips and the rest still run.
+`ctest` covers the 50 TCH / 300,000-block schedule (the sum is 29,999,999.967 TCH), halving boundaries, proof-of-work mining and retarget, an overpaid coinbase, an invalid proof of work, a reorg onto a heavier chain, `tachyoncoin_getsupply` and `tachyoncoin_getmininginfo`, parallel execution, the fee grid, the 2-of-3 P2SH address vector, two nodes agreeing after a restart, and the regtest demo when `bitcoind` can be found. Without `bitcoind`, the regtest test skips and the rest still run. The UI tests check that a new wallet defaults to `tchq1`, that an explicit `tch1` wallet still works, and that a default `tchq1` wallet signs with the empty ML-DSA-44 context before height 160000 and with `TachyonCoin/tx/v6` after it. The pool tests cover payout address handling for both `tchq1` and `tch1`.
 
 ## Benchmark
 

@@ -2,7 +2,8 @@
 
 The key never leaves this process. New wallets default to NIST FIPS 204
 ML-DSA-44 (domain TACH.tx.v3, tchq1 addresses). Existing Ed25519 wallets
-keep signing TACH.tx.v2. Pass scheme="ed25519" to create a legacy wallet.
+keep signing TACH.tx.v2. Pass scheme="ed25519" or address type tch1 to
+create a legacy wallet.
 """
 
 from __future__ import annotations
@@ -29,6 +30,23 @@ ADDRESS_PREFIXES = ("ttchq1", "rtchq1", "tchq1", "ttch1", "rtch1", "tch1")
 SCHEME_ED25519 = "ed25519"
 SCHEME_MLDSA44 = "ml-dsa-44"
 DEFAULT_SCHEME = SCHEME_MLDSA44
+DEFAULT_ADDRESS_TYPE = "tchq1"
+
+
+def scheme_for_address_type(address_type: str | None = None) -> str:
+    """Map a user-facing address type to a signature scheme.
+
+    New wallets default to tchq1. Pass tch1 (or legacy / ed25519) to create
+    a classic Ed25519 wallet.
+    """
+    text = (address_type or DEFAULT_ADDRESS_TYPE).strip().lower()
+    if text in ("", "tchq1", "ml-dsa-44", "pq", "default"):
+        return SCHEME_MLDSA44
+    if text in ("tch1", "ed25519", "legacy"):
+        return SCHEME_ED25519
+    raise ValueError("address type must be tchq1 or tch1")
+
+
 PQ_PUBKEY_BYTES = 1312
 PQ_SIG_BYTES = 2420
 # Conservative serialized sizes used when quoting a fee before the witness exists.

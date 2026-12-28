@@ -427,16 +427,22 @@ $("showQr").addEventListener("click", () => {
   img.hidden = !img.hidden;
   if (!img.hidden && state && state.wallet) img.src = "/api/qr.svg?d=" + encodeURIComponent(state.wallet.address);
 });
-$("wizardNew").addEventListener("click", async () => {
-  if (!window.confirm("Create a new key on this machine? Download the old key first if it holds TCH.")) return;
+async function createWallet(addressType) {
+  const legacy = addressType === "tch1";
+  const prompt = legacy
+    ? "Create a legacy tch1 key on this machine? Download the old key first if it holds TCH."
+    : "Create a new tchq1 key on this machine? Download the old key first if it holds TCH.";
+  if (!window.confirm(prompt)) return;
   try {
-    await post("/api/wallet/create", {});
+    await post("/api/wallet/create", { type: addressType });
     await tick();
     showWizard(true);
   } catch (err) {
     $("importError").textContent = err.message;
   }
-});
+}
+$("wizardNew").addEventListener("click", () => createWallet("tchq1"));
+$("wizardLegacy").addEventListener("click", () => createWallet("tch1"));
 $("wizardImportBtn").addEventListener("click", () => {
   $("importForm").hidden = !$("importForm").hidden;
 });

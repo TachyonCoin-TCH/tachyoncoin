@@ -5,7 +5,9 @@ Keys are generated on this computer and saved in ~/.tachyoncoin/miner-wallet.jso
 (scrypt + AES-256-GCM); existing plaintext wallet files still load. Nothing is uploaded anywhere. The secret key is never printed unless
 --show-secret is given.
 
-  minerwallet.py resolve HOME UI_DIR            choose the payout for a no-argument start; prints "ADDR MODE"
+  minerwallet.py resolve HOME [UI_DIR] [--type tchq1|tch1]
+                                                choose the payout for a no-argument start; prints "ADDR MODE"
+                                                new wallets default to tchq1; --type tch1 makes a legacy wallet
   minerwallet.py save-given HOME ADDR           remember an address given on the command line
   minerwallet.py info HOME [--show-secret]      print the payout address and where its key file is
   minerwallet.py address HOME                   print the saved payout address (for scripts)
@@ -18,13 +20,18 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = Path(__file__).resolve().parent
+for _candidate in (_HERE, _HERE.parent.parent / "ui"):
+    if (_candidate / "wallet.py").is_file():
+        sys.path.insert(0, str(_candidate))
+        break
 from wallet import (  # noqa: E402
     Wallet,
     WalletPasswordError,
     decode_address,
     file_is_encrypted_wallet,
     is_encrypted_wallet,
+    scheme_for_address_type,
     seed_from_wallet_data,
     wallet_from_data,
     wallet_password,
@@ -118,7 +125,11 @@ def key_holder(home: Path, ui_dir: Path, address: str) -> Path | None:
     return None
 
 
-def resolve(home: Path, ui_dir: Path) -> tuple[str, str, bool]:
+def wallet_type_from_env() -> str:
+    return (os.environ.get("TACHYON_WALLET_TYPE") or "tchq1").strip().lower() or "tchq1"
+
+
+def resolve(home: Path, ui_dir: Path, address_type: str | None = None) -> tuple[str, str, bool]:
     """Return (address, mode, created_now)."""
     home.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o700)
@@ -158,7 +169,8 @@ def resolve(home: Path, ui_dir: Path) -> tuple[str, str, bool]:
         save_choice(home, previous, "given")
         return previous, "kept-given", False
 
-    wallet = Wallet.generate(local_path)
+    scheme = scheme_for_address_type(address_type or wallet_type_from_env())
+    wallet = Wallet.generate(local_path, scheme=scheme)
     save_local(local_path, wallet)
     save_choice(home, wallet.address, "local")
     sync_screen_wallet(home, ui_dir, wallet)
@@ -205,7 +217,18 @@ def main(argv: list[str]) -> int:
     cmd, home = argv[1], Path(argv[2])
     ui_dir = home / "mainnet-ui"
     if cmd == "resolve":
-        addr, mode, created = resolve(home, ui_dir)
+        extra = argv[3:]
+        address_type = wallet_type_from_env()
+        if extra and extra[0] not in ("--type",) and not extra[0].startswith("-"):
+            ui_dir = Path(extra[0])
+            extra = extra[1:]
+        if extra[:1] == ["--type"] and len(extra) >= 2:
+            address_type = extra[1]
+            extra = extra[2:]
+        if extra:
+            print("usage: minerwallet.py resolve HOME [UI_DIR] [--type tchq1|tch1]", file=sys.stderr)
+            return 2
+        addr, mode, created = resolve(home, ui_dir, address_type)
         print(addr, mode, "new" if created else "reused")
         return 0
     if cmd == "save-given":

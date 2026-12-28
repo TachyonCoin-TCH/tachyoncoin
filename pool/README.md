@@ -40,7 +40,7 @@ Keep the node RPC on `127.0.0.1` and keep `rpc_token` out of the repository.
 python3 pool/tachyon_pool.py \
   --rpc-url http://127.0.0.1:9732 \
   --rpc-token "$POOL_RPC_TOKEN" \
-  --pool-address tch1... \
+  --pool-address tchq1... \
   --pool-wallet /var/lib/tachyoncoin/pool/pool-wallet.json \
   --wallet-bin /usr/local/bin/tachyoncoin-wallet \
   --pow-lib /usr/local/lib/libtachyon_pow.so \
@@ -78,7 +78,7 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 ## Mine to the pool
 
 ```sh
-./build/tachyoncoin-pool-miner --pool HOST:3333 --address tch1... --worker rig1 --threads 4 --mode light
+./build/tachyoncoin-pool-miner --pool HOST:3333 --address tchq1... --worker rig1 --threads 4 --mode light
 ```
 
 `--mode fast` uses the RandomX dataset (about 2.5 GB RAM) and is faster;

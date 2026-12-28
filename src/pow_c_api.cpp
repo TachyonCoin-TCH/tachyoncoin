@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 extern "C" {
 
@@ -75,6 +76,32 @@ int tachyon_pq_sign_hash(const uint8_t* seed32, const uint8_t* hash32, uint8_t* 
         tachyoncoin::Hash hash{};
         std::memcpy(hash.data(), hash32, 32);
         auto sig = key.sign_hash(hash);
+        if (sig.size() != tachyoncoin::kPqSigBytes) return -3;
+        std::memcpy(sig_out, sig.data(), sig.size());
+        return 0;
+    } catch (...) {
+        return -4;
+    }
+}
+
+// Same as tachyon_pq_sign_hash, with an explicit FIPS 204 context. Pass
+// ctx_len = 0 for the historical empty context. After
+// kStarkPiMldsaCtxActivationHeight, wallets must pass "TachyonCoin/tx/v6".
+int tachyon_pq_sign_hash_ctx(const uint8_t* seed32, const uint8_t* hash32, const uint8_t* ctx, size_t ctx_len,
+                             uint8_t* sig_out, size_t sig_cap) {
+    if (!seed32 || !hash32 || !sig_out) return -1;
+    if (sig_cap < tachyoncoin::kPqSigBytes) return -2;
+    if (ctx_len > 255) return -5;
+    if (ctx_len > 0 && !ctx) return -1;
+    try {
+        std::array<uint8_t, tachyoncoin::kPqSeedBytes> seed{};
+        std::memcpy(seed.data(), seed32, seed.size());
+        auto key = tachyoncoin::PqKeypair::from_seed(seed);
+        tachyoncoin::Hash hash{};
+        std::memcpy(hash.data(), hash32, 32);
+        std::string_view ctx_view;
+        if (ctx_len > 0) ctx_view = std::string_view(reinterpret_cast<const char*>(ctx), ctx_len);
+        auto sig = key.sign_hash(hash, ctx_view);
         if (sig.size() != tachyoncoin::kPqSigBytes) return -3;
         std::memcpy(sig_out, sig.data(), sig.size());
         return 0;

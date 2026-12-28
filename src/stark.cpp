@@ -140,6 +140,8 @@ struct Transcript {
     void absorb_air(AirKind air, const std::vector<uint64_t>& pub) {
         uint8_t k = static_cast<uint8_t>(air);
         absorb(&k, 1);
+        // V2 binds the rule version next to the AIR type, then the full public inputs.
+        if (stark_public_inputs_are_v2(air, pub)) absorb_u64(kStarkPublicInputRuleV2);
         for (uint64_t v : pub) absorb_u64(v);
     }
     uint64_t challenge() {
@@ -624,8 +626,9 @@ uint64_t opcode_selector(uint64_t op, uint64_t k) {
 
 // Transition constraints, evaluated from current and next openings.
 std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint64_t>& cur,
-                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub,
+                                             const std::vector<uint64_t>& nxt, const std::vector<uint64_t>& pub_in,
                                              uint64_t range_sel) {
+    const std::vector<uint64_t> pub = stark_air_constraint_inputs(air, pub_in);
     std::vector<uint64_t> c;
     if (air == AirKind::Fibonacci) {
         c.push_back(goldilocks_sub(nxt[0], cur[1]));
@@ -721,7 +724,8 @@ std::vector<uint64_t> transition_constraints(AirKind air, const std::vector<uint
 }
 
 // Boundary constraints use the opened polynomial values at x, not constants.
-std::vector<uint64_t> boundary_values(AirKind air, const std::vector<uint64_t>& row, const std::vector<uint64_t>& pub) {
+std::vector<uint64_t> boundary_values(AirKind air, const std::vector<uint64_t>& row, const std::vector<uint64_t>& pub_in) {
+    const std::vector<uint64_t> pub = stark_air_constraint_inputs(air, pub_in);
     std::vector<uint64_t> first, last;
     if (air == AirKind::Fibonacci) {
         first = {goldilocks_sub(row[0], pub[0]), goldilocks_sub(row[1], pub[1])};
@@ -768,7 +772,8 @@ uint64_t z_trans(uint64_t x, uint32_t n) {
 }
 
 uint64_t composition_at(AirKind air, const std::vector<uint64_t>& cur, const std::vector<uint64_t>& nxt,
-                        const std::vector<uint64_t>& pub, uint64_t x, uint32_t n, uint64_t alpha) {
+                        const std::vector<uint64_t>& pub_in, uint64_t x, uint32_t n, uint64_t alpha) {
+    const std::vector<uint64_t> pub = stark_air_constraint_inputs(air, pub_in);
     uint64_t range_sel = 0;
     if (air == AirKind::ShieldedSpend) {
         range_sel = eval_poly(preprocessed_for(air).range, x);
@@ -936,7 +941,7 @@ ProofBody deserialize_body(const std::vector<uint8_t>& bytes) {
     uint8_t air = *p++;
     if (!is_valid_air_kind(air)) throw Error("unknown stark air");
     b.air = static_cast<AirKind>(air);
-    b.public_inputs = read_fes(p, end, 16);
+    b.public_inputs = read_fes(p, end, static_cast<uint32_t>(kStarkMaxPublicInputs));
     b.trace_root = read_hash(p, end);
     b.comp_root = read_hash(p, end);
     b.deep_root = read_hash(p, end);
@@ -1186,13 +1191,22 @@ bool verify_air(AirKind air, const std::vector<uint64_t>& pub, const std::vector
         if (b.public_inputs != pub) return fail("stark public inputs mismatch");
         for (uint64_t v : pub)
             if (v >= kP) return fail("non-canonical public input");
+        const bool v2 = stark_public_inputs_are_v2(air, pub);
         const size_t expect_pub = air == AirKind::Fibonacci       ? 3
-                                  : air == AirKind::RollupBatch   ? 4
-                                  : air == AirKind::RollupWithdraw ? 5
-                                                                   : 8;
+                                  : air == AirKind::RollupBatch   ? (v2 ? kRollupBatchPublicInputsV2 : kRollupBatchPublicInputsV1)
+                                  : air == AirKind::RollupWithdraw ? (v2 ? kRollupWithdrawPublicInputsV2 : kRollupWithdrawPublicInputsV1)
+                                                                   : (v2 ? kShieldedSpendPublicInputsV2 : kShieldedSpendPublicInputsV1);
+        if (air != AirKind::Fibonacci && !v2) {
+            const size_t v1 = air == AirKind::RollupBatch     ? kRollupBatchPublicInputsV1
+                              : air == AirKind::RollupWithdraw ? kRollupWithdrawPublicInputsV1
+                                                               : kShieldedSpendPublicInputsV1;
+            if (pub.size() != v1) return fail("stark public input count mismatch");
+        }
         if (pub.size() != expect_pub) return fail("stark public input count mismatch");
+        if (v2 && pub[0] != kStarkPublicInputRuleV2) return fail("stark public input rule version mismatch");
+        const std::vector<uint64_t> cpub = stark_air_constraint_inputs(air, pub);
         if (air == AirKind::ShieldedSpend) {
-            if (pub[4] > kMaxShieldedAmount || pub[5] > kMaxShieldedAmount)
+            if (cpub[4] > kMaxShieldedAmount || cpub[5] > kMaxShieldedAmount)
                 return fail("shielded public fee/withdraw exceeds 60-bit range");
         }
         AirSpec sp = spec_for(air);
@@ -1381,6 +1395,37 @@ void hash_to_limbs(const Hash& h, uint64_t out[4]) {
         out[i] = goldilocks_reduce(v);
     }
 }
+void id20_to_limbs(const Id20& id, uint64_t out[3]) {
+    uint64_t a = 0, b = 0, c = 0;
+    for (int j = 0; j < 8; ++j) a |= static_cast<uint64_t>(id[j]) << (8 * j);
+    for (int j = 0; j < 8; ++j) b |= static_cast<uint64_t>(id[8 + j]) << (8 * j);
+    for (int j = 0; j < 4; ++j) c |= static_cast<uint64_t>(id[16 + j]) << (8 * j);
+    out[0] = goldilocks_reduce(a);
+    out[1] = goldilocks_reduce(b);
+    out[2] = goldilocks_reduce(c);
+}
+bool stark_public_inputs_are_v2(AirKind air, const std::vector<uint64_t>& pub) {
+    if (air == AirKind::RollupBatch) return pub.size() == kRollupBatchPublicInputsV2;
+    if (air == AirKind::RollupWithdraw) return pub.size() == kRollupWithdrawPublicInputsV2;
+    if (air == AirKind::ShieldedSpend) return pub.size() == kShieldedSpendPublicInputsV2;
+    return false;
+}
+std::vector<uint64_t> stark_air_constraint_inputs(AirKind air, const std::vector<uint64_t>& pub) {
+    if (!stark_public_inputs_are_v2(air, pub)) return pub;
+    if (air == AirKind::RollupBatch) {
+        // [rule, old0..3, new0..3, da0..3, tx_count, id0, id1, id2]
+        return {pub[1], pub[5], pub[9], pub[13]};
+    }
+    if (air == AirKind::RollupWithdraw) {
+        // [rule, state0..3, recv0..3, amount, authority, nullifier, id0, id1, id2]
+        return {pub[1], pub[5], pub[9], pub[10], pub[11]};
+    }
+    if (air == AirKind::ShieldedSpend) {
+        // [rule, root, nul, c0, c1, fee, withdraw, recv0..3, domain]
+        return {pub[1], pub[2], pub[3], pub[4], pub[5], pub[6], pub[7], pub[11]};
+    }
+    return pub;
+}
 Hash field_to_hash(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     Hash h{};
     uint64_t xs[4] = {a, b, c, d};
@@ -1452,6 +1497,55 @@ std::vector<uint64_t> shielded_spend_public_inputs(uint64_t merkle_root, uint64_
             goldilocks_reduce(receiver_field), goldilocks_reduce(domain_tag)};
 }
 
+namespace {
+void append_hash_limbs(std::vector<uint64_t>& out, const Hash& h) {
+    uint64_t limbs[4];
+    hash_to_limbs(h, limbs);
+    out.insert(out.end(), limbs, limbs + 4);
+}
+void append_id20_limbs(std::vector<uint64_t>& out, const Id20& id) {
+    uint64_t limbs[3];
+    id20_to_limbs(id, limbs);
+    out.insert(out.end(), limbs, limbs + 3);
+}
+}  // namespace
+
+std::vector<uint64_t> rollup_batch_public_inputs_v2(const Hash& old_root, const Hash& new_root, const Hash& da,
+                                                    uint64_t tx_count, const Id20& rollup_id) {
+    std::vector<uint64_t> pub{ kStarkPublicInputRuleV2 };
+    append_hash_limbs(pub, old_root);
+    append_hash_limbs(pub, new_root);
+    append_hash_limbs(pub, da);
+    pub.push_back(goldilocks_reduce(tx_count));
+    append_id20_limbs(pub, rollup_id);
+    return pub;
+}
+std::vector<uint64_t> rollup_withdraw_public_inputs_v2(const Hash& state_root, const Hash& recipient, uint64_t amount,
+                                                       uint64_t authority, uint64_t nullifier, const Id20& rollup_id) {
+    std::vector<uint64_t> pub{ kStarkPublicInputRuleV2 };
+    append_hash_limbs(pub, state_root);
+    append_hash_limbs(pub, recipient);
+    pub.push_back(goldilocks_reduce(amount));
+    pub.push_back(goldilocks_reduce(authority));
+    pub.push_back(goldilocks_reduce(nullifier));
+    append_id20_limbs(pub, rollup_id);
+    return pub;
+}
+std::vector<uint64_t> shielded_spend_public_inputs_v2(uint64_t merkle_root, uint64_t nullifier, uint64_t commit_out0,
+                                                      uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount,
+                                                      const Hash& receiver, uint64_t domain_tag) {
+    std::vector<uint64_t> pub{kStarkPublicInputRuleV2,
+                              goldilocks_reduce(merkle_root),
+                              goldilocks_reduce(nullifier),
+                              goldilocks_reduce(commit_out0),
+                              goldilocks_reduce(commit_out1),
+                              goldilocks_reduce(fee),
+                              goldilocks_reduce(withdraw_amount)};
+    append_hash_limbs(pub, receiver);
+    pub.push_back(goldilocks_reduce(domain_tag));
+    return pub;
+}
+
 StarkProof stark_prove_fibonacci(const FibonacciWitness& w) {
     auto pub = fibonacci_public_inputs(w.a0, w.a1);
     return prove_air(AirKind::Fibonacci, pub, build_fib_trace(w.a0, w.a1));
@@ -1473,6 +1567,36 @@ StarkProof stark_prove_shielded_spend(const ShieldedSpendWitness& w, uint64_t me
     auto trace = build_shielded_trace(w, merkle_root, nul, c0, c1);
     auto pub = shielded_spend_public_inputs(merkle_root, nul, c0, c1, w.fee, w.withdraw_amount,
                                             w.receiver_field, w.domain_tag);
+    debug_shielded_constraints(trace, pub);
+    return prove_air(AirKind::ShieldedSpend, pub, trace);
+}
+StarkProof stark_prove_rollup_batch_v2(const RollupBatchWitness& w, uint64_t tx_count, const Hash& old_root,
+                                       const Hash& new_root, const Hash& da, const Id20& rollup_id) {
+    if (hash_to_field(old_root) != goldilocks_reduce(w.old_acc)) throw Error("v2 batch old root limb mismatch");
+    if (hash_to_field(da) != goldilocks_reduce(w.da_mix)) throw Error("v2 batch DA limb mismatch");
+    auto trace = build_rollup_trace(w, tx_count);
+    if (hash_to_field(new_root) != trace.back()[0]) throw Error("v2 batch new root limb mismatch");
+    auto pub = rollup_batch_public_inputs_v2(old_root, new_root, da, tx_count, rollup_id);
+    return prove_air(AirKind::RollupBatch, pub, trace);
+}
+StarkProof stark_prove_rollup_withdraw_v2(const RollupWithdrawWitness& w, const Hash& state_root, const Hash& recipient,
+                                          const Id20& rollup_id) {
+    if (hash_to_field(state_root) != goldilocks_reduce(w.state_acc)) throw Error("v2 withdraw state limb mismatch");
+    if (hash_to_field(recipient) != goldilocks_reduce(w.recipient_acc)) throw Error("v2 withdraw recipient limb mismatch");
+    uint64_t nullifier = 0;
+    auto trace = build_withdraw_trace(w, nullifier);
+    uint64_t authority = rescue_hash2(goldilocks_reduce(w.secret), 0x57495448ULL);
+    auto pub = rollup_withdraw_public_inputs_v2(state_root, recipient, w.amount, authority, nullifier, rollup_id);
+    return prove_air(AirKind::RollupWithdraw, pub, trace);
+}
+StarkProof stark_prove_shielded_spend_v2(const ShieldedSpendWitness& w, uint64_t merkle_root, const Hash& receiver) {
+    if (hash_to_field(receiver) != goldilocks_reduce(w.receiver_field) &&
+        !(w.receiver_field == 0 && receiver == Hash{})) {
+        throw Error("v2 shielded receiver limb mismatch");
+    }
+    uint64_t nul = 0, c0 = 0, c1 = 0;
+    auto trace = build_shielded_trace(w, merkle_root, nul, c0, c1);
+    auto pub = shielded_spend_public_inputs_v2(merkle_root, nul, c0, c1, w.fee, w.withdraw_amount, receiver, w.domain_tag);
     debug_shielded_constraints(trace, pub);
     return prove_air(AirKind::ShieldedSpend, pub, trace);
 }

@@ -515,14 +515,16 @@ void Transaction::sign(const Keypair& key) {
     pq_signature.clear();
     signature = key.sign_hash(hash());
 }
-void Transaction::sign_pq(const PqKeypair& key) {
+void Transaction::sign_pq(const PqKeypair& key) { sign_pq(key, false); }
+void Transaction::sign_pq(const PqKeypair& key, bool domain_ctx) {
     if (key.account_id != sender) throw Error("signer must be the sender");
     sig_scheme = SigScheme::MlDsa44;
     signature = {};
     pq_pubkey = key.public_key;
-    pq_signature = key.sign_hash(hash());
+    pq_signature = domain_ctx ? key.sign_hash(hash(), kPqTxCtxV2) : key.sign_hash(hash());
 }
-void Transaction::verify_signature() const {
+void Transaction::verify_signature() const { verify_signature(false); }
+void Transaction::verify_signature(bool domain_ctx) const {
     if (sig_scheme == SigScheme::MlDsa44) {
         if (pq_pubkey.size() != kPqPubkeyBytes || pq_signature.size() != kPqSigBytes) {
             throw Error("bad signature");
@@ -530,7 +532,8 @@ void Transaction::verify_signature() const {
         if (pq_account_id(pq_pubkey) != sender) {
             throw Error("bad signature");
         }
-        verify_pq_hash(pq_pubkey, hash(), pq_signature);
+        if (domain_ctx) verify_pq_hash(pq_pubkey, hash(), pq_signature, kPqTxCtxV2);
+        else verify_pq_hash(pq_pubkey, hash(), pq_signature);
         return;
     }
     if (!ed25519_point_ok(sender)) throw Error("bad signature");

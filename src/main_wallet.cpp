@@ -131,6 +131,8 @@ int main(int argc, char** argv) {
             auto head = tachyoncoin::l2_call(rpc, "tachyoncoin_getChainHead", nlohmann::json::object());
             uint64_t min_fee = std::stoull(fees["min_fee"].get<std::string>());
             uint64_t amount = tachyoncoin::parse_decimal_amount(flag(argc, argv, "--amount"));
+            const bool pq_domain_ctx = head.value("stark_pi_mldsa_ctx_next_active", false) ||
+                                       head.value("pq_sig_ctx", std::string{}) == tachyoncoin::kPqTxCtxV2;
             tachyoncoin::Transaction tx;
             if (is_pq) {
                 auto pq_key = tachyoncoin::PqKeypair::from_seed_hex(id["seed_hex"].get<std::string>());
@@ -141,9 +143,9 @@ int main(int argc, char** argv) {
                     tx = tachyoncoin::Transaction::withdraw(pq_key.account_id, amount, min_fee, acct["nonce"].get<uint64_t>(),
                                                           head.value("chain_id", "tachyoncoin-dev"), flag(argc, argv, "--btc-address"));
                 }
-                tx.sign_pq(pq_key);
+                tx.sign_pq(pq_key, pq_domain_ctx);
                 fee_for_tx(rpc, tx, min_fee);
-                tx.sign_pq(pq_key);
+                tx.sign_pq(pq_key, pq_domain_ctx);
             } else {
                 auto key = tachyoncoin::Keypair::from_secret_hex(id["secret_hex"].get<std::string>());
                 if (cmd == "transfer") {

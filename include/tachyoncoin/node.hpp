@@ -41,6 +41,9 @@ struct ConsensusConfig {
     // 15-minute future timestamp cap). Mainnet activates at 35000 so historical blocks replay cleanly;
     // regtest/unit tests default to 1.
     uint64_t security_v2_activation_height = 35000;
+    // STARK public-input v2 + ML-DSA-44 ctx "TachyonCoin/tx/v6".
+    // See kStarkPiMldsaCtxActivationHeight.
+    uint64_t stark_pi_mldsa_ctx_activation_height = kStarkPiMldsaCtxActivationHeight;
     uint32_t ghostdag_k = kGhostdagK;
     uint32_t randomx_start_bits = 0;  // 0 = network default (easy on regtest, calibrated on mainnet)
     uint32_t randomx_pow_limit_bits = 0;  // 0 = network default

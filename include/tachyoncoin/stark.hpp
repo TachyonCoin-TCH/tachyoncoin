@@ -31,6 +31,19 @@ inline constexpr size_t kMaxStarkDataBytes = 800 * 1024;
 // commitments give 128-bit post-quantum collision resistance.
 inline constexpr uint32_t kStarkSecurityBits = 96;
 
+// STARK public-input rule versions. V1 is the pre-activation layout (truncated
+// hash_to_field values). V2 binds full 256-bit hashes as four Goldilocks limbs,
+// the rollup id, and this rule version next to the AIR type.
+inline constexpr uint64_t kStarkPublicInputRuleV1 = 1;
+inline constexpr uint64_t kStarkPublicInputRuleV2 = 2;
+inline constexpr size_t kStarkMaxPublicInputs = 32;
+inline constexpr size_t kRollupBatchPublicInputsV1 = 4;
+inline constexpr size_t kRollupBatchPublicInputsV2 = 17;
+inline constexpr size_t kRollupWithdrawPublicInputsV1 = 5;
+inline constexpr size_t kRollupWithdrawPublicInputsV2 = 15;
+inline constexpr size_t kShieldedSpendPublicInputsV1 = 8;
+inline constexpr size_t kShieldedSpendPublicInputsV2 = 13;
+
 enum class AirKind : uint8_t {
     Fibonacci = 1,
     RollupBatch = 2,
@@ -53,6 +66,9 @@ uint64_t rescue_hash2(uint64_t a, uint64_t b);
 uint64_t rescue_hash_u64s(const uint64_t* vals, size_t n);
 Hash field_to_hash(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 void hash_to_limbs(const Hash& h, uint64_t out[4]);
+void id20_to_limbs(const Id20& id, uint64_t out[3]);
+bool stark_public_inputs_are_v2(AirKind air, const std::vector<uint64_t>& pub);
+std::vector<uint64_t> stark_air_constraint_inputs(AirKind air, const std::vector<uint64_t>& pub);
 
 struct FibonacciWitness {
     uint64_t a0 = 1;
@@ -105,6 +121,13 @@ std::vector<uint64_t> rollup_withdraw_public_inputs(uint64_t state_acc, uint64_t
 std::vector<uint64_t> shielded_spend_public_inputs(uint64_t merkle_root, uint64_t nullifier, uint64_t commit_out0,
                                                    uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount,
                                                    uint64_t receiver_field = 0, uint64_t domain_tag = 0);
+std::vector<uint64_t> rollup_batch_public_inputs_v2(const Hash& old_root, const Hash& new_root, const Hash& da,
+                                                    uint64_t tx_count, const Id20& rollup_id);
+std::vector<uint64_t> rollup_withdraw_public_inputs_v2(const Hash& state_root, const Hash& recipient, uint64_t amount,
+                                                       uint64_t authority, uint64_t nullifier, const Id20& rollup_id);
+std::vector<uint64_t> shielded_spend_public_inputs_v2(uint64_t merkle_root, uint64_t nullifier, uint64_t commit_out0,
+                                                      uint64_t commit_out1, uint64_t fee, uint64_t withdraw_amount,
+                                                      const Hash& receiver, uint64_t domain_tag);
 
 uint64_t shielded_domain_tag(std::string_view chain_id, bool is_unshield);
 uint64_t rollup_withdraw_nullifier(uint64_t state_acc, uint64_t recipient_acc, uint64_t amount, uint64_t secret,
@@ -119,6 +142,11 @@ StarkProof stark_prove_fibonacci(const FibonacciWitness& w);
 StarkProof stark_prove_rollup_batch(const RollupBatchWitness& w, uint64_t tx_count);
 StarkProof stark_prove_rollup_withdraw(const RollupWithdrawWitness& w);
 StarkProof stark_prove_shielded_spend(const ShieldedSpendWitness& w, uint64_t merkle_root);
+StarkProof stark_prove_rollup_batch_v2(const RollupBatchWitness& w, uint64_t tx_count, const Hash& old_root,
+                                       const Hash& new_root, const Hash& da, const Id20& rollup_id);
+StarkProof stark_prove_rollup_withdraw_v2(const RollupWithdrawWitness& w, const Hash& state_root, const Hash& recipient,
+                                          const Id20& rollup_id);
+StarkProof stark_prove_shielded_spend_v2(const ShieldedSpendWitness& w, uint64_t merkle_root, const Hash& receiver);
 
 // Returns true only when field arithmetic, Fiat-Shamir, Merkle paths, AIR
 // constraints, DEEP evaluation, and FRI folding all accept.

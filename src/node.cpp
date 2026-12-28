@@ -1416,6 +1416,10 @@ public:
         return height >= h;
     }
 
+    bool stark_pi_mldsa_ctx_active(uint64_t height) const {
+        return height >= cfg.consensus.stark_pi_mldsa_ctx_activation_height;
+    }
+
     DagView dag_view() const {
         DagView view;
         view.block = [this](const Hash& h) -> std::optional<DagBlockRef> {
@@ -1661,7 +1665,7 @@ public:
                 if (!seen.insert(th).second) continue;
                 const uint64_t need_fee = min_fee_for(mb.height, mb.parent);
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, mb.height,
-                                 stark_active))
+                                 stark_active, stark_pi_mldsa_ctx_active(mb.height)))
                     fees += tx.fee;
             }
             auto git = ghostdag.find(mh);
@@ -1700,7 +1704,7 @@ public:
         uint64_t fees = 0;
         if (strict_own_txs) {
             auto exec = execute(st, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
-                                stark_active);
+                                stark_active, stark_pi_mldsa_ctx_active(block.height));
             st = std::move(exec.state);
             for (const auto& tx : block.txs) fees += tx.fee;
         } else {
@@ -1708,7 +1712,7 @@ public:
                 Hash th = tx.hash();
                 if (!seen.insert(th).second) continue;
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
-                                 stark_active))
+                                 stark_active, stark_pi_mldsa_ctx_active(block.height)))
                     fees += tx.fee;
             }
         }
@@ -2081,7 +2085,7 @@ public:
         }
         const uint64_t need_fee = min_fee_for(block.height, block.parent);
         auto exec = execute(state, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
-                            stark_active);
+                            stark_active, stark_pi_mldsa_ctx_active(block.height));
         uint64_t fees = 0;
         for (const auto& tx : block.txs) fees += tx.fee;
         State next = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height, cfg.consensus.emission());
@@ -2290,7 +2294,8 @@ public:
             sched_state = std::move(pre);
         }
         auto exec = execute(sched_state, block.txs, cfg.chain_id, min_fee_for(block.height, gd.selected_parent),
-                            parsed.federation, pq_active, defi_active, block.height, stark_active);
+                            parsed.federation, pq_active, defi_active, block.height, stark_active,
+                            stark_pi_mldsa_ctx_active(block.height));
         if (exec.waves != block.waves) throw Error("wave count mismatch");
         if (next.root() != block.state_root) throw Error("state root mismatch");
 
@@ -2727,6 +2732,7 @@ public:
         const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
         // Cheap structural checks first so junk cannot occupy a mempool slot or
         // force a signature / STARK verification.
+        const bool rules_v3 = next_h >= cfg.consensus.stark_pi_mldsa_ctx_activation_height;
         try {
             static_check_cheap(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active, stark_active);
         } catch (const std::exception& e) {
@@ -2736,7 +2742,7 @@ public:
         if (tx.nonce < cur) return {AdmitCode::Rejected, hash, "nonce too low: account is at " + std::to_string(cur)};
         if (tx.nonce > cur + 32) return {AdmitCode::Rejected, hash, "nonce is too far ahead of the account"};
         try {
-            tx.verify_signature();
+            tx.verify_signature(rules_v3);
         } catch (const Error& e) {
             if (std::string(e.what()) == "bad signature") return {AdmitCode::Invalid, hash, "bad signature"};
             return {AdmitCode::Invalid, hash, e.what()};
@@ -2772,7 +2778,7 @@ public:
         }
         if (tx.is_stark()) {
             try {
-                admission_verify_stark_proof(tx);
+                admission_verify_stark_proof(tx, rules_v3);
             } catch (const std::exception& e) {
                 return {AdmitCode::Invalid, hash, e.what()};
             }
@@ -2826,10 +2832,12 @@ public:
         const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
         const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
         const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
+        const bool rules_v3 = next_h >= cfg.consensus.stark_pi_mldsa_ctx_activation_height;
         const bool phase2 = randomx_active(next_h);
         const uint64_t need_fee = current_min_fee();
         auto prepared = prepare_block(state, pool, cfg.chain_id, need_fee, parsed.federation, cfg.max_txs_per_slot, pq_active,
-                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active);
+                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active,
+                                      rules_v3);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -2915,7 +2923,8 @@ public:
                                      cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
                                      height >= cfg.consensus.defi_activation_height, height,
                                      phase2 ? cfg.consensus.max_block_weight : 0, phase2,
-                                     height >= cfg.consensus.stark_activation_height);
+                                     height >= cfg.consensus.stark_activation_height,
+                                     height >= cfg.consensus.stark_pi_mldsa_ctx_activation_height);
             tx_hashes.clear();
             fees = 0;
             for (const auto& tx : prepared.txs) {
@@ -3118,10 +3127,12 @@ public:
         const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
         const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
         const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
+        const bool rules_v3 = next_h >= cfg.consensus.stark_pi_mldsa_ctx_activation_height;
         const bool phase2 = randomx_active(next_h);
         const uint64_t need_fee = current_min_fee();
         auto prepared = prepare_block(state, pool, cfg.chain_id, need_fee, parsed.federation, cfg.max_txs_per_slot, pq_active,
-                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active);
+                                      defi_active, next_h, phase2 ? cfg.consensus.max_block_weight : 0, phase2, stark_active,
+                                      rules_v3);
         std::vector<Hash> remove;
         for (const auto& [hash, reason] : prepared.rejected) {
             if (hash != Hash{}) {
@@ -3172,7 +3183,8 @@ public:
                                      cfg.max_txs_per_slot, height >= cfg.consensus.pq_activation_height,
                                      height >= cfg.consensus.defi_activation_height, height,
                                      phase2 ? cfg.consensus.max_block_weight : 0, phase2,
-                                     height >= cfg.consensus.stark_activation_height);
+                                     height >= cfg.consensus.stark_activation_height,
+                                     height >= cfg.consensus.stark_pi_mldsa_ctx_activation_height);
             tx_hashes.clear();
             fees = 0;
             for (const auto& tx : prepared.txs) {
@@ -3849,6 +3861,8 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.dag_activation_height = getu("consensus", "dag_activation_height", kDagActivationHeight);
     const uint64_t default_sec_v2 = cfg.network == NetworkKind::Regtest ? 1 : 35000;
     cfg.consensus.security_v2_activation_height = getu("consensus", "security_v2_activation_height", default_sec_v2);
+    cfg.consensus.stark_pi_mldsa_ctx_activation_height =
+        getu("consensus", "stark_pi_mldsa_ctx_activation_height", kStarkPiMldsaCtxActivationHeight);
     cfg.consensus.ghostdag_k = static_cast<uint32_t>(getu("consensus", "ghostdag_k", kGhostdagK));
     if (cfg.consensus.ghostdag_k == 0) throw Error("consensus.ghostdag_k must be > 0");
     cfg.consensus.randomx_start_bits = static_cast<uint32_t>(getu("consensus", "randomx_start_bits", 0));
@@ -4299,6 +4313,13 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"stark_active", tip.height >= node.cfg.consensus.stark_activation_height},
                       {"dag_activation_height", node.cfg.consensus.dag_activation_height},
                       {"dag_active", node.dag_active(tip.height)},
+                      {"stark_pi_mldsa_ctx_activation_height", node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"stark_pi_mldsa_ctx_active", tip.height >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"stark_pi_mldsa_ctx_next_active",
+                       (tip.height + 1) >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"pq_sig_ctx", tip.height + 1 >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height
+                                         ? kPqTxCtxV2
+                                         : ""},
                       {"blue_score", node.ghostdag.count(tip.hash()) ? node.ghostdag[tip.hash()].blue_score : tip.height},
                       {"dag_tips_count", node.dag_tips.size()}};
         } else if (method == "tachyoncoin_getsupply") {
@@ -4758,6 +4779,11 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
         } else if (method == "tachyoncoin_getStarkStatus") {
             result = {{"stark_activation_height", node.cfg.consensus.stark_activation_height},
                       {"stark_active", node.tip().height >= node.cfg.consensus.stark_activation_height},
+                      {"stark_pi_mldsa_ctx_activation_height", node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"stark_pi_mldsa_ctx_active",
+                       node.tip().height >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"stark_public_input_rule",
+                       node.tip().height >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height ? 2 : 1},
                       {"field", "goldilocks"},
                       {"hash", "sha256"},
                       {"fri_queries", kStarkFriQueries},

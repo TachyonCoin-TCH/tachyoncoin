@@ -3013,6 +3013,9 @@ Hash root_from_acc(uint64_t acc) {
 TEST(Phase3, ConstantsAndActivationDefaults) {
     EXPECT_EQ(kStarkActivationHeight, 14700u);
     EXPECT_EQ(kStarkActivationHeight, kRandomXActivationHeight);
+    EXPECT_EQ(kStarkPiMldsaCtxActivationHeight, 160000u);
+    EXPECT_STREQ(kPqTxCtxV2, "TachyonCoin/tx/v6");
+    EXPECT_GT(kStarkPiMldsaCtxActivationHeight, kStarkActivationHeight);
     EXPECT_EQ(kMaxSupplyTch, 30'000'000u);
     EXPECT_EQ(kGoldilocksModulus, 0xFFFFFFFF00000001ULL);
     auto cfg = NodeConfig::from_toml("network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-stark-parse\"\n");
@@ -7736,6 +7739,229 @@ TEST(SoloMining, DagGeneratePaysTchq1Address) {
     EXPECT_EQ(tpl["miner"].get<std::string>(), kExample);
 
     leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RulesV3, HashToFieldTruncatesAndV2LimbsBindFullHash) {
+    Hash a{};
+    Hash b{};
+    a[0] = 0x11;
+    b[0] = 0x11;
+    b[8] = 0x22;  // differs only after the first 8 bytes
+    EXPECT_EQ(hash_to_field(a), hash_to_field(b));
+    uint64_t la[4]{}, lb[4]{};
+    hash_to_limbs(a, la);
+    hash_to_limbs(b, lb);
+    EXPECT_EQ(la[0], hash_to_field(a));
+    EXPECT_NE(la[1], lb[1]);
+
+    auto v1 = rollup_batch_public_inputs(hash_to_field(a), hash_to_field(a), hash_to_field(a), 1);
+    EXPECT_EQ(v1.size(), kRollupBatchPublicInputsV1);
+    Id20 id{};
+    id[0] = 7;
+    auto v2a = rollup_batch_public_inputs_v2(a, a, a, 1, id);
+    auto v2b = rollup_batch_public_inputs_v2(b, a, a, 1, id);
+    EXPECT_EQ(v2a.size(), kRollupBatchPublicInputsV2);
+    EXPECT_EQ(v2a[0], kStarkPublicInputRuleV2);
+    EXPECT_NE(v2a, v2b);
+}
+
+TEST(RulesV3, StarkV1ProofsStayValidAndV2BindsRollupId) {
+    RollupBatchWitness w;
+    w.old_acc = 5;
+    w.da_mix = 9;
+    w.steps.assign(31, 1);
+    auto v1 = stark_prove_rollup_batch(w, 4);
+    std::string err;
+    EXPECT_EQ(v1.public_inputs.size(), kRollupBatchPublicInputsV1);
+    EXPECT_TRUE(stark_verify(AirKind::RollupBatch, v1.public_inputs, v1.bytes, &err)) << err;
+
+    Hash old_root = root_from_acc(5);
+    Hash da = root_from_acc(9);
+    Hash new_root = root_from_acc(v1.public_inputs[1]);
+    Id20 id{};
+    id[0] = 1;
+    Id20 other{};
+    other[0] = 2;
+    auto v2 = stark_prove_rollup_batch_v2(w, 4, old_root, new_root, da, id);
+    EXPECT_EQ(v2.public_inputs.size(), kRollupBatchPublicInputsV2);
+    EXPECT_TRUE(stark_verify(AirKind::RollupBatch, v2.public_inputs, v2.bytes, &err)) << err;
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, v1.public_inputs, v2.bytes, &err));
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, v2.public_inputs, v1.bytes, &err));
+    auto wrong_id = rollup_batch_public_inputs_v2(old_root, new_root, da, 4, other);
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, wrong_id, v2.bytes, &err));
+
+    Hash old_collision = old_root;
+    old_collision[8] ^= 0x5a;
+    EXPECT_EQ(hash_to_field(old_collision), hash_to_field(old_root));
+    auto collided = rollup_batch_public_inputs_v2(old_collision, new_root, da, 4, id);
+    EXPECT_FALSE(stark_verify(AirKind::RollupBatch, collided, v2.bytes, &err));
+}
+
+TEST(RulesV3, MldsaEmptyAndDomainCtxAreNotInterchangeable) {
+    auto kp = PqKeypair::generate();
+    Hash msg = sha256(std::string_view("rules-v3-ctx"));
+    auto empty_sig = kp.sign_hash(msg);
+    auto ctx_sig = kp.sign_hash(msg, kPqTxCtxV2);
+    EXPECT_NE(empty_sig, ctx_sig);
+    clear_signature_cache();
+    EXPECT_NO_THROW(verify_pq_hash(kp.public_key, msg, empty_sig));
+    EXPECT_THROW(verify_pq_hash(kp.public_key, msg, empty_sig, kPqTxCtxV2), Error);
+    EXPECT_NO_THROW(verify_pq_hash(kp.public_key, msg, ctx_sig, kPqTxCtxV2));
+    EXPECT_THROW(verify_pq_hash(kp.public_key, msg, ctx_sig), Error);
+
+    auto bob = Keypair::generate();
+    auto tx_empty = Transaction::transfer(kp.account_id, bob.public_key, 1, 1, 0, "tachyoncoin");
+    tx_empty.sign_pq(kp);
+    EXPECT_NO_THROW(tx_empty.verify_signature());
+    EXPECT_NO_THROW(tx_empty.verify_signature(false));
+    EXPECT_THROW(tx_empty.verify_signature(true), Error);
+
+    auto tx_ctx = Transaction::transfer(kp.account_id, bob.public_key, 1, 1, 0, "tachyoncoin");
+    tx_ctx.sign_pq(kp, true);
+    EXPECT_NO_THROW(tx_ctx.verify_signature(true));
+    EXPECT_THROW(tx_ctx.verify_signature(false), Error);
+    EXPECT_THROW(static_check(tx_empty, "tachyoncoin", 1, bob.public_key, true, true, true, true), Error);
+    EXPECT_NO_THROW(static_check(tx_ctx, "tachyoncoin", 1, bob.public_key, true, true, true, true));
+    EXPECT_NO_THROW(static_check(tx_empty, "tachyoncoin", 1, bob.public_key, true, true, true, false));
+    EXPECT_THROW(static_check(tx_ctx, "tachyoncoin", 1, bob.public_key, true, true, true, false), Error);
+}
+
+TEST(RulesV3, ExecuteRejectsOldStarkAndEmptyCtxAfterActivation) {
+    auto op = Keypair::generate();
+    auto user = Keypair::generate();
+    auto pq = PqKeypair::generate();
+    State s = State::apply_genesis(
+        {{op.public_key, 50 * kDecimals}, {user.public_key, 20 * kDecimals}, {pq.account_id, 10 * kDecimals}});
+
+    uint64_t secret = 99;
+    uint64_t authority = rescue_hash2(secret, 0x57495448ULL);
+    Hash genesis_root = root_from_acc(11);
+    std::vector<uint8_t> reg;
+    reg.insert(reg.end(), genesis_root.begin(), genesis_root.end());
+    put_u64_le(reg, authority);
+    auto rtx = Transaction::stark_tx(op.public_key, StarkOp::RollupRegister, reg, 1, 0, "tachyoncoin");
+    rtx.sign(op);
+    s = execute(s, {rtx}, "tachyoncoin", 1, op.public_key, true, true, 10, true, false).state;
+    Id20 id = s.rollups.begin()->first;
+
+    std::vector<uint8_t> dep;
+    dep.insert(dep.end(), id.begin(), id.end());
+    put_u64_le(dep, 5 * kDecimals);
+    auto dtx = Transaction::stark_tx(user.public_key, StarkOp::RollupDeposit, dep, 1, 0, "tachyoncoin");
+    dtx.sign(user);
+    s = execute(s, {dtx}, "tachyoncoin", 1, op.public_key, true, true, 11, true, false).state;
+
+    RollupBatchWitness bw;
+    bw.old_acc = hash_to_field(genesis_root);
+    bw.da_mix = 77;
+    bw.steps.assign(31, 3);
+    auto v1 = stark_prove_rollup_batch(bw, 3);
+    Hash new_root = root_from_acc(v1.public_inputs[1]);
+    Hash da = root_from_acc(77);
+    std::vector<uint8_t> batch;
+    batch.insert(batch.end(), id.begin(), id.end());
+    batch.insert(batch.end(), genesis_root.begin(), genesis_root.end());
+    batch.insert(batch.end(), new_root.begin(), new_root.end());
+    batch.insert(batch.end(), da.begin(), da.end());
+    put_u64_le(batch, 3);
+    put_u32_le(batch, static_cast<uint32_t>(v1.bytes.size()));
+    batch.insert(batch.end(), v1.bytes.begin(), v1.bytes.end());
+    auto btx_v1 = Transaction::stark_tx(op.public_key, StarkOp::RollupBatch, batch, 1, 1, "tachyoncoin");
+    btx_v1.sign(op);
+
+    State pre = execute(s, {btx_v1}, "tachyoncoin", 1, op.public_key, true, true, 12, true, false).state;
+    EXPECT_EQ(pre.rollups.at(id).state_root, new_root);
+    EXPECT_THROW(execute(s, {btx_v1}, "tachyoncoin", 1, op.public_key, true, true, 12, true, true), Error);
+
+    auto v2 = stark_prove_rollup_batch_v2(bw, 3, genesis_root, new_root, da, id);
+    std::vector<uint8_t> batch_v2;
+    batch_v2.insert(batch_v2.end(), id.begin(), id.end());
+    batch_v2.insert(batch_v2.end(), genesis_root.begin(), genesis_root.end());
+    batch_v2.insert(batch_v2.end(), new_root.begin(), new_root.end());
+    batch_v2.insert(batch_v2.end(), da.begin(), da.end());
+    put_u64_le(batch_v2, 3);
+    put_u32_le(batch_v2, static_cast<uint32_t>(v2.bytes.size()));
+    batch_v2.insert(batch_v2.end(), v2.bytes.begin(), v2.bytes.end());
+    auto btx_v2 = Transaction::stark_tx(op.public_key, StarkOp::RollupBatch, batch_v2, 1, 1, "tachyoncoin");
+    btx_v2.sign(op);
+    State post = execute(s, {btx_v2}, "tachyoncoin", 1, op.public_key, true, true, 12, true, true).state;
+    EXPECT_EQ(post.rollups.at(id).batches, 1u);
+
+    Id20 wrong = id;
+    wrong[0] ^= 0xff;
+    auto v2_wrong = stark_prove_rollup_batch_v2(bw, 3, genesis_root, new_root, da, wrong);
+    std::vector<uint8_t> batch_wrong = batch_v2;
+    batch_wrong.resize(20 + 32 + 32 + 32 + 8);
+    put_u32_le(batch_wrong, static_cast<uint32_t>(v2_wrong.bytes.size()));
+    batch_wrong.insert(batch_wrong.end(), v2_wrong.bytes.begin(), v2_wrong.bytes.end());
+    auto btx_wrong = Transaction::stark_tx(op.public_key, StarkOp::RollupBatch, batch_wrong, 1, 1, "tachyoncoin");
+    btx_wrong.sign(op);
+    EXPECT_THROW(execute(s, {btx_wrong}, "tachyoncoin", 1, op.public_key, true, true, 12, true, true), Error);
+
+    auto spend_empty = Transaction::transfer(pq.account_id, user.public_key, 1 * kDecimals, 1, 0, "tachyoncoin");
+    spend_empty.sign_pq(pq, false);
+    EXPECT_NO_THROW(execute(s, {spend_empty}, "tachyoncoin", 1, op.public_key, true, true, 12, true, false));
+    EXPECT_THROW(execute(s, {spend_empty}, "tachyoncoin", 1, op.public_key, true, true, 12, true, true), Error);
+    auto spend_ctx = Transaction::transfer(pq.account_id, user.public_key, 1 * kDecimals, 1, 0, "tachyoncoin");
+    spend_ctx.sign_pq(pq, true);
+    EXPECT_THROW(execute(s, {spend_ctx}, "tachyoncoin", 1, op.public_key, true, true, 12, true, false), Error);
+    EXPECT_NO_THROW(execute(s, {spend_ctx}, "tachyoncoin", 1, op.public_key, true, true, 12, true, true));
+}
+
+TEST(RulesV3, NodeActivationSwitchesMldsaCtxAndReportsHeight) {
+    auto cfg_main = NodeConfig::from_toml(
+        "network = \"mainnet\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-rulesv3-parse\"\n");
+    EXPECT_EQ(cfg_main.consensus.stark_pi_mldsa_ctx_activation_height, kStarkPiMldsaCtxActivationHeight);
+
+    auto dir = std::filesystem::temp_directory_path() / "tch-rules-v3-node";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto c = fork_leader(seq, prover, dir.string(), 6048);
+    c.network = NetworkKind::Regtest;
+    c.consensus.pq_activation_height = 1;
+    c.consensus.stark_activation_height = 1;
+    c.consensus.stark_pi_mldsa_ctx_activation_height = 3;
+    auto h = start(c);
+
+    auto head0 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head0["stark_pi_mldsa_ctx_activation_height"].get<uint64_t>(), 3u);
+    EXPECT_FALSE(head0["stark_pi_mldsa_ctx_active"].get<bool>());
+    const std::string chain_id = head0["chain_id"].get<std::string>();
+    const uint64_t fee = std::stoull(head0["min_fee"].get<std::string>());
+
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto fund = Transaction::transfer(seq.public_key, vault.account_id, 8 * kDecimals, fee, 0, chain_id);
+    fund.sign(seq);
+    auto raw_fund = fund.to_bytes();
+    l2_call(h.rpc_url(), "tachyoncoin_sendTransaction", {{"tx", hex_encode(raw_fund.data(), raw_fund.size())}});
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+
+    auto head2 = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head2["height"].get<uint64_t>(), 2u);
+    EXPECT_TRUE(head2["stark_pi_mldsa_ctx_next_active"].get<bool>());
+    EXPECT_EQ(head2["pq_sig_ctx"].get<std::string>(), kPqTxCtxV2);
+
+    auto empty = Transaction::transfer(vault.account_id, bob.public_key, 1 * kDecimals, fee, 0, chain_id);
+    empty.sign_pq(vault, false);
+    auto raw_empty = empty.to_bytes();
+    EXPECT_THROW(
+        l2_call(h.rpc_url(), "tachyoncoin_sendTransaction", {{"tx", hex_encode(raw_empty.data(), raw_empty.size())}}),
+        std::exception);
+
+    auto ctx = Transaction::transfer(vault.account_id, bob.public_key, 1 * kDecimals, fee, 0, chain_id);
+    ctx.sign_pq(vault, true);
+    auto raw_ctx = ctx.to_bytes();
+    auto sent = l2_call(h.rpc_url(), "tachyoncoin_sendTransaction", {{"tx", hex_encode(raw_ctx.data(), raw_ctx.size())}});
+    EXPECT_EQ(sent["status"].get<std::string>(), "pending");
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto credited = l2_call(h.rpc_url(), "tachyoncoin_getAccount", {{"address", bob.address()}});
+    EXPECT_EQ(std::stoull(credited["balance"].get<std::string>()), 1 * kDecimals);
+
+    h.stop();
     std::filesystem::remove_all(dir);
 }
 

@@ -796,12 +796,16 @@ class Bridge:
         }
         if not confirm:
             return preview
+        pq_ctx = b""
+        if head.get("stark_pi_mldsa_ctx_next_active") or head.get("pq_sig_ctx") == "TachyonCoin/tx/v6":
+            pq_ctx = b"TachyonCoin/tx/v6"
         raw, tx_hash = self.wallet.sign_transfer(
             target_text,
             value,
             fee,
             as_int(account.get("nonce")),
             str(head.get("chain_id") or "tachyoncoin"),
+            pq_ctx=pq_ctx,
         )
         result = rpc_call(
             self._require_url(),

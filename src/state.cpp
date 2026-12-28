@@ -1299,7 +1299,7 @@ bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const Batch
     return blocks >= policy.max_blocks || txs >= policy.max_txs || elapsed_ms >= policy.max_interval_ms;
 }
 
-void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_height) {
+void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_height, bool rules_v3) {
     Hash tx_hash = tx.hash();
     auto fail = [&](const std::string& reason) {
         throw Error("transaction " + hex_encode(tx_hash) + " rejected: " + reason);
@@ -1357,7 +1357,9 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (it == state.rollups.end()) fail("rollup not found");
             if (it->second.operator_pk != tx.sender) fail("only the rollup operator can submit a batch");
             if (it->second.state_root != old_root) fail("rollup old root mismatch");
-            auto pub = rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root), hash_to_field(da), tx_count);
+            auto pub = rules_v3 ? rollup_batch_public_inputs_v2(old_root, new_root, da, tx_count, id)
+                                : rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root), hash_to_field(da),
+                                                             tx_count);
             verify_or_fail(AirKind::RollupBatch, pub, proof);
             debit_fee();
             save_sender();
@@ -1395,8 +1397,10 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (it == state.rollups.end()) fail("rollup not found");
             if (state.rollup_nullifiers.count({id, nullifier})) fail("rollup withdrawal nullifier already spent");
             if (it->second.escrow < amount) fail("withdraw exceeds rollup escrow");
-            auto pub = rollup_withdraw_public_inputs(hash_to_field(it->second.state_root), hash_to_field(tx.receiver),
-                                                     amount, it->second.authority, nullifier);
+            auto pub = rules_v3 ? rollup_withdraw_public_inputs_v2(it->second.state_root, tx.receiver, amount,
+                                                                   it->second.authority, nullifier, id)
+                                : rollup_withdraw_public_inputs(hash_to_field(it->second.state_root), hash_to_field(tx.receiver),
+                                                                amount, it->second.authority, nullifier);
             verify_or_fail(AirKind::RollupWithdraw, pub, proof);
             debit_fee();
             state.rollup_nullifiers.emplace(id, nullifier);
@@ -1454,7 +1458,8 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (state.shielded_tree.next_index() + 2 > (1u << kShieldedTreeDepth))
                 fail("shielded tree is full");
             uint64_t domain = shielded_domain_tag(tx.chain_id, false);
-            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
+            auto pub = rules_v3 ? shielded_spend_public_inputs_v2(root, nul, c0, c1, 0, 0, Hash{}, domain)
+                                : shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
             verify_or_fail(AirKind::ShieldedSpend, pub, proof);
             debit_fee();
             save_sender();
@@ -1477,16 +1482,32 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
             if (state.shielded_escrow < amount) fail("unshield exceeds shielded escrow");
             uint64_t c0 = 0, c1 = 0;
             StarkProof parsed = stark_proof_from_bytes(proof);
-            if (parsed.public_inputs.size() != 8) fail("unshield proof public inputs");
-            if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) fail("unshield public input mismatch");
-            if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
-                fail("unshield amount mismatch");
-            uint64_t expected_recv = hash_to_field(tx.receiver);
             uint64_t expected_domain = shielded_domain_tag(tx.chain_id, true);
-            if (parsed.public_inputs[6] != expected_recv) fail("unshield receiver binding mismatch");
-            if (parsed.public_inputs[7] != expected_domain) fail("unshield domain tag mismatch");
-            c0 = parsed.public_inputs[2];
-            c1 = parsed.public_inputs[3];
+            if (rules_v3) {
+                if (parsed.public_inputs.size() != kShieldedSpendPublicInputsV2) fail("unshield proof public inputs");
+                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2) fail("unshield public input rule version");
+                if (parsed.public_inputs[1] != root || parsed.public_inputs[2] != nul) fail("unshield public input mismatch");
+                if (parsed.public_inputs[5] != 0 || parsed.public_inputs[6] != goldilocks_reduce(amount))
+                    fail("unshield amount mismatch");
+                uint64_t recv_limbs[4];
+                hash_to_limbs(tx.receiver, recv_limbs);
+                for (int i = 0; i < 4; ++i) {
+                    if (parsed.public_inputs[7 + i] != recv_limbs[i]) fail("unshield receiver binding mismatch");
+                }
+                if (parsed.public_inputs[11] != expected_domain) fail("unshield domain tag mismatch");
+                c0 = parsed.public_inputs[3];
+                c1 = parsed.public_inputs[4];
+            } else {
+                if (parsed.public_inputs.size() != 8) fail("unshield proof public inputs");
+                if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) fail("unshield public input mismatch");
+                if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
+                    fail("unshield amount mismatch");
+                uint64_t expected_recv = hash_to_field(tx.receiver);
+                if (parsed.public_inputs[6] != expected_recv) fail("unshield receiver binding mismatch");
+                if (parsed.public_inputs[7] != expected_domain) fail("unshield domain tag mismatch");
+                c0 = parsed.public_inputs[2];
+                c1 = parsed.public_inputs[3];
+            }
             uint64_t needed_leaves = (c0 != 0 ? 1u : 0u) + (c1 != 0 ? 1u : 0u);
             if (state.shielded_tree.next_index() + needed_leaves > (1u << kShieldedTreeDepth))
                 fail("shielded tree is full");
@@ -1531,9 +1552,9 @@ void static_check_header(const Transaction& tx, const std::string& chain_id, boo
     if (is_system_key(tx.sender) || is_system_key(tx.receiver)) throw Error("system key is not an account");
 }
 
-void static_check_signature(const Transaction& tx) {
+void static_check_signature(const Transaction& tx, bool rules_v3) {
     try {
-        tx.verify_signature();
+        tx.verify_signature(rules_v3);
     } catch (const Error& e) {
         if (std::string(e.what()) == "bad signature") throw Error("bad signature");
         throw;
@@ -1594,10 +1615,10 @@ void verify_stark_or_throw(AirKind air, const std::vector<uint64_t>& pub, const 
 }  // namespace
 
 void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
-                  bool pq_active, bool defi_active, bool stark_active) {
+                  bool pq_active, bool defi_active, bool stark_active, bool rules_v3) {
     // Consensus order is unchanged: signature still runs before lock-set and fee checks.
     static_check_header(tx, chain_id, pq_active, defi_active, stark_active);
-    static_check_signature(tx);
+    static_check_signature(tx, rules_v3);
     static_check_locks_and_kind(tx, min_fee, federation);
 }
 
@@ -1695,7 +1716,7 @@ uint64_t tx_tch_debit(const Transaction& tx) {
     return tx.fee;
 }
 
-void admission_verify_stark_proof(const Transaction& tx) {
+void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
     if (!tx.is_stark()) return;
     Reader r(tx.stark_data);
     switch (tx.stark_op) {
@@ -1706,15 +1727,16 @@ void admission_verify_stark_proof(const Transaction& tx) {
             break;
         }
         case StarkOp::RollupBatch: {
-            r.arr20();
+            Id20 id = r.arr20();
             Hash old_root = r.arr32();
             Hash new_root = r.arr32();
             Hash da = r.arr32();
             uint64_t tx_count = r.u64();
             auto proof = read_stark_proof_bytes(r);
             if (!r.done()) throw Error("trailing batch bytes");
-            auto pub = rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root), hash_to_field(da),
-                                                  tx_count);
+            auto pub = rules_v3 ? rollup_batch_public_inputs_v2(old_root, new_root, da, tx_count, id)
+                                : rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root),
+                                                             hash_to_field(da), tx_count);
             verify_stark_or_throw(AirKind::RollupBatch, pub, proof);
             break;
         }
@@ -1726,7 +1748,7 @@ void admission_verify_stark_proof(const Transaction& tx) {
             break;
         }
         case StarkOp::RollupWithdraw: {
-            r.arr20();
+            Id20 id = r.arr20();
             uint64_t amount = r.u64();
             uint64_t nullifier = r.u64();
             auto proof = read_stark_proof_bytes(r);
@@ -1735,10 +1757,27 @@ void admission_verify_stark_proof(const Transaction& tx) {
             if (nullifier >= kGoldilocksModulus) throw Error("non-canonical rollup withdrawal nullifier");
             StarkProof parsed = stark_proof_from_bytes(proof);
             if (parsed.air != AirKind::RollupWithdraw) throw Error("stark proof rejected");
-            if (parsed.public_inputs.size() != 5) throw Error("stark proof rejected");
-            if (parsed.public_inputs[1] != hash_to_field(tx.receiver)) throw Error("stark proof rejected");
-            if (parsed.public_inputs[2] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
-            if (parsed.public_inputs[4] != nullifier) throw Error("stark proof rejected");
+            if (rules_v3) {
+                if (parsed.public_inputs.size() != kRollupWithdrawPublicInputsV2) throw Error("stark proof rejected");
+                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2) throw Error("stark proof rejected");
+                uint64_t recv_limbs[4];
+                hash_to_limbs(tx.receiver, recv_limbs);
+                for (int i = 0; i < 4; ++i) {
+                    if (parsed.public_inputs[5 + i] != recv_limbs[i]) throw Error("stark proof rejected");
+                }
+                if (parsed.public_inputs[9] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
+                if (parsed.public_inputs[11] != nullifier) throw Error("stark proof rejected");
+                uint64_t id_limbs[3];
+                id20_to_limbs(id, id_limbs);
+                for (int i = 0; i < 3; ++i) {
+                    if (parsed.public_inputs[12 + i] != id_limbs[i]) throw Error("stark proof rejected");
+                }
+            } else {
+                if (parsed.public_inputs.size() != 5) throw Error("stark proof rejected");
+                if (parsed.public_inputs[1] != hash_to_field(tx.receiver)) throw Error("stark proof rejected");
+                if (parsed.public_inputs[2] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
+                if (parsed.public_inputs[4] != nullifier) throw Error("stark proof rejected");
+            }
             verify_stark_or_throw(AirKind::RollupWithdraw, parsed.public_inputs, proof);
             break;
         }
@@ -1765,7 +1804,8 @@ void admission_verify_stark_proof(const Transaction& tx) {
             auto proof = read_stark_proof_bytes(r);
             if (!r.done()) throw Error("trailing transfer bytes");
             uint64_t domain = shielded_domain_tag(tx.chain_id, false);
-            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
+            auto pub = rules_v3 ? shielded_spend_public_inputs_v2(root, nul, c0, c1, 0, 0, Hash{}, domain)
+                                : shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
             verify_stark_or_throw(AirKind::ShieldedSpend, pub, proof);
             break;
         }
@@ -1777,13 +1817,30 @@ void admission_verify_stark_proof(const Transaction& tx) {
             if (!r.done()) throw Error("trailing unshield bytes");
             if (amount == 0) throw Error("unshield amount is zero");
             StarkProof parsed = stark_proof_from_bytes(proof);
-            if (parsed.public_inputs.size() != 8) throw Error("unshield proof public inputs");
-            if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) throw Error("unshield public input mismatch");
-            if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
-                throw Error("unshield amount mismatch");
-            if (parsed.public_inputs[6] != hash_to_field(tx.receiver)) throw Error("unshield receiver binding mismatch");
-            if (parsed.public_inputs[7] != shielded_domain_tag(tx.chain_id, true))
-                throw Error("unshield domain tag mismatch");
+            if (rules_v3) {
+                if (parsed.public_inputs.size() != kShieldedSpendPublicInputsV2) throw Error("unshield proof public inputs");
+                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2) throw Error("unshield public input rule version");
+                if (parsed.public_inputs[1] != root || parsed.public_inputs[2] != nul)
+                    throw Error("unshield public input mismatch");
+                if (parsed.public_inputs[5] != 0 || parsed.public_inputs[6] != goldilocks_reduce(amount))
+                    throw Error("unshield amount mismatch");
+                uint64_t recv_limbs[4];
+                hash_to_limbs(tx.receiver, recv_limbs);
+                for (int i = 0; i < 4; ++i) {
+                    if (parsed.public_inputs[7 + i] != recv_limbs[i]) throw Error("unshield receiver binding mismatch");
+                }
+                if (parsed.public_inputs[11] != shielded_domain_tag(tx.chain_id, true))
+                    throw Error("unshield domain tag mismatch");
+            } else {
+                if (parsed.public_inputs.size() != 8) throw Error("unshield proof public inputs");
+                if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul)
+                    throw Error("unshield public input mismatch");
+                if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
+                    throw Error("unshield amount mismatch");
+                if (parsed.public_inputs[6] != hash_to_field(tx.receiver)) throw Error("unshield receiver binding mismatch");
+                if (parsed.public_inputs[7] != shielded_domain_tag(tx.chain_id, true))
+                    throw Error("unshield domain tag mismatch");
+            }
             verify_stark_or_throw(AirKind::ShieldedSpend, parsed.public_inputs, proof);
             break;
         }
@@ -1793,12 +1850,12 @@ void admission_verify_stark_proof(const Transaction& tx) {
 }
 
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active, bool defi_active, bool stark_active) {
+                  const Pubkey& federation, bool pq_active, bool defi_active, bool stark_active, bool rules_v3) {
     Schedule out;
     std::vector<Transaction> pending;
     for (auto& tx : txs) {
         try {
-            static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+            static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active, rules_v3);
             pending.push_back(std::move(tx));
         } catch (const Error& e) {
             out.rejected.emplace_back(std::move(tx), e.what());
@@ -1866,8 +1923,8 @@ Schedule schedule(const State& state, std::vector<Transaction> txs, const std::s
 
 ExecResult execute(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
                    uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
-                   uint64_t block_height, bool stark_active) {
-    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+                   uint64_t block_height, bool stark_active, bool rules_v3) {
+    auto sched = schedule(input, txs, chain_id, min_fee, federation, pq_active, defi_active, stark_active, rules_v3);
     if (!sched.rejected.empty() || !sched.deferred.empty()) throw Error("block is not in canonical schedule order");
     std::vector<Transaction> flat;
     for (const auto& wave : sched.waves) flat.insert(flat.end(), wave.begin(), wave.end());
@@ -1882,7 +1939,7 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
             continue;
         }
         if (wave.size() == 1 && wave[0].is_stark()) {
-            apply_stark_inplace(state, wave[0], block_height);
+            apply_stark_inplace(state, wave[0], block_height, rules_v3);
             continue;
         }
         std::vector<Update> updates;
@@ -1922,18 +1979,18 @@ ExecResult execute(const State& input, const std::vector<Transaction>& txs, cons
 
 ExecResult execute_sequential(const State& input, const std::vector<Transaction>& txs, const std::string& chain_id,
                               uint64_t min_fee, const Pubkey& federation, bool pq_active, bool defi_active,
-                              uint64_t block_height, bool stark_active) {
+                              uint64_t block_height, bool stark_active, bool rules_v3) {
     State state = input;
     uint32_t applied = 0;
     for (const auto& tx : txs) {
-        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active, rules_v3);
         if (tx.is_defi()) {
             apply_defi_inplace(state, tx, block_height);
             ++applied;
             continue;
         }
         if (tx.is_stark()) {
-            apply_stark_inplace(state, tx, block_height);
+            apply_stark_inplace(state, tx, block_height, rules_v3);
             ++applied;
             continue;
         }
@@ -1977,9 +2034,10 @@ State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64
 }
 
 bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active) {
+                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active,
+                  bool rules_v3) {
     try {
-        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+        static_check(tx, chain_id, min_fee, federation, pq_active, defi_active, stark_active, rules_v3);
         if (tx.is_defi()) {
             State staged = state;
             apply_defi_inplace(staged, tx, block_height);
@@ -1988,7 +2046,7 @@ bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_
         }
         if (tx.is_stark()) {
             State staged = state;
-            apply_stark_inplace(staged, tx, block_height);
+            apply_stark_inplace(staged, tx, block_height, rules_v3);
             state = std::move(staged);
             return true;
         }
@@ -2011,14 +2069,14 @@ uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, co
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active,
                             bool defi_active, uint64_t block_height, uint64_t max_weight, bool fee_rate_order,
-                            bool stark_active) {
+                            bool stark_active, bool rules_v3) {
     PreparedBlock prepared;
     if (fee_rate_order) {
         const uint64_t weight_cap = max_weight == 0 ? kMaxBlockWeight : max_weight;
         pool = select_fee_rate_txs(state, std::move(pool), max_txs, weight_cap);
     }
     while (true) {
-        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active, stark_active);
+        auto sched = schedule(state, pool, chain_id, min_fee, federation, pq_active, defi_active, stark_active, rules_v3);
         for (auto& [tx, reason] : sched.rejected) prepared.rejected.emplace_back(tx.hash(), reason);
         std::vector<Transaction> flat;
         uint64_t used_weight = 0;
@@ -2036,7 +2094,7 @@ PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, c
         }
         try {
             auto exec = execute(state, flat, chain_id, min_fee, federation, pq_active, defi_active, block_height,
-                                stark_active);
+                                stark_active, rules_v3);
             std::set<Hash> included;
             for (const auto& tx : flat) included.insert(tx.hash());
             for (auto& tx : sched.deferred)

@@ -49,6 +49,8 @@ mine = false
 randomx_mode = light
 max_block_weight = 1000000
 max_block_bytes = 1048576
+# STARK public-input v2 and ML-DSA-44 ctx activate at this height.
+# stark_pi_mldsa_ctx_activation_height = 160000
 
 [genesis]
 sequencer = "tch1..."

@@ -339,18 +339,25 @@ struct PqSigHit {
     Hash hash{};
     Hash pub_hash{};
     Hash sig_hash{};
+    Hash ctx_hash{};
 };
 PqSigHit g_pq_sig_slots[kSigSlots];
 
-bool pq_sig_cached(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash) {
-    std::lock_guard lock(g_sig_mu);
-    const PqSigHit& hit = g_pq_sig_slots[sig_slot(hash)];
-    return hit.epoch == g_sig_epoch && hit.hash == hash && hit.pub_hash == pub_hash && hit.sig_hash == sig_hash;
+Hash pq_ctx_hash(std::string_view ctx) {
+    if (ctx.empty()) return Hash{};
+    return sha256(ctx);
 }
 
-void pq_sig_store(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash) {
+bool pq_sig_cached(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash, const Hash& ctx_hash) {
     std::lock_guard lock(g_sig_mu);
-    g_pq_sig_slots[sig_slot(hash)] = PqSigHit{g_sig_epoch, hash, pub_hash, sig_hash};
+    const PqSigHit& hit = g_pq_sig_slots[sig_slot(hash)];
+    return hit.epoch == g_sig_epoch && hit.hash == hash && hit.pub_hash == pub_hash && hit.sig_hash == sig_hash &&
+           hit.ctx_hash == ctx_hash;
+}
+
+void pq_sig_store(const Hash& pub_hash, const Hash& hash, const Hash& sig_hash, const Hash& ctx_hash) {
+    std::lock_guard lock(g_sig_mu);
+    g_pq_sig_slots[sig_slot(hash)] = PqSigHit{g_sig_epoch, hash, pub_hash, sig_hash, ctx_hash};
 }
 
 }  // namespace
@@ -489,11 +496,15 @@ PqKeypair PqKeypair::from_seed_hex(std::string_view hex) {
     return from_seed(seed);
 }
 
-std::vector<uint8_t> PqKeypair::sign_hash(const Hash& hash) const {
+std::vector<uint8_t> PqKeypair::sign_hash(const Hash& hash) const { return sign_hash(hash, {}); }
+
+std::vector<uint8_t> PqKeypair::sign_hash(const Hash& hash, std::string_view ctx) const {
     if (secret_key.size() != kPqSecretKeyBytes) throw Error("invalid ML-DSA-44 secret key length");
+    if (ctx.size() > 255) throw Error("ML-DSA-44 context longer than 255 bytes");
     std::vector<uint8_t> sig(kPqSigBytes);
     size_t siglen = 0;
-    if (pqcrystals_dilithium2_ref_signature(sig.data(), &siglen, hash.data(), hash.size(), nullptr, 0,
+    const uint8_t* ctx_ptr = ctx.empty() ? nullptr : reinterpret_cast<const uint8_t*>(ctx.data());
+    if (pqcrystals_dilithium2_ref_signature(sig.data(), &siglen, hash.data(), hash.size(), ctx_ptr, ctx.size(),
                                             secret_key.data()) != 0 ||
         siglen != kPqSigBytes) {
         throw Error("ML-DSA-44 signing failed");
@@ -504,17 +515,25 @@ std::vector<uint8_t> PqKeypair::sign_hash(const Hash& hash) const {
 std::string PqKeypair::address() const { return encode_address(account_id); }
 
 void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash, const std::vector<uint8_t>& pq_sig) {
+    verify_pq_hash(pq_pubkey, hash, pq_sig, {});
+}
+
+void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash, const std::vector<uint8_t>& pq_sig,
+                    std::string_view ctx) {
     if (pq_pubkey.size() != kPqPubkeyBytes || pq_sig.size() != kPqSigBytes) {
         throw Error("bad signature");
     }
+    if (ctx.size() > 255) throw Error("bad signature");
     Hash pub_hash = sha256(pq_pubkey);
     Hash sig_hash = sha256(pq_sig);
-    if (pq_sig_cached(pub_hash, hash, sig_hash)) return;
-    if (pqcrystals_dilithium2_ref_verify(pq_sig.data(), pq_sig.size(), hash.data(), hash.size(), nullptr, 0,
+    Hash ctx_hash = pq_ctx_hash(ctx);
+    if (pq_sig_cached(pub_hash, hash, sig_hash, ctx_hash)) return;
+    const uint8_t* ctx_ptr = ctx.empty() ? nullptr : reinterpret_cast<const uint8_t*>(ctx.data());
+    if (pqcrystals_dilithium2_ref_verify(pq_sig.data(), pq_sig.size(), hash.data(), hash.size(), ctx_ptr, ctx.size(),
                                          pq_pubkey.data()) != 0) {
         throw Error("bad signature");
     }
-    pq_sig_store(pub_hash, hash, sig_hash);
+    pq_sig_store(pub_hash, hash, sig_hash, ctx_hash);
 }
 
 std::string encode_address(const Pubkey& pub) {

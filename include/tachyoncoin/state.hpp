@@ -178,7 +178,7 @@ struct BatchPolicy {
 };
 bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const BatchPolicy& policy);
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true, bool rules_v3 = false);
 // Same structural checks as static_check, without signature verification.
 // Mempool admission runs this before the expensive signature and STARK proof checks.
 void static_check_cheap(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
@@ -187,7 +187,7 @@ uint64_t tx_tch_debit(const Transaction& tx);
 uint64_t tx_xsat_debit(const Transaction& tx);
 // Fully verify a v5 STARK proof (and reject a malformed stark payload). Admission only;
 // block execution still verifies proofs in apply. Does not change consensus validity.
-void admission_verify_stark_proof(const Transaction& tx);
+void admission_verify_stark_proof(const Transaction& tx, bool rules_v3 = false);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;
@@ -195,7 +195,8 @@ struct Schedule {
     std::vector<Transaction> deferred;
 };
 Schedule schedule(const State& state, std::vector<Transaction> txs, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
+                  const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true,
+                  bool rules_v3 = false);
 
 struct ExecResult {
     State state;
@@ -203,12 +204,13 @@ struct ExecResult {
 };
 ExecResult execute(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
                    uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true,
-                   uint64_t block_height = 0, bool stark_active = true);
+                   uint64_t block_height = 0, bool stark_active = true, bool rules_v3 = false);
 // Apply `txs` one at a time, in the order given. Used to check that the
 // parallel wave executor reaches the same state.
 ExecResult execute_sequential(const State& state, const std::vector<Transaction>& txs, const std::string& chain_id,
                               uint64_t min_fee, const Pubkey& federation, bool pq_active = true,
-                              bool defi_active = true, uint64_t block_height = 0, bool stark_active = true);
+                              bool defi_active = true, uint64_t block_height = 0, bool stark_active = true,
+                              bool rules_v3 = false);
 
 State apply_coinbase(State state, const Pubkey& miner, uint64_t coinbase, uint64_t fees, uint64_t height,
                      const EmissionParams& emission);
@@ -217,7 +219,8 @@ State apply_coinbase_subsidy(State state, const Pubkey& miner, uint64_t coinbase
 uint64_t subsidy_coinbase(const State& state, uint64_t fees, uint64_t height, const EmissionParams& emission);
 // Apply one transaction; returns false and leaves state unchanged on conflict.
 bool try_apply_tx(State& state, const Transaction& tx, const std::string& chain_id, uint64_t min_fee,
-                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active);
+                  const Pubkey& federation, bool pq_active, bool defi_active, uint64_t block_height, bool stark_active,
+                  bool rules_v3 = false);
 
 struct PreparedBlock {
     std::vector<Transaction> txs;
@@ -229,6 +232,6 @@ struct PreparedBlock {
 PreparedBlock prepare_block(const State& state, std::vector<Transaction> pool, const std::string& chain_id,
                             uint64_t min_fee, const Pubkey& federation, size_t max_txs, bool pq_active = true,
                             bool defi_active = true, uint64_t block_height = 0, uint64_t max_weight = 0,
-                            bool fee_rate_order = false, bool stark_active = true);
+                            bool fee_rate_order = false, bool stark_active = true, bool rules_v3 = false);
 
 }  // namespace tachyoncoin

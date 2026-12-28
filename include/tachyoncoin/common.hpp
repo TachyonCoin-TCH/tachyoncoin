@@ -100,11 +100,14 @@ struct PqKeypair {
     static PqKeypair from_seed(const std::array<uint8_t, kPqSeedBytes>& seed);
     static PqKeypair from_seed_hex(std::string_view hex);
     std::vector<uint8_t> sign_hash(const Hash& hash) const;
+    std::vector<uint8_t> sign_hash(const Hash& hash, std::string_view ctx) const;
     std::string address() const;
 };
 
 void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash,
                     const std::vector<uint8_t>& pq_sig);
+void verify_pq_hash(const std::vector<uint8_t>& pq_pubkey, const Hash& hash,
+                    const std::vector<uint8_t>& pq_sig, std::string_view ctx);
 bool ed25519_point_ok(const Pubkey& pub);
 bool ed25519_on_curve(const Pubkey& pub);
 bool is_pq_account(const Pubkey& id);

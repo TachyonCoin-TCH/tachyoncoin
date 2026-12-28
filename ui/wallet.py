@@ -434,6 +434,13 @@ def pq_lib():
                 ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
             ]
             lib.tachyon_pq_sign_hash.restype = ctypes.c_int
+            if hasattr(lib, "tachyon_pq_sign_hash_ctx"):
+                lib.tachyon_pq_sign_hash_ctx.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+                ]
+                lib.tachyon_pq_sign_hash_ctx.restype = ctypes.c_int
             _PQ_LIB = lib
             return lib
         except OSError as exc:
@@ -457,14 +464,27 @@ def pq_from_seed(seed: bytes) -> tuple[bytes, bytes]:
     return bytes(pub), bytes(acct)
 
 
-def pq_sign_hash(seed: bytes, digest: bytes) -> bytes:
+# Historical ML-DSA-44 signatures use an empty FIPS 204 context. After
+# stark_pi_mldsa_ctx_activation_height, consensus requires this domain string.
+PQ_TX_CTX_V2 = b"TachyonCoin/tx/v6"
+
+
+def pq_sign_hash(seed: bytes, digest: bytes, ctx: bytes = b"") -> bytes:
     if len(seed) != 32 or len(digest) != 32:
         raise ValueError("seed or hash length")
+    if len(ctx) > 255:
+        raise ValueError("ML-DSA-44 context longer than 255 bytes")
     lib = pq_lib()
     seed_buf = (ctypes.c_uint8 * 32).from_buffer_copy(seed)
     hash_buf = (ctypes.c_uint8 * 32).from_buffer_copy(digest)
     sig = (ctypes.c_uint8 * PQ_SIG_BYTES)()
-    rc = lib.tachyon_pq_sign_hash(seed_buf, hash_buf, sig, PQ_SIG_BYTES)
+    if ctx:
+        if not hasattr(lib, "tachyon_pq_sign_hash_ctx"):
+            raise RuntimeError("libtachyon_pow.so is too old for ML-DSA-44 context signing")
+        ctx_buf = (ctypes.c_uint8 * len(ctx)).from_buffer_copy(ctx)
+        rc = lib.tachyon_pq_sign_hash_ctx(seed_buf, hash_buf, ctx_buf, len(ctx), sig, PQ_SIG_BYTES)
+    else:
+        rc = lib.tachyon_pq_sign_hash(seed_buf, hash_buf, sig, PQ_SIG_BYTES)
     if rc != 0:
         raise RuntimeError("ML-DSA-44 signing failed")
     return bytes(sig)
@@ -544,12 +564,13 @@ class Wallet:
                                  scheme=self.scheme, extra=extra)
         write_private_file(self.path, json.dumps(payload, indent=2) + "\n")
 
-    def sign_transfer(self, receiver_text: str, amount: int, fee: int, nonce: int, chain_id: str) -> tuple[str, str]:
+    def sign_transfer(self, receiver_text: str, amount: int, fee: int, nonce: int, chain_id: str,
+                      pq_ctx: bytes = b"") -> tuple[str, str]:
         receiver = decode_address(receiver_text)
         preimage = transfer_preimage(self.public, receiver, amount, fee, nonce, chain_id, scheme=self.scheme)
         digest = sha256(preimage)
         if self.scheme == SCHEME_MLDSA44:
-            signature = pq_sign_hash(self.seed, digest)
+            signature = pq_sign_hash(self.seed, digest, pq_ctx)
             if len(signature) != PQ_SIG_BYTES:
                 raise RuntimeError("bad signature length")
             raw = preimage + _u16(len(self.pq_pubkey)) + self.pq_pubkey + _u16(len(signature)) + signature

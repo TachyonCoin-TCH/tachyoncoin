@@ -29,6 +29,17 @@ inline constexpr uint64_t kDefiActivationHeight = 12300;
 // Phase 3 (native hash-based zk-STARK verifier, rollups, shielded pool) lives in stark.hpp.
 // kStarkActivationHeight defaults to 14700, the same mainnet fork block as Phase 2.
 // Nodes also honor consensus.stark_activation_height.
+//
+// Activation height for the STARK public-input v2 rules and the non-empty
+// ML-DSA-44 transaction context. Mainnet tip was 124106 at 17:03 EST on
+// 2026-12-28, with recent spacing near 2.4 seconds per block. 160000 is
+// about 35900 blocks ahead (~1 day). Nodes also honor
+// consensus.stark_pi_mldsa_ctx_activation_height.
+inline constexpr uint64_t kStarkPiMldsaCtxActivationHeight = 160000;
+// FIPS 204 context string used for ML-DSA-44 transaction signatures at and
+// after kStarkPiMldsaCtxActivationHeight. Empty context remains valid before
+// that height so historical signatures keep verifying.
+inline constexpr char kPqTxCtxV2[] = "TachyonCoin/tx/v6";
 inline constexpr uint64_t kTokenCreateBurnBase = 10 * kDecimals;
 inline constexpr uint64_t kDexMinLiquidity = 1000;
 inline constexpr uint64_t kDexFeeBps = 30;
@@ -204,7 +215,9 @@ struct Transaction {
                                 std::string chain_id, Pubkey receiver = {});
     void sign(const Keypair& key);
     void sign_pq(const PqKeypair& key);
+    void sign_pq(const PqKeypair& key, bool domain_ctx);
     void verify_signature() const;
+    void verify_signature(bool domain_ctx) const;
     std::vector<uint8_t> to_bytes() const;
     static Transaction from_bytes(const std::vector<uint8_t>& bytes);
 };

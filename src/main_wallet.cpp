@@ -11,9 +11,11 @@ namespace {
 
 void usage() {
     std::cerr << "usage: tachyoncoin-wallet <keygen|keygen-pq|balance|faucet|transfer|withdraw|fees|prove|bridge|stark-prove|stark-verify> [options]\n"
-                 "  keygen --out FILE              new ML-DSA-44 wallet (default)\n"
-                 "  keygen --ed25519 --out FILE    legacy Ed25519 wallet\n"
-                 "  keygen --quiet --out FILE      write the key file and print only the address\n";
+                 "  keygen --out FILE                 new ML-DSA-44 tchq1 wallet (default)\n"
+                 "  keygen --type tchq1 --out FILE    same as the default\n"
+                 "  keygen --type tch1 --out FILE     legacy Ed25519 tch1 wallet\n"
+                 "  keygen --ed25519 --out FILE       same as --type tch1\n"
+                 "  keygen --quiet --out FILE         write the key file and print only the address\n";
 }
 
 std::string flag(int argc, char** argv, const std::string& name) {
@@ -83,7 +85,18 @@ int main(int argc, char** argv) {
             auto out = flag(argc, argv, "--out");
             if (out.empty()) throw std::runtime_error("--out is required");
             const bool quiet = has_flag(argc, argv, "--quiet");
-            const bool ed25519 = cmd == "keygen" && has_flag(argc, argv, "--ed25519");
+            const std::string type = flag(argc, argv, "--type");
+            const bool ed25519_flag = has_flag(argc, argv, "--ed25519");
+            if (!type.empty() && type != "tch1" && type != "tchq1") {
+                throw std::runtime_error("--type must be tchq1 or tch1");
+            }
+            if (cmd == "keygen-pq" && (ed25519_flag || type == "tch1")) {
+                throw std::runtime_error("keygen-pq always creates a tchq1 wallet");
+            }
+            if (ed25519_flag && type == "tchq1") {
+                throw std::runtime_error("--ed25519 conflicts with --type tchq1");
+            }
+            const bool ed25519 = cmd == "keygen" && (ed25519_flag || type == "tch1");
             if (ed25519) {
                 auto key = tachyoncoin::Keypair::generate();
                 nlohmann::json id = {{"scheme", "ed25519"},

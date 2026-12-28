@@ -49,6 +49,10 @@ def test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads():
     assert blob.startswith(b"TACH.tx.v3")
     assert blob[10] == 1
     assert len(blob) > 3800
+    explicit_legacy = Wallet.generate(scheme=wallet.scheme_for_address_type("tch1"))
+    assert explicit_legacy.scheme == wallet.SCHEME_ED25519
+    assert explicit_legacy.address.startswith("tch1")
+    assert not explicit_legacy.address.startswith("tchq1")
     legacy = Wallet(bytes([7]) * 32)
     assert legacy.scheme == wallet.SCHEME_ED25519
     assert legacy.address.startswith("tch1")
@@ -63,6 +67,52 @@ def test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads():
     loaded = Wallet.load_or_create(path)
     assert loaded.address == fresh.address
     path.unlink()
+    legacy_path = Path("/tmp/tachyon-ui-legacy-wallet.json")
+    if legacy_path.exists():
+        legacy_path.unlink()
+    made_legacy = Wallet.load_or_create(legacy_path, scheme=wallet.SCHEME_ED25519)
+    assert made_legacy.address.startswith("tch1")
+    legacy_path.unlink()
+
+
+def test_default_tchq1_wallet_signs_before_and_after_ctx_activation():
+    created = Wallet.generate()
+    assert created.address.startswith("tchq1")
+    raw_before, _ = created.sign_transfer(created.address, 1, 4, 0, "tachyoncoin", pq_ctx=b"")
+    raw_after, _ = created.sign_transfer(
+        created.address, 1, 4, 0, "tachyoncoin", pq_ctx=wallet.PQ_TX_CTX_V2
+    )
+    before = bytes.fromhex(raw_before)
+    after = bytes.fromhex(raw_after)
+    assert before.startswith(b"TACH.tx.v3")
+    assert after.startswith(b"TACH.tx.v3")
+    assert before != after
+    assert before[-wallet.PQ_SIG_BYTES:] != after[-wallet.PQ_SIG_BYTES:]
+    # Height 160000 selects TachyonCoin/tx/v6. Empty ctx remains the pre-activation signature.
+    assert wallet.PQ_TX_CTX_V2 == b"TachyonCoin/tx/v6"
+
+
+def test_ui_create_wallet_defaults_to_tchq1_and_legacy_option_makes_tch1():
+    data = Path("/tmp/tachyon-ui-create-wallet")
+    if data.exists():
+        for child in data.glob("*"):
+            child.unlink()
+    data.mkdir(parents=True, exist_ok=True)
+    bridge = Bridge(data)
+    try:
+        created = bridge.create_wallet()
+        assert created["address"].startswith("tchq1")
+        assert created["scheme"] == wallet.SCHEME_MLDSA44
+        legacy = bridge.create_wallet("tch1")
+        assert legacy["address"].startswith("tch1")
+        assert not legacy["address"].startswith("tchq1")
+        assert legacy["scheme"] == wallet.SCHEME_ED25519
+        again = bridge.create_wallet("legacy")
+        assert again["address"].startswith("tch1")
+        default_again = bridge.create_wallet("tchq1")
+        assert default_again["address"].startswith("tchq1")
+    finally:
+        bridge.close()
 
 
 def test_address_roundtrip_and_amounts():
@@ -105,6 +155,182 @@ def test_solo_payout_scripts_accept_tchq1():
     assert "tchq1PASTE_YOUR_ADDRESS_HERE" in guide
     minerwallet = (ROOT.parent / "miner-package" / "ui" / "minerwallet.py").read_text()
     assert "tchq1" in minerwallet
+    assert "--type tchq1|tch1" in minerwallet
+    start_miner_text = (ROOT.parent / "miner-package" / "start-miner.sh").read_text()
+    assert 'TACHYON_WALLET_TYPE:-tchq1' in start_miner_text
+    assert "^tch1[0-9a-f]{72}$" not in start_miner_text
+    start_mining = (ROOT / "start-mining.sh").read_text()
+    assert 're.fullmatch(r"tch1[0-9a-f]{72}"' not in start_mining
+    check_miner = (ROOT.parent / "miner-package" / "check-miner.sh").read_text()
+    assert "tchq1" in check_miner
+    html = (ROOT / "static" / "index.html").read_text()
+    assert "LEGACY KEY" in html
+    js = (ROOT / "static" / "app.js").read_text()
+    assert 'createWallet("tchq1")' in js
+    assert 'createWallet("tch1")' in js
+
+
+def test_wallet_cli_default_is_tchq1_and_explicit_tch1_still_works():
+    import json
+    import subprocess
+
+    wallet_bin = ROOT.parent / "build" / "tachyoncoin-wallet"
+    if not wallet_bin.is_file():
+        raise AssertionError("tachyoncoin-wallet is not built")
+    out_dir = Path("/tmp/tachyon-ui-cli-wallets")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    default_path = out_dir / "default.json"
+    typed_pq = out_dir / "typed-pq.json"
+    typed_legacy = out_dir / "typed-legacy.json"
+    flag_legacy = out_dir / "flag-legacy.json"
+    for path in (default_path, typed_pq, typed_legacy, flag_legacy):
+        if path.exists():
+            path.unlink()
+
+    def run(args):
+        proc = subprocess.run([str(wallet_bin), *args], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+
+    default_addr = run(["keygen", "--quiet", "--out", str(default_path)])
+    assert default_addr.startswith("tchq1")
+    default_data = json.loads(default_path.read_text())
+    assert default_data["scheme"] == "ml-dsa-44"
+    assert default_data["address"] == default_addr
+
+    pq_addr = run(["keygen", "--type", "tchq1", "--quiet", "--out", str(typed_pq)])
+    assert pq_addr.startswith("tchq1")
+
+    legacy_addr = run(["keygen", "--type", "tch1", "--quiet", "--out", str(typed_legacy)])
+    assert legacy_addr.startswith("tch1")
+    assert not legacy_addr.startswith("tchq1")
+    legacy_data = json.loads(typed_legacy.read_text())
+    assert legacy_data["scheme"] == "ed25519"
+
+    flag_addr = run(["keygen", "--ed25519", "--quiet", "--out", str(flag_legacy)])
+    assert flag_addr.startswith("tch1")
+
+    bad = subprocess.run(
+        [str(wallet_bin), "keygen", "--type", "btc1", "--out", str(out_dir / "bad.json")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+
+
+def test_miner_resolve_defaults_to_tchq1_and_type_tch1_still_works():
+    import subprocess
+
+    minerwallet = ROOT.parent / "miner-package" / "ui" / "minerwallet.py"
+    home_default = Path("/tmp/tachyon-miner-default-home")
+    home_legacy = Path("/tmp/tachyon-miner-legacy-home")
+    for home in (home_default, home_legacy):
+        if home.exists():
+            for child in sorted(home.rglob("*"), reverse=True):
+                if child.is_file():
+                    child.unlink()
+                elif child.is_dir():
+                    child.rmdir()
+            home.rmdir()
+    env = os.environ.copy()
+    env.pop("TACHYON_WALLET_TYPE", None)
+    created = subprocess.run(
+        ["python3", str(minerwallet), "resolve", str(home_default), "--type", "tchq1"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert created.returncode == 0, created.stderr
+    addr, mode, state = created.stdout.split()
+    assert addr.startswith("tchq1")
+    assert mode == "local"
+    assert state == "new"
+    reused = subprocess.run(
+        ["python3", str(minerwallet), "resolve", str(home_default)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert reused.returncode == 0, reused.stderr
+    assert reused.stdout.split()[0] == addr
+    assert reused.stdout.split()[2] == "reused"
+
+    legacy = subprocess.run(
+        ["python3", str(minerwallet), "resolve", str(home_legacy), "--type", "tch1"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    legacy_addr = legacy.stdout.split()[0]
+    assert legacy_addr.startswith("tch1")
+    assert not legacy_addr.startswith("tchq1")
+
+
+def test_solo_miner_launcher_accepts_tchq1_and_tch1_and_rejects_bad_checksum():
+    import subprocess
+
+    start = ROOT.parent / "miner-package" / "start-miner.sh"
+    good_pq = "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6"
+    good_legacy = "tch139704244c161bdb256beba1b9ddebb79b571538f74c3fb89967cbb520b46b22d82f599e1"
+    decode_address(good_pq)
+    decode_address(good_legacy)
+    bad_pq = good_pq[:-1] + ("0" if good_pq[-1] != "0" else "1")
+    bad_legacy = good_legacy[:-1] + ("0" if good_legacy[-1] != "0" else "1")
+
+    def run(addr):
+        return subprocess.run(
+            ["bash", str(start), addr],
+            cwd=str(ROOT.parent / "miner-package"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for bad in (bad_pq, bad_legacy, "tchq1notanaddress", "tch1" + ("a" * 72)):
+        proc = run(bad)
+        assert proc.returncode == 2, (bad, proc.returncode, proc.stderr)
+        assert "not a TachyonCoin address" in proc.stderr
+
+    # Valid addresses are accepted by the same checksum and account-type check
+    # the launcher uses. Do not start a node from this unit test.
+    decode_address(good_pq)
+    decode_address(good_legacy)
+    start_text = start.read_text()
+    assert "decode_address(sys.argv[1])" in start_text
+
+
+def test_pack_miner_zip_defaults_to_tchq1_and_accepts_both_address_types():
+    import subprocess
+    import zipfile
+
+    pack = ROOT.parent / "scripts" / "pack-miner-zip.sh"
+    out = Path("/tmp/tachyoncoin-miner-mainnet-test.zip")
+    if out.exists():
+        out.unlink()
+    proc = subprocess.run(["bash", str(pack), str(out)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert out.is_file()
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+        start = zf.read("tachyoncoin-miner/start-miner.sh").decode()
+        wallet = zf.read("tachyoncoin-miner/ui/wallet.py").decode()
+        minerwallet = zf.read("tachyoncoin-miner/ui/minerwallet.py").decode()
+        start_mining = zf.read("tachyoncoin-miner/ui/start-mining.sh").decode()
+        check = zf.read("tachyoncoin-miner/check-miner.sh").decode()
+    assert "tachyoncoin-miner/ui/wallet.py" in names
+    assert "tachyoncoin-miner/ui/minerwallet.py" in names
+    assert "decode_address" in start
+    assert "^tch1[0-9a-f]{72}$" not in start
+    assert 'DEFAULT_SCHEME = SCHEME_MLDSA44' in wallet
+    assert "tchq1" in minerwallet
+    assert "decode_address(payout)" in start_mining
+    assert "tchq1" in check
+    assert 're.fullmatch(r"tch1[0-9a-f]{72}"' not in start_mining
 
 
 def test_sync_guard_pauses_mining_while_behind_peers():
@@ -902,8 +1128,14 @@ def test_old_node_without_counter_shows_no_made_up_rate():
 if __name__ == "__main__":
     test_rfc_ed25519()
     test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads()
+    test_default_tchq1_wallet_signs_before_and_after_ctx_activation()
+    test_ui_create_wallet_defaults_to_tchq1_and_legacy_option_makes_tch1()
     test_address_roundtrip_and_amounts()
     test_solo_payout_scripts_accept_tchq1()
+    test_wallet_cli_default_is_tchq1_and_explicit_tch1_still_works()
+    test_miner_resolve_defaults_to_tchq1_and_type_tch1_still_works()
+    test_solo_miner_launcher_accepts_tchq1_and_tch1_and_rejects_bad_checksum()
+    test_pack_miner_zip_defaults_to_tchq1_and_accepts_both_address_types()
     test_sync_guard_pauses_mining_while_behind_peers()
     test_sync_guard_ignores_single_outlier_peer_height()
     test_sync_guard_stall_unconnectable_peer_does_not_deadlock()

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 ZIP_URL="${TACHYON_ZIP_URL:-https://tachyon-coin.com/downloads/tachyoncoin-miner-mainnet.zip}"
-ZIP_SHA256="9872f85c11526d101f78a7269532243c218da1fd6d3094fc14760c716704f63d"
+ZIP_SHA256="d0d4251b62678766f8e6c8cb983d7f941c4048a53d1fa2cb0b6bf6af6b69491a"
 DIR="$HOME/tachyoncoin-miner"
 TH="${TACHYON_HOME:-$HOME/.tachyoncoin}"
 UI_PORT="${TACHYON_UI_PORT:-8080}"

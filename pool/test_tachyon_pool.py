@@ -1293,6 +1293,19 @@ class MlDsaPoolWalletTests(unittest.TestCase):
             self.assertEqual(data["scheme"], "ml-dsa-44")
             self.assertTrue(data["address"].startswith("tchq1"))
             self.assertEqual(len(data["seed_hex"]), 64)
+            typed = os.path.join(tmp, "explicit-tch1.json")
+            proc = subprocess.run(
+                [wallet_bin, "keygen", "--type", "tch1", "--quiet", "--out", typed],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(typed, encoding="utf-8") as fh:
+                legacy = json.loads(fh.read())
+            self.assertEqual(legacy["scheme"], "ed25519")
+            self.assertTrue(legacy["address"].startswith("tch1"))
+            self.assertFalse(legacy["address"].startswith("tchq1"))
             rc2 = migrate_pool_wallet.main(["generate", "--wallet-bin", wallet_bin, "--new-wallet", dest])
             self.assertEqual(rc2, 0)
             with open(dest, encoding="utf-8") as fh:

@@ -673,16 +673,17 @@ class Bridge:
             self.preferred = [url] + [item for item in self.preferred if item != url]
         return {"ok": True, "setup": dict(self.setup)}
 
-    def create_wallet(self) -> dict:
+    def create_wallet(self, address_type: str = "tchq1") -> dict:
         path = self.data_dir / "wallet.json"
         if path.exists():
             backup = path.with_name("wallet-previous.json")
             backup.write_bytes(path.read_bytes())
             os.chmod(backup, 0o600)
-        wallet = Wallet.generate(path)
-        wallet.save()
-        self._swap_wallet(wallet)
-        return {"ok": True, "address": wallet.address}
+        scheme = wallet.scheme_for_address_type(address_type)
+        created = Wallet.generate(path, scheme=scheme)
+        created.save()
+        self._swap_wallet(created)
+        return {"ok": True, "address": created.address, "scheme": created.scheme}
 
     def import_wallet(self, secret: str) -> dict:
         text = secret.strip()
@@ -1342,7 +1343,9 @@ class Handler(BaseHTTPRequestHandler):
                     bool(body.get("complete")),
                 )
             elif parsed.path == "/api/wallet/create":
-                result = self.server.bridge.create_wallet()
+                result = self.server.bridge.create_wallet(
+                    str(body.get("type") or body.get("address_type") or "tchq1")
+                )
             elif parsed.path == "/api/wallet/import":
                 result = self.server.bridge.import_wallet(str(body.get("secret") or ""))
             elif parsed.path == "/api/node/start":

@@ -87,7 +87,7 @@ cd tachyoncoin-miner
 ./start-miner.sh
 ~~~
 
-The first time, it makes a wallet on this computer and prints your `tchq1` address and the key file, `~/.tachyoncoin/miner-wallet.json`. **Back up that key file** to a USB stick or another safe place. If you lose it, you lose the TCH in that wallet. Anyone who gets the file can spend your TCH. Later starts reuse the same wallet.
+The first time, it makes a wallet on this computer and prints your `tchq1` address and the key file, `~/.tachyoncoin/miner-wallet.json`. **Back up that key file** to a USB stick or another safe place. If you lose it, you lose the TCH in that wallet. Anyone who gets the file can spend your TCH. Later starts reuse the same wallet. To make a legacy `tch1` wallet on that first start, run `TACHYON_WALLET_TYPE=tch1 ./start-miner.sh`.
 
 Already have a wallet? Mine to its Receive address instead:
 

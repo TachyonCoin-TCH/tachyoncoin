@@ -8589,3 +8589,27 @@ TEST(SecurityAdmission, ConcurrentJunkFloodAdmitsValidTx) {
     h.stop();
     std::filesystem::remove_all(dir);
 }
+
+TEST(WalletDefault, NewPqWalletIsTchq1AndSignsBeforeAndAfterCtxHeight) {
+    auto created = PqKeypair::generate();
+    EXPECT_EQ(created.address().rfind("tchq1", 0), 0u);
+    EXPECT_TRUE(is_pq_account(created.account_id));
+
+    auto legacy = Keypair::generate();
+    EXPECT_EQ(legacy.address().rfind("tch1", 0), 0u);
+    EXPECT_NE(legacy.address().rfind("tchq1", 0), 0u);
+
+    auto bob = Keypair::generate();
+    auto before = Transaction::transfer(created.account_id, bob.public_key, 1, 1, 0, "tachyoncoin");
+    before.sign_pq(created, false);
+    EXPECT_NO_THROW(before.verify_signature(false));
+    EXPECT_THROW(before.verify_signature(true), Error);
+
+    auto after = Transaction::transfer(created.account_id, bob.public_key, 1, 1, 0, "tachyoncoin");
+    after.sign_pq(created, true);
+    EXPECT_NO_THROW(after.verify_signature(true));
+    EXPECT_THROW(after.verify_signature(false), Error);
+
+    EXPECT_EQ(kStarkPiMldsaCtxActivationHeight, 160000u);
+    EXPECT_STREQ(kPqTxCtxV2, "TachyonCoin/tx/v6");
+}

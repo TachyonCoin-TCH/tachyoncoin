@@ -2,6 +2,7 @@
 # Start mining TachyonCoin mainnet. Block rewards go to YOUR wallet.
 #   ./start-miner.sh                 make (or reuse) a wallet on this computer and mine to it
 #   ./start-miner.sh tchq1YOURADDRESS mine to a wallet you already have (tch1 legacy addresses also work)
+#   TACHYON_WALLET_TYPE=tch1 ./start-miner.sh   make a legacy tch1 wallet on the first start
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -30,13 +31,13 @@ except Exception:
 PY
   then
     echo "That is not a TachyonCoin address. New wallets start with tchq1 (77 characters). Legacy wallets start with tch1 (76 characters)." >&2
-    echo "Copy it again from the Receive screen of the wallet. Rewards sent to a mistyped address would be lost." >&2
+    echo "The prefix, length, hex, checksum, and account type must all match. Copy the address again from the Receive screen. Rewards sent to a mistyped address would be lost." >&2
     exit 2
   fi
   MODE="given"
 else
   # No address: use the wallet on this computer (made once, then reused on every later start).
-  if ! RESOLVED="$(python3 ui/minerwallet.py resolve "$TH")"; then
+  if ! RESOLVED="$(python3 ui/minerwallet.py resolve "$TH" --type "${TACHYON_WALLET_TYPE:-tchq1}")"; then
     exit 1
   fi
   read -r ADDR MODE STATE <<< "$RESOLVED"

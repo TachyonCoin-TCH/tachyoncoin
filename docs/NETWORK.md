@@ -89,7 +89,7 @@ default_seed_nodes() in src/network.cpp for the next release.
 ## RPC methods (new)
 Wallet-facing gateway names (same answers as the node methods below):
 - gateway_txStatus  params {"hash": "<64 hex>"} (also accepts "tx", "txid" or "id")  = tachyoncoin_getTxStatus
-- gateway_pendingByAddress  params {"address": "tch1...", "limit": 1-50}  = tachyoncoin_getPendingTransactions
+- gateway_pendingByAddress  params {"address": "tchq1...", "limit": 1-50}  = tachyoncoin_getPendingTransactions
   (merchants: unconfirmed payments to or from an address, each with its soft-receipt state)
 
 Public through the gateway (rate-limited like other reads):
@@ -102,7 +102,7 @@ tachyoncoin_getTxStatus  params {"hash": "<64 hex>"}
 
 tachyoncoin_getTxStatuses  params {"hashes": [up to 50]}  -> {"statuses": [same as above], "tip_height"}
 
-tachyoncoin_getPendingTransactions  params {"address": "tch1...", "limit": 1-50}
+tachyoncoin_getPendingTransactions  params {"address": "tchq1...", "limit": 1-50}
   -> {"address", "count", "tip_height", "txs": [getTxStatus fields + kind, sender, receiver, amount, fee, nonce]}
 
 tachyoncoin_getMempoolInfo -> {"size", "max_size", "local", "conflict_slots", "expiry_hours"}

@@ -3,6 +3,8 @@
 import os
 import re
 import threading
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -686,6 +688,91 @@ def test_gateway_forwards_only_reads_and_signed_sends():
         node.shutdown()
 
 
+def test_gateway_public_api_stats():
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import gateway
+
+    calls = []
+    fail = {"on": False}
+
+    class FakeNode(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(req["method"])
+            if fail["on"]:
+                body = _json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "error": {"message": "offline"}}).encode()
+            else:
+                m = req["method"]
+                if m == "tachyoncoin_getNetworkStats":
+                    res = {"height": 15000, "bits": "200fffff", "difficulty": 1.0, "avg_block_time_secs": 1.02,
+                           "est_hashrate_hps": 1234.5, "peers": 8, "target_spacing_secs": 600}
+                elif m == "tachyoncoin_getsupply":
+                    res = {"circulating_tch": "1000.5", "max_tch": "30000000", "current_reward_tch": "50"}
+                elif m == "tachyoncoin_getmininginfo":
+                    res = {"height": 15000, "bits": "200fffff", "pow_algorithm": "randomx", "dag_active": True,
+                           "target_block_time_ms": 1000, "target_spacing_secs": 600}
+                elif m == "tachyoncoin_getChainHead":
+                    res = {"height": 15000, "genesis_hash": "aa" * 32, "chain_id": "tachyoncoin", "min_fee": "4"}
+                else:
+                    res = {"method": m}
+                body = _json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    node = ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
+    threading.Thread(target=node.serve_forever, daemon=True).start()
+    rpc = "http://127.0.0.1:%d" % node.server_address[1]
+    index = gateway.Index(rpc, gateway.DexStore(":memory:"))
+    gw = gateway.Gateway(("127.0.0.1", 0), rpc, index, rate=1000, burst=1000, send_rate=1000)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % gw.server_address[1]
+    try:
+        req = urllib.request.Request(base + "/api/stats", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["Access-Control-Allow-Origin"] == "*"
+            assert resp.headers["Cache-Control"] == "public, max-age=5"
+            payload = _json.loads(resp.read())
+        assert payload["coin"] == "Tachyon Coin"
+        assert payload["ticker"] == "TCH"
+        assert payload["algorithm"] == "RandomX"
+        assert payload["height"] == 15000
+        assert payload["target_block_time"] == 1.0
+        assert payload["block_reward"] == 0.08333333
+        assert payload["circulating_supply"] == 1000.5
+        assert payload["peers"] == 8
+        first_calls = list(calls)
+        with urllib.request.urlopen(base + "/api/stats/", timeout=5) as resp:
+            cached = _json.loads(resp.read())
+        assert cached["height"] == 15000
+        assert calls == first_calls
+        opt = urllib.request.Request(base + "/api/stats", method="OPTIONS")
+        with urllib.request.urlopen(opt, timeout=5) as resp:
+            assert resp.status == 204
+            assert resp.headers["Access-Control-Allow-Origin"] == "*"
+        gw.stats_cache.stored_at = time.time() - 9
+        fail["on"] = True
+        with urllib.request.urlopen(base + "/api/stats", timeout=5) as resp:
+            stale = _json.loads(resp.read())
+        assert stale["height"] == 15000
+        gw.stats_cache.payload = None
+        gw.stats_cache.stored_at = 0
+        try:
+            urllib.request.urlopen(base + "/api/stats", timeout=5)
+            raise AssertionError("expected 503")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+    finally:
+        gw.shutdown()
+        node.shutdown()
+
+
 def _quiet_bridge(name):
     data = Path("/tmp/" + name)
     data.mkdir(parents=True, exist_ok=True)
@@ -831,6 +918,7 @@ if __name__ == "__main__":
     test_ui_accepts_mainnet_but_never_starts_it()
     test_sources_have_no_forbidden_names()
     test_gateway_forwards_only_reads_and_signed_sends()
+    test_gateway_public_api_stats()
     test_hashrate_is_measured_and_zero_when_stopped()
     test_stop_works_offline_and_launch_autostarts()
     test_refresh_waits_for_three_failures_before_offline()

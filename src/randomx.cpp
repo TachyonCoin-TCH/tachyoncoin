@@ -51,31 +51,61 @@ std::mutex g_init_mu;
 std::mutex g_prepare_mu;
 Hash g_init_target{};
 
-thread_local randomx_vm* tls_light_vm = nullptr;
-thread_local Hash tls_light_seed{};
-thread_local randomx_cache* tls_light_cache = nullptr;
-thread_local randomx_vm* tls_fast_vm = nullptr;
-thread_local Hash tls_fast_seed{};
-thread_local randomx_dataset* tls_fast_dataset = nullptr;
+std::atomic<int> g_live_vms{0};
+
+// Thread-local RandomX VMs. The destructor runs when the thread exits, including
+// short-lived RPC worker threads, so a 2 MiB scratchpad cannot leak per request.
+// randomx_destroy_vm only frees the VM and its scratchpad; it does not touch the
+// shared cache/dataset. Destroying the VM before those globals is therefore safe
+// even if process-exit order later releases the caches.
+struct TlsRandomX {
+    randomx_vm* light_vm = nullptr;
+    Hash light_seed{};
+    randomx_cache* light_cache = nullptr;
+    randomx_vm* fast_vm = nullptr;
+    Hash fast_seed{};
+    randomx_dataset* fast_dataset = nullptr;
+
+    ~TlsRandomX() { destroy_all(); }
+
+    void destroy_light() {
+        if (light_vm) {
+            randomx_destroy_vm(light_vm);
+            light_vm = nullptr;
+            g_live_vms.fetch_sub(1, std::memory_order_relaxed);
+        }
+        light_cache = nullptr;
+        light_seed = Hash{};
+    }
+
+    void destroy_fast() {
+        if (fast_vm) {
+            randomx_destroy_vm(fast_vm);
+            fast_vm = nullptr;
+            g_live_vms.fetch_sub(1, std::memory_order_relaxed);
+        }
+        fast_dataset = nullptr;
+        fast_seed = Hash{};
+    }
+
+    void destroy_all() {
+        destroy_light();
+        destroy_fast();
+    }
+};
+
+thread_local TlsRandomX tls_rx;
 
 randomx_flags detect_flags() { return randomx_get_flags(); }
 
-void destroy_tls_light() {
-    if (tls_light_vm) {
-        randomx_destroy_vm(tls_light_vm);
-        tls_light_vm = nullptr;
-    }
-    tls_light_cache = nullptr;
-    tls_light_seed = Hash{};
-}
+void destroy_tls_light() { tls_rx.destroy_light(); }
 
-void destroy_tls_fast() {
-    if (tls_fast_vm) {
-        randomx_destroy_vm(tls_fast_vm);
-        tls_fast_vm = nullptr;
-    }
-    tls_fast_dataset = nullptr;
-    tls_fast_seed = Hash{};
+void destroy_tls_fast() { tls_rx.destroy_fast(); }
+
+randomx_vm* create_vm_counted(randomx_flags flags, randomx_cache* cache, randomx_dataset* dataset) {
+    randomx_vm* vm = randomx_create_vm(flags, cache, dataset);
+    if (vm) g_live_vms.fetch_add(1, std::memory_order_relaxed);
+    return vm;
 }
 
 void destroy_slot_locked(SeedSlot& slot) {
@@ -154,15 +184,15 @@ SeedSlot& ensure_slot_locked(const Hash& seed) {
 
 randomx_vm* light_vm_locked(const Hash& seed) {
     SeedSlot& slot = ensure_slot_locked(seed);
-    if (tls_light_vm && tls_light_cache == slot.cache && tls_light_seed == seed) return tls_light_vm;
+    if (tls_rx.light_vm && tls_rx.light_cache == slot.cache && tls_rx.light_seed == seed) return tls_rx.light_vm;
     destroy_tls_light();
     randomx_flags vm_flags = g_flags ? g_flags : detect_flags();
-    tls_light_vm = randomx_create_vm(vm_flags, slot.cache, nullptr);
-    if (!tls_light_vm) tls_light_vm = randomx_create_vm(RANDOMX_FLAG_DEFAULT, slot.cache, nullptr);
-    if (!tls_light_vm) throw Error("RandomX VM creation failed");
-    tls_light_cache = slot.cache;
-    tls_light_seed = seed;
-    return tls_light_vm;
+    tls_rx.light_vm = create_vm_counted(vm_flags, slot.cache, nullptr);
+    if (!tls_rx.light_vm) tls_rx.light_vm = create_vm_counted(RANDOMX_FLAG_DEFAULT, slot.cache, nullptr);
+    if (!tls_rx.light_vm) throw Error("RandomX VM creation failed");
+    tls_rx.light_cache = slot.cache;
+    tls_rx.light_seed = seed;
+    return tls_rx.light_vm;
 }
 
 Hash light_hash(const Hash& seed, const uint8_t* data, size_t n) {
@@ -287,17 +317,17 @@ Hash randomx_mine_hash(const Hash& seed, const uint8_t* data, size_t n) {
     {
         std::lock_guard lock(g_mu);
         if (g_mode == RandomXMode::Fast && g_fast_ready.load() && g_dataset && g_dataset_seed == seed) {
-            if (!tls_fast_vm || tls_fast_dataset != g_dataset || tls_fast_seed != seed) {
+            if (!tls_rx.fast_vm || tls_rx.fast_dataset != g_dataset || tls_rx.fast_seed != seed) {
                 destroy_tls_fast();
                 randomx_flags vm_flags = (g_flags ? g_flags : detect_flags()) | RANDOMX_FLAG_FULL_MEM;
-                tls_fast_vm = randomx_create_vm(vm_flags, nullptr, g_dataset);
-                if (tls_fast_vm) {
-                    tls_fast_dataset = g_dataset;
-                    tls_fast_seed = seed;
+                tls_rx.fast_vm = create_vm_counted(vm_flags, nullptr, g_dataset);
+                if (tls_rx.fast_vm) {
+                    tls_rx.fast_dataset = g_dataset;
+                    tls_rx.fast_seed = seed;
                 }
             }
-            if (tls_fast_vm) {
-                vm = tls_fast_vm;
+            if (tls_rx.fast_vm) {
+                vm = tls_rx.fast_vm;
             } else {
                 vm = light_vm_locked(seed);
             }
@@ -408,5 +438,7 @@ void randomx_shutdown() {
     g_seed_set = false;
     g_current_seed = Hash{};
 }
+
+int randomx_live_vm_count() { return g_live_vms.load(std::memory_order_relaxed); }
 
 }  // namespace tachyoncoin

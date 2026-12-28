@@ -106,6 +106,10 @@ LOCAL = {
 }
 HOLDER_INDEX_VERSION = "1"
 DEX_MIN_LIQUIDITY = 1000  # kDexMinLiquidity in the node: LP shares locked forever at pool creation
+STATS_CACHE_TTL = 8.0
+STATS_STALE_TTL = 60.0
+DAG_EMISSION_SCALE = 600
+STATS_PATHS = ("/api/stats", "/api/stats/")
 # Wallet-facing aliases (gateway_ names) for the node's soft-receipt methods.
 ALIASES = {"gateway_txStatus": "tachyoncoin_getTxStatus", "gateway_pendingByAddress": "tachyoncoin_getPendingTransactions"}
 
@@ -1573,6 +1577,121 @@ def check_params(method: str, params) -> dict:
     return {}
 
 
+def _as_float(value, default=0.0) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def build_public_stats(rpc: str) -> dict:
+    """Tracker-friendly chain stats from the local node RPC."""
+    net = rpc_call(rpc, "tachyoncoin_getNetworkStats", timeout=5.0) or {}
+    supply = rpc_call(rpc, "tachyoncoin_getsupply", timeout=5.0) or {}
+    mining = rpc_call(rpc, "tachyoncoin_getmininginfo", timeout=5.0) or {}
+    height = int(mining.get("height", net.get("height", 0)) or 0)
+    dag_active = bool(mining.get("dag_active"))
+    reward = _as_float(supply.get("current_reward_tch"), 0.0)
+    if reward <= 0 and supply.get("current_reward") not in (None, ""):
+        reward = _as_float(supply.get("current_reward"), 0.0) / float(DECIMALS)
+    # getsupply reports the pre-DAG era subsidy (50 TCH). After BlockDAG activation
+    # each blue block pays that subsidy / 600 = 0.08333333 TCH.
+    if dag_active:
+        reward = reward / float(DAG_EMISSION_SCALE)
+    target_ms = mining.get("target_block_time_ms")
+    if target_ms in (None, ""):
+        target_block_time = 1.0 if dag_active else _as_float(mining.get("target_spacing_secs"), 600.0)
+    else:
+        target_block_time = _as_float(target_ms, 1000.0) / 1000.0
+    hashrate = net.get("est_hashrate_hps")
+    hashrate_f = _as_float(hashrate, 0.0) if hashrate is not None else 0.0
+    avg_block = net.get("avg_block_time_secs")
+    circulating = _as_float(supply.get("circulating_tch"), 0.0)
+    if circulating <= 0 and supply.get("circulating") not in (None, ""):
+        circulating = _as_float(supply.get("circulating"), 0.0) / float(DECIMALS)
+    max_supply = _as_float(supply.get("max_tch"), 0.0)
+    if max_supply <= 0 and supply.get("max") not in (None, ""):
+        max_supply = _as_float(supply.get("max"), 0.0) / float(DECIMALS)
+    algo = str(mining.get("pow_algorithm") or "randomx")
+    algorithm = "RandomX" if algo.lower() == "randomx" else algo
+    bits = mining.get("bits") or net.get("bits") or ""
+    if isinstance(bits, int):
+        bits = "%08x" % bits
+    bits = str(bits)
+    if bits and not bits.startswith("0x"):
+        bits = "0x" + bits
+    return {
+        "coin": "Tachyon Coin",
+        "ticker": "TCH",
+        "algorithm": algorithm,
+        "height": height,
+        "difficulty": _as_float(net.get("difficulty"), 0.0),
+        "bits": bits,
+        "network_hashrate": hashrate_f,
+        "hashrate": hashrate_f,
+        "avg_block_time": _as_float(avg_block, 0.0) if avg_block is not None else 0.0,
+        "target_block_time": target_block_time,
+        "circulating_supply": circulating,
+        "supply": circulating,
+        "max_supply": max_supply,
+        "block_reward": round(reward, 8),
+        "peers": int(net.get("peers", 0) or 0),
+        "timestamp": int(time.time()),
+    }
+
+
+class PublicStatsCache:
+    """In-memory /api/stats cache: 8 s fresh, stale up to 60 s on node errors."""
+
+    def __init__(self, rpc: str, ttl: float = STATS_CACHE_TTL, stale_ttl: float = STATS_STALE_TTL):
+        self.rpc = rpc
+        self.ttl = ttl
+        self.stale_ttl = stale_ttl
+        self.mu = threading.Lock()
+        self.payload = None
+        self.stored_at = 0.0
+        self.inflight = None
+
+    def get(self) -> dict:
+        now = time.time()
+        with self.mu:
+            if self.payload is not None and (now - self.stored_at) < self.ttl:
+                return copy.deepcopy(self.payload)
+            waiter = self.inflight
+            if waiter is None:
+                waiter = threading.Event()
+                self.inflight = waiter
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            waiter.wait(timeout=10.0)
+            with self.mu:
+                if self.payload is not None and (time.time() - self.stored_at) < self.stale_ttl:
+                    return copy.deepcopy(self.payload)
+            raise RpcError("node stats unavailable", -32000)
+        try:
+            fresh = build_public_stats(self.rpc)
+            with self.mu:
+                self.payload = fresh
+                self.stored_at = time.time()
+                self.inflight = None
+            waiter.set()
+            return copy.deepcopy(fresh)
+        except Exception:
+            with self.mu:
+                stale = None
+                if self.payload is not None and (time.time() - self.stored_at) <= self.stale_ttl:
+                    stale = copy.deepcopy(self.payload)
+                self.inflight = None
+            waiter.set()
+            if stale is not None:
+                return stale
+            raise
+
+
 class Gateway(ThreadingHTTPServer):
     allow_reuse_address = True
     # GB-61: larger accept backlog so bursts beyond the concurrency cap get a 503 instead of a TCP reset.
@@ -1596,6 +1715,7 @@ class Gateway(ThreadingHTTPServer):
         # M-5 global cap: sized as before (200 reads/s, burst 800) and independent of the per-IP rate.
         self.global_bucket = Bucket(200.0, 800.0)
         self.cache = ReadCache(cache_ttl, cache_max)
+        self.stats_cache = PublicStatsCache(rpc)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1672,13 +1792,45 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self):  # noqa: N802
+        path = self.path.split("?")[0]
         self.send_response(204)
-        self._cors()
+        if path in STATS_PATHS:
+            self._stats_headers()
+        else:
+            self._cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _stats_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, ngrok-skip-browser-warning")
+        self.send_header("Cache-Control", "public, max-age=5")
+
+    def _serve_stats(self):
+        try:
+            payload = self.server.stats_cache.get()
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self._stats_headers()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            body = json.dumps({"error": "node stats unavailable"}).encode()
+            self.send_response(503)
+            self._stats_headers()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     def do_GET(self):  # noqa: N802
-        if self.path.split("?")[0] in ("/", "/health"):
+        path = self.path.split("?")[0]
+        if path in STATS_PATHS:
+            self._serve_stats()
+        elif path in ("/", "/health"):
             self._json(self._info())
         else:
             self._json({"error": "not found"}, 404)

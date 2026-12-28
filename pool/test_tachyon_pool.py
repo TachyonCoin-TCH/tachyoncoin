@@ -194,6 +194,8 @@ def _args(db_path: str) -> argparse.Namespace:
         dry_run_payouts=True,
         static_dir="",
         site_assets_dir="",
+        max_connections_per_ip=32,
+        limit_loopback_connections=False,
     )
 
 
@@ -445,10 +447,20 @@ class ShareTargetClampTests(unittest.TestCase):
         self.assertAlmostEqual(share_diff, net_diff / 4.0, delta=net_diff / 40.0)
         self.assertGreater(int.from_bytes(share, "big"), int.from_bytes(net, "big"))
 
-    def test_vardiff_cannot_make_shares_harder_than_network(self):
+    def test_vardiff_can_make_shares_harder_than_network(self):
+        floor_target = bytes.fromhex("0fffff" + ("00" * 29))
+        net_diff = tachyon_pool.target_difficulty(floor_target)
+        share = tachyon_pool.share_target_from_network(floor_target, 4.0, 16.0, desired_diff=4096.0)
+        share_diff = tachyon_pool.target_difficulty(share)
+        self.assertGreater(share_diff, net_diff)
+        self.assertLess(int.from_bytes(share, "big"), int.from_bytes(floor_target, "big"))
+        # A hash that meets the harder share target also meets the network target.
+        self.assertLessEqual(int.from_bytes(share, "big"), int.from_bytes(floor_target, "big"))
+
+    def test_default_share_target_still_not_harder_than_network_without_vardiff(self):
         net = (1 << 240).to_bytes(32, "big")
-        share = tachyon_pool.share_target_from_network(net, 4.0, 16.0, desired_diff=10**12)
-        self.assertEqual(share, tachyon_pool.clamp_target(int.from_bytes(net, "big")))
+        share = tachyon_pool.share_target_from_network(net, 4.0, 16.0)
+        self.assertGreaterEqual(int.from_bytes(share, "big"), int.from_bytes(net, "big"))
 
 
 class StaleShareBacklogTests(PoolTestCase):
@@ -1359,6 +1371,76 @@ class MlDsaPayoutTests(PoolTestCase):
         self.assertEqual(rows[0]["status"], "sent")
         self.assertEqual(rows[0]["wallet_nonce"], 7)
         self.assertEqual(self.server._read_pool_wallet_address(), self.pq_addr)
+
+
+class PoolHardeningTests(PoolTestCase):
+    async def test_stats_cache_reuses_payload_within_ttl(self):
+        self.server.network_height = 12
+        first = self.server.cached_stats_payload()
+        self.server.network_height = 99
+        second = self.server.cached_stats_payload()
+        self.assertEqual(first["height"], 12)
+        self.assertEqual(second["height"], 12)
+        self.server._stats_cache_ts = 0
+        third = self.server.cached_stats_payload()
+        self.assertEqual(third["height"], 99)
+
+    async def test_share_writes_are_batched_until_flush(self):
+        now = int(time.time())
+        self.server.ledger.record_valid_share(now, MINER, "rig1", "00000001", 10, 16.0, False)
+        self.assertGreaterEqual(self.server.ledger.pending_share_count(), 1)
+        row = self.server.ledger.conn.execute("SELECT COUNT(*) AS c FROM shares").fetchone()
+        self.assertEqual(int(row["c"]), 0)
+        self.server.ledger.flush(force=True)
+        self.assertEqual(self.server.ledger.pending_share_count(), 0)
+        row = self.server.ledger.conn.execute("SELECT COUNT(*) AS c FROM shares").fetchone()
+        self.assertEqual(int(row["c"]), 1)
+        mode = self.server.ledger.conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(str(mode).lower(), "wal")
+
+    async def test_per_ip_connection_limit_rejects_excess_loopback_when_enabled(self):
+        self.server.args.max_connections_per_ip = 1
+        self.server.args.limit_loopback_connections = True
+        srv = await asyncio.start_server(
+            self.server.handle_stratum_client, "127.0.0.1", 0, limit=tachyon_pool.MAX_STRATUM_LINE
+        )
+        port = srv.sockets[0].getsockname()[1]
+        reader1, writer1 = await asyncio.open_connection("127.0.0.1", port)
+        await asyncio.sleep(0.05)
+        reader2, writer2 = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer2.write(b'{"id":1,"method":"mining.subscribe","params":[]}\n')
+            await writer2.drain()
+            with self.assertRaises((asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError)):
+                line = await asyncio.wait_for(reader2.readline(), timeout=0.4)
+                if not line:
+                    raise ConnectionError("closed")
+            writer1.write(b'{"id":1,"method":"mining.subscribe","params":[]}\n')
+            await writer1.drain()
+            line = await asyncio.wait_for(reader1.readline(), timeout=2.0)
+            self.assertTrue(line)
+        finally:
+            writer1.close()
+            writer2.close()
+            await writer1.wait_closed()
+            try:
+                await writer2.wait_closed()
+            except Exception:
+                pass
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_valid_share_above_network_diff_still_submits_block(self):
+        current = self._install_job("00000002", "tpl-new", 11, PARENT_A)
+        self.server.current_job = current
+        self.rpc.heads = {"block_hash": PARENT_A, "height": 10, "dag_active": True}
+        client = FakeClient()
+        client.share_diff = 4096.0
+        target = self.server._client_share_target(client, current)
+        self.assertLessEqual(int.from_bytes(target, "big"), int.from_bytes(current.network_target, "big"))
+        accepted = await self.server._submit_network_block(current, 9, client, int(time.time()))
+        self.assertTrue(accepted)
+        self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
 
 
 if __name__ == "__main__":

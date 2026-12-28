@@ -3774,6 +3774,9 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
         return out;
     };
     cfg.addnode = csv(get("root", "addnode"));
+    for (const auto& peer : csv(get("root", "peers"))) {
+        if (std::find(cfg.addnode.begin(), cfg.addnode.end(), peer) == cfg.addnode.end()) cfg.addnode.push_back(peer);
+    }
     cfg.connect_peers = csv(get("root", "connect"));
     cfg.dns_seeds = csv(get("root", "dnsseed"));
     cfg.seed_nodes = csv(get("root", "seednode"));

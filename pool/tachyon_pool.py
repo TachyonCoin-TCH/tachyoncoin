@@ -16,6 +16,7 @@ import signal
 import sqlite3
 import struct
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -104,6 +105,10 @@ JOB_HEARTBEAT_SEC = 300.0
 # work, and so seen_nonces cannot grow without limit across tip changes.
 MAX_LIVE_JOBS = 32
 MAX_STRATUM_CLIENTS = 512
+DEFAULT_MAX_CONN_PER_IP = 32
+STATS_CACHE_TTL_SEC = 5.0
+SHARE_FLUSH_SEC = 1.5
+SHARE_FLUSH_COUNT = 32
 MAX_STRATUM_LINE = 8192
 STRATUM_IDLE_SEC = 900.0
 MAX_HTTP_HEADER_LINES = 64
@@ -163,13 +168,19 @@ def share_target_from_network(
     min_share_diff: float = DEFAULT_MIN_SHARE_DIFF,
     desired_diff: Optional[float] = None,
 ) -> bytes:
-    """Return a share target that is never harder than the network target.
+    """Return a share target for Stratum vardiff.
 
     `share_diff_mult` is the easiest allowed share difficulty relative to the
     network (default 4 => shares are 4x easier than blocks). `min_share_diff`
-    raises that floor when the network is easy, and is itself capped by the
-    network difficulty so miners still submit every block candidate.
-    `desired_diff` is an optional per-client vardiff target.
+    raises that floor when the network is easy. Per-worker `desired_diff` may
+    rise above the live network difficulty so a fast rig is not stuck at the
+    16-hash floor and flooded with `"submit rate exceeded"`.
+
+    Higher difficulty means a smaller target. Every accepted share is still
+    checked against the network block target, and the official pool miner
+    submits any hash that meets either the share target or the network target,
+    so raising vardiff above network difficulty cannot hide a solved block.
+    Share credit uses the share difficulty weight.
     """
     net_int = int.from_bytes(network_target, "big")
     if net_int < 1:
@@ -177,14 +188,22 @@ def share_target_from_network(
     net_diff = float(1 << 256) / float(net_int + 1)
     mult = float(share_diff_mult) if share_diff_mult and share_diff_mult > 0 else 1.0
     easiest_diff = net_diff / mult
-    hardest_diff = net_diff
     diff = easiest_diff
     if min_share_diff and min_share_diff > 0:
         diff = max(diff, float(min_share_diff))
+    want_harder_than_network = bool(desired_diff and float(desired_diff) > net_diff)
     if desired_diff and desired_diff > 0:
-        diff = float(desired_diff)
-    diff = min(max(diff, easiest_diff), hardest_diff)
-    if diff >= hardest_diff * 0.999:
+        diff = max(float(desired_diff), easiest_diff)
+        if min_share_diff and min_share_diff > 0:
+            diff = max(diff, float(min_share_diff))
+    else:
+        # Without a per-worker vardiff request, keep shares no harder than the
+        # network so a default client still submits every block candidate.
+        diff = min(diff, net_diff)
+        diff = max(diff, easiest_diff)
+    if want_harder_than_network:
+        return clamp_target(int.from_bytes(difficulty_to_target(diff), "big"))
+    if diff >= net_diff * 0.999:
         return clamp_target(net_int)
     share_int = int.from_bytes(difficulty_to_target(diff), "big")
     if share_int < net_int:
@@ -328,7 +347,62 @@ class PoolLedger:
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA busy_timeout=5000;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
+        self._lock = threading.Lock()
+        self._pending_valid: List[tuple] = []
+        self._pending_invalid: List[tuple] = []
+        self._last_flush = time.time()
         self._init_schema()
+
+    def pending_share_count(self) -> int:
+        with self._lock:
+            return len(self._pending_valid) + len(self._pending_invalid)
+
+    def flush(self, force: bool = False) -> None:
+        with self._lock:
+            pending = len(self._pending_valid) + len(self._pending_invalid)
+            if pending == 0:
+                return
+            if not force and pending < SHARE_FLUSH_COUNT and (time.time() - self._last_flush) < SHARE_FLUSH_SEC:
+                return
+            valid = self._pending_valid
+            invalid = self._pending_invalid
+            self._pending_valid = []
+            self._pending_invalid = []
+            self._last_flush = time.time()
+            for ts, address, worker, job_id, height, weight, is_block in valid:
+                self.conn.execute(
+                    """
+                    INSERT INTO miners(address, first_seen, last_seen, valid_shares, invalid_shares)
+                    VALUES(?, ?, ?, 1, 0)
+                    ON CONFLICT(address) DO UPDATE SET
+                        last_seen=excluded.last_seen,
+                        valid_shares=miners.valid_shares + 1
+                    """,
+                    (address, ts, ts),
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO balances(address, pending_base, paid_base) VALUES(?, 0, 0)",
+                    (address,),
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO shares(ts, address, worker, job_id, height, weight, is_block)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts, address, worker, job_id, height, weight, 1 if is_block else 0),
+                )
+            for ts, address in invalid:
+                self.conn.execute(
+                    """
+                    INSERT INTO miners(address, first_seen, last_seen, valid_shares, invalid_shares)
+                    VALUES(?, ?, ?, 0, 1)
+                    ON CONFLICT(address) DO UPDATE SET
+                        last_seen=excluded.last_seen,
+                        invalid_shares=miners.invalid_shares + 1
+                    """,
+                    (address, ts, ts),
+                )
+            self.conn.commit()
 
     def _init_schema(self):
         self.conn.executescript(
@@ -418,43 +492,21 @@ class PoolLedger:
     def record_valid_share(
         self, ts: int, address: str, worker: str, job_id: str, height: int, weight: float, is_block: bool
     ):
-        self.conn.execute(
-            """
-            INSERT INTO miners(address, first_seen, last_seen, valid_shares, invalid_shares)
-            VALUES(?, ?, ?, 1, 0)
-            ON CONFLICT(address) DO UPDATE SET
-                last_seen=excluded.last_seen,
-                valid_shares=miners.valid_shares + 1
-            """,
-            (address, ts, ts),
-        )
-        self.conn.execute(
-            "INSERT OR IGNORE INTO balances(address, pending_base, paid_base) VALUES(?, 0, 0)",
-            (address,),
-        )
-        self.conn.execute(
-            """
-            INSERT INTO shares(ts, address, worker, job_id, height, weight, is_block)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            """,
-            (ts, address, worker, job_id, height, weight, 1 if is_block else 0),
-        )
-        self.conn.commit()
+        with self._lock:
+            self._pending_valid.append((ts, address, worker, job_id, height, weight, is_block))
+            pending = len(self._pending_valid) + len(self._pending_invalid)
+        if pending >= SHARE_FLUSH_COUNT:
+            self.flush(force=True)
 
     def record_invalid_share(self, ts: int, address: str):
-        self.conn.execute(
-            """
-            INSERT INTO miners(address, first_seen, last_seen, valid_shares, invalid_shares)
-            VALUES(?, ?, ?, 0, 1)
-            ON CONFLICT(address) DO UPDATE SET
-                last_seen=excluded.last_seen,
-                invalid_shares=miners.invalid_shares + 1
-            """,
-            (address, ts, ts),
-        )
-        self.conn.commit()
+        with self._lock:
+            self._pending_invalid.append((ts, address))
+            pending = len(self._pending_valid) + len(self._pending_invalid)
+        if pending >= SHARE_FLUSH_COUNT:
+            self.flush(force=True)
 
     def record_block(self, height: int, block_hash: str, reward_base: int, finder: str, worker: str, ts: int):
+        self.flush(force=True)
         self.conn.execute(
             """
             INSERT OR IGNORE INTO blocks(height, block_hash, reward_base, finder, worker, status, created_ts)
@@ -465,9 +517,11 @@ class PoolLedger:
         self.conn.commit()
 
     def pending_blocks(self) -> List[sqlite3.Row]:
+        self.flush(force=True)
         return list(self.conn.execute("SELECT * FROM blocks WHERE status='pending' ORDER BY height ASC"))
 
     def credit_block_pplns(self, block_id: int, block_created_ts: int, reward_base: int, fee_pct: float, pplns_window: int, now_ts: int):
+        self.flush(force=True)
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -679,6 +733,7 @@ class PoolLedger:
         self.conn.commit()
 
     def estimate_hashrate(self, window_sec: int = 300, address: Optional[str] = None) -> float:
+        self.flush(force=True)
         now = int(time.time())
         since = now - window_sec
         if address:
@@ -743,6 +798,7 @@ class PoolLedger:
         ]
 
     def miner_stats(self, address: str) -> dict:
+        self.flush(force=True)
         m = self.conn.execute("SELECT * FROM miners WHERE address = ?", (address,)).fetchone()
         b = self.conn.execute("SELECT * FROM balances WHERE address = ?", (address,)).fetchone()
         since = int(time.time()) - 600
@@ -771,6 +827,7 @@ class PoolLedger:
         }
 
     def block_counts(self) -> dict:
+        self.flush(force=True)
         rows = self.conn.execute("SELECT status, COUNT(*) AS c FROM blocks GROUP BY status").fetchall()
         out = {"pending": 0, "confirmed": 0, "merged": 0, "orphaned": 0, "total": 0}
         for r in rows:
@@ -779,6 +836,7 @@ class PoolLedger:
         return out
 
     def last_block(self) -> Optional[dict]:
+        self.flush(force=True)
         row = self.conn.execute(
             "SELECT height, block_hash, created_ts, status FROM blocks ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -792,6 +850,7 @@ class PoolLedger:
         }
 
     def prune_old_shares(self, now_ts: int, keep_sec: int = SHARE_PRUNE_SEC, keep_recent: int = 5000):
+        self.flush(force=True)
         cutoff = int(now_ts) - int(keep_sec)
         self.conn.execute(
             """
@@ -868,6 +927,10 @@ class TachyonPoolServer:
         self.stop_event = asyncio.Event()
         self._template_lock = asyncio.Lock()
         self._refresh_seq = 0
+        self._stats_cache: Optional[dict] = None
+        self._stats_cache_ts = 0.0
+        self._stats_lock = threading.Lock()
+        self._ip_conns: Dict[str, int] = {}
 
     def _build_job_from_template(self, tpl: dict) -> ActiveJob:
         self.job_seq += 1
@@ -1088,11 +1151,57 @@ class TachyonPoolServer:
         for c in dead:
             self.clients.discard(c)
 
+    def _peer_ip(self, peer_info) -> str:
+        if not peer_info:
+            return "unknown"
+        ip = str(peer_info[0])
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        return ip
+
+    def _ip_is_loopback(self, ip: str) -> bool:
+        return ip in ("127.0.0.1", "::1", "localhost") or ip.startswith("127.")
+
+    def _admit_stratum_ip(self, ip: str) -> bool:
+        cap = int(getattr(self.args, "max_connections_per_ip", DEFAULT_MAX_CONN_PER_IP) or 0)
+        if cap <= 0:
+            return True
+        limit_loopback = bool(getattr(self.args, "limit_loopback_connections", False))
+        if self._ip_is_loopback(ip) and not limit_loopback:
+            return True
+        current = self._ip_conns.get(ip, 0)
+        if current >= cap:
+            return False
+        self._ip_conns[ip] = current + 1
+        return True
+
+    def _release_stratum_ip(self, ip: str) -> None:
+        cap = int(getattr(self.args, "max_connections_per_ip", DEFAULT_MAX_CONN_PER_IP) or 0)
+        limit_loopback = bool(getattr(self.args, "limit_loopback_connections", False))
+        if cap <= 0:
+            return
+        if self._ip_is_loopback(ip) and not limit_loopback:
+            return
+        current = self._ip_conns.get(ip, 0) - 1
+        if current <= 0:
+            self._ip_conns.pop(ip, None)
+        else:
+            self._ip_conns[ip] = current
+
     async def handle_stratum_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer_info = writer.get_extra_info("peername")
         peer = f"{peer_info[0]}:{peer_info[1]}" if peer_info else "unknown"
+        peer_ip = self._peer_ip(peer_info)
         if len(self.clients) >= MAX_STRATUM_CLIENTS:
             LOG.warning("Rejecting stratum client %s: connection limit reached", peer)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+        if not self._admit_stratum_ip(peer_ip):
+            LOG.warning("Rejecting stratum client %s: per-IP connection limit reached", peer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -1249,6 +1358,7 @@ class TachyonPoolServer:
             LOG.debug("Stratum client %s closed: %s", peer, exc)
         finally:
             self.clients.discard(client)
+            self._release_stratum_ip(peer_ip)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -1355,6 +1465,7 @@ class TachyonPoolServer:
         min_payout_base = parse_tch(self.args.min_payout)
         while not self.stop_event.is_set():
             try:
+                self.ledger.flush(force=True)
                 await self._run_confirmations_and_payouts(min_payout_base)
             except Exception as exc:
                 LOG.warning("payout_loop error: %s", exc)
@@ -1812,6 +1923,16 @@ class TachyonPoolServer:
             )
         return True
 
+    def cached_stats_payload(self) -> dict:
+        now = time.time()
+        with self._stats_lock:
+            if self._stats_cache is not None and (now - self._stats_cache_ts) < STATS_CACHE_TTL_SEC:
+                return dict(self._stats_cache)
+            payload = self.stats_payload()
+            self._stats_cache = payload
+            self._stats_cache_ts = time.time()
+            return dict(payload)
+
     def stats_payload(self) -> dict:
         now = time.time()
         live_clients = [
@@ -1894,7 +2015,7 @@ class TachyonPoolServer:
                 return
 
             if path == "/api/pool/stats":
-                body = json.dumps(self.stats_payload()).encode("utf-8")
+                body = json.dumps(self.cached_stats_payload()).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
             elif path == "/api/pool/blocks":
                 body = json.dumps({"blocks": self.ledger.recent_blocks(50)}).encode("utf-8")
@@ -1998,14 +2119,28 @@ class TachyonPoolServer:
         await self.refresh_template(force_broadcast=False)
         poll_task = asyncio.create_task(self.template_poll_loop())
         payout_task = asyncio.create_task(self.payout_loop())
+        flush_task = asyncio.create_task(self.share_flush_loop())
 
         await self.stop_event.wait()
         poll_task.cancel()
         payout_task.cancel()
+        flush_task.cancel()
+        self.ledger.flush(force=True)
         stratum_srv.close()
         http_srv.close()
         await stratum_srv.wait_closed()
         await http_srv.wait_closed()
+
+    async def share_flush_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                self.ledger.flush(force=False)
+            except Exception as exc:
+                LOG.warning("share flush failed: %s", exc)
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=SHARE_FLUSH_SEC)
+            except asyncio.TimeoutError:
+                pass
 
 
 def parse_args() -> argparse.Namespace:
@@ -2027,7 +2162,7 @@ def parse_args() -> argparse.Namespace:
         "--min-share-diff",
         type=float,
         default=DEFAULT_MIN_SHARE_DIFF,
-        help="Minimum share difficulty, capped by the live network difficulty",
+        help="Minimum share difficulty. Default vardiff may rise above the live network difficulty.",
     )
     p.add_argument("--fee-pct", type=float, default=1.0)
     p.add_argument("--min-payout", type=float, default=1.0)
@@ -2044,6 +2179,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dry-run-payouts", action="store_true")
     p.add_argument("--static-dir", default="", help="Optional dashboard static dir to serve on API port")
     p.add_argument("--site-assets-dir", default="", help="Optional tachyon-coin.com assets dir for local preview")
+    p.add_argument(
+        "--max-connections-per-ip",
+        type=int,
+        default=DEFAULT_MAX_CONN_PER_IP,
+        help="Maximum concurrent Stratum connections from one IP (0 disables; default 32)",
+    )
+    p.add_argument(
+        "--limit-loopback-connections",
+        action="store_true",
+        help="Apply --max-connections-per-ip to loopback clients (off by default)",
+    )
     return p.parse_args()
 
 

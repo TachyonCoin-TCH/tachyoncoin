@@ -246,7 +246,11 @@ int main(int argc, char** argv) {
                                           : tachyoncoin::sha256d(hdr.data(), hdr.size());
                 hashes_total.fetch_add(1, std::memory_order_relaxed);
 
-                if (tachyoncoin::hash_meets_target(h, job.share_target)) {
+                // Submit share-target hits and any hash that already meets the network
+                // block target. Per-worker vardiff may sit above network difficulty, so a
+                // network-valid nonce must still be submitted even if it misses share_target.
+                if (tachyoncoin::hash_meets_target(h, job.share_target) ||
+                    tachyoncoin::hash_meets_target(h, job.network_target)) {
                     submit_share(job.job_id, nonce);
                     if (max_shares > 0 && shares_submitted.load() >= max_shares) {
                         // Brief wait for response before stopping

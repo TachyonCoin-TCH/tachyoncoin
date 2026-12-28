@@ -179,6 +179,15 @@ struct BatchPolicy {
 bool should_seal(uint64_t blocks, uint64_t txs, uint64_t elapsed_ms, const BatchPolicy& policy);
 
 void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
+// Same structural checks as static_check, without signature verification.
+// Mempool admission runs this before the expensive signature and STARK proof checks.
+void static_check_cheap(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation, bool pq_active = true, bool defi_active = true, bool stark_active = true);
+// TCH / xSAT the sender must cover if this transaction is applied. Used only by mempool admission.
+uint64_t tx_tch_debit(const Transaction& tx);
+uint64_t tx_xsat_debit(const Transaction& tx);
+// Fully verify a v5 STARK proof (and reject a malformed stark payload). Admission only;
+// block execution still verifies proofs in apply. Does not change consensus validity.
+void admission_verify_stark_proof(const Transaction& tx);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <pthread.h>
 #include <queue>
 #include <set>
@@ -1519,19 +1520,27 @@ void apply_stark_inplace(State& state, const Transaction& tx, uint64_t block_hei
     }
 }
 
-void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
-                  bool pq_active, bool defi_active, bool stark_active) {
+namespace {
+
+void static_check_header(const Transaction& tx, const std::string& chain_id, bool pq_active, bool defi_active,
+                         bool stark_active) {
     if (tx.chain_id != chain_id) throw Error("wrong chain");
     if (!pq_active && tx.is_pq()) throw Error("post-quantum transactions are not active yet");
     if (!defi_active && tx.is_defi()) throw Error("native covenants, tokens, and DEX are not active yet");
     if (!stark_active && tx.is_stark()) throw Error("phase 3 stark transactions are not active yet");
     if (is_system_key(tx.sender) || is_system_key(tx.receiver)) throw Error("system key is not an account");
+}
+
+void static_check_signature(const Transaction& tx) {
     try {
         tx.verify_signature();
     } catch (const Error& e) {
         if (std::string(e.what()) == "bad signature") throw Error("bad signature");
         throw;
     }
+}
+
+void static_check_locks_and_kind(const Transaction& tx, uint64_t min_fee, const Pubkey& federation) {
     if (tx.locks.empty() || tx.locks.size() > 8) throw Error("lock set size");
     for (size_t i = 1; i < tx.locks.size(); ++i) {
         if (tx.locks[i - 1] >= tx.locks[i]) throw Error("locks must be strictly sorted");
@@ -1563,6 +1572,223 @@ void static_check(const Transaction& tx, const std::string& chain_id, uint64_t m
         if (tx.stark_data.size() > kMaxStarkDataBytes) throw Error("stark payload too large");
     } else {
         throw Error("unknown tx kind");
+    }
+}
+
+uint64_t add_debit(uint64_t a, uint64_t b) {
+    if (a > UINT64_MAX - b) throw Error("balance overflow");
+    return a + b;
+}
+
+std::vector<uint8_t> read_stark_proof_bytes(Reader& r) {
+    uint32_t n = r.u32();
+    if (n > kMaxStarkProofBytes) throw Error("stark proof too large");
+    return r.bytes(n);
+}
+
+void verify_stark_or_throw(AirKind air, const std::vector<uint64_t>& pub, const std::vector<uint8_t>& proof) {
+    std::string err;
+    if (!stark_verify(air, pub, proof, &err)) throw Error(err.empty() ? "stark proof rejected" : err);
+}
+
+}  // namespace
+
+void static_check(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
+                  bool pq_active, bool defi_active, bool stark_active) {
+    // Consensus order is unchanged: signature still runs before lock-set and fee checks.
+    static_check_header(tx, chain_id, pq_active, defi_active, stark_active);
+    static_check_signature(tx);
+    static_check_locks_and_kind(tx, min_fee, federation);
+}
+
+void static_check_cheap(const Transaction& tx, const std::string& chain_id, uint64_t min_fee, const Pubkey& federation,
+                        bool pq_active, bool defi_active, bool stark_active) {
+    static_check_header(tx, chain_id, pq_active, defi_active, stark_active);
+    static_check_locks_and_kind(tx, min_fee, federation);
+}
+
+uint64_t tx_xsat_debit(const Transaction& tx) {
+    if (tx.kind == TxKind::Transfer && tx.asset == kAssetXsat) return tx.amount;
+    if (tx.kind == TxKind::Withdraw) return tx.amount;
+    return 0;
+}
+
+uint64_t tx_tch_debit(const Transaction& tx) {
+    if (tx.kind == TxKind::Deposit) return 0;
+    if (tx.kind == TxKind::Transfer) {
+        if (tx.asset == kAssetXsat || tx.sender == tx.receiver) return tx.fee;
+        return add_debit(tx.amount, tx.fee);
+    }
+    if (tx.kind == TxKind::Withdraw) return tx.fee;
+    if (tx.kind == TxKind::Defi) {
+        Reader r(tx.defi_data);
+        uint64_t extra = 0;
+        switch (tx.defi_op) {
+            case DefiOp::CovInheritCreate: {
+                r.arr32();
+                extra = r.u64();
+                r.u64();
+                break;
+            }
+            case DefiOp::CovInheritPing: {
+                r.arr20();
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::CovClawbackCreate: {
+                r.arr32();
+                extra = r.u64();
+                r.u64();
+                break;
+            }
+            case DefiOp::CovMultisigCreate: {
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::CovMultisigDeposit: {
+                r.arr20();
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::CovHtlcCreate: {
+                r.arr32();
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::TokenCreate:
+                extra = kTokenCreateBurnBase;
+                break;
+            case DefiOp::DexCreatePool: {
+                r.arr20();
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::DexAddLiquidity: {
+                r.arr20();
+                extra = r.u64();
+                break;
+            }
+            case DefiOp::DexSwap: {
+                r.arr20();
+                uint8_t dir = r.u8();
+                uint64_t amt_in = r.u64();
+                if (dir == 0) extra = amt_in;
+                break;
+            }
+            default:
+                extra = 0;
+                break;
+        }
+        return add_debit(extra, tx.fee);
+    }
+    if (tx.kind == TxKind::Stark) {
+        Reader r(tx.stark_data);
+        uint64_t extra = 0;
+        if (tx.stark_op == StarkOp::RollupDeposit) {
+            r.arr20();
+            extra = r.u64();
+        } else if (tx.stark_op == StarkOp::Shield) {
+            extra = r.u64();
+        }
+        return add_debit(extra, tx.fee);
+    }
+    return tx.fee;
+}
+
+void admission_verify_stark_proof(const Transaction& tx) {
+    if (!tx.is_stark()) return;
+    Reader r(tx.stark_data);
+    switch (tx.stark_op) {
+        case StarkOp::RollupRegister: {
+            r.arr32();
+            r.u64();
+            if (!r.done()) throw Error("trailing register bytes");
+            break;
+        }
+        case StarkOp::RollupBatch: {
+            r.arr20();
+            Hash old_root = r.arr32();
+            Hash new_root = r.arr32();
+            Hash da = r.arr32();
+            uint64_t tx_count = r.u64();
+            auto proof = read_stark_proof_bytes(r);
+            if (!r.done()) throw Error("trailing batch bytes");
+            auto pub = rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root), hash_to_field(da),
+                                                  tx_count);
+            verify_stark_or_throw(AirKind::RollupBatch, pub, proof);
+            break;
+        }
+        case StarkOp::RollupDeposit: {
+            r.arr20();
+            uint64_t amount = r.u64();
+            if (!r.done()) throw Error("trailing deposit bytes");
+            if (amount == 0) throw Error("deposit amount is zero");
+            break;
+        }
+        case StarkOp::RollupWithdraw: {
+            r.arr20();
+            uint64_t amount = r.u64();
+            uint64_t nullifier = r.u64();
+            auto proof = read_stark_proof_bytes(r);
+            if (!r.done()) throw Error("trailing withdraw bytes");
+            if (amount == 0) throw Error("withdraw amount is zero");
+            if (nullifier >= kGoldilocksModulus) throw Error("non-canonical rollup withdrawal nullifier");
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            if (parsed.air != AirKind::RollupWithdraw) throw Error("stark proof rejected");
+            if (parsed.public_inputs.size() != 5) throw Error("stark proof rejected");
+            if (parsed.public_inputs[1] != hash_to_field(tx.receiver)) throw Error("stark proof rejected");
+            if (parsed.public_inputs[2] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
+            if (parsed.public_inputs[4] != nullifier) throw Error("stark proof rejected");
+            verify_stark_or_throw(AirKind::RollupWithdraw, parsed.public_inputs, proof);
+            break;
+        }
+        case StarkOp::Shield: {
+            uint64_t amount = r.u64();
+            uint64_t owner_hash = r.u64();
+            uint64_t blinding = r.u64();
+            std::optional<uint64_t> expected_commitment;
+            if (!r.done()) expected_commitment = r.u64();
+            if (!r.done()) throw Error("trailing shield bytes");
+            if (amount == 0) throw Error("shield amount is zero");
+            if (amount > ((1ULL << 60) - 1)) throw Error("shield amount exceeds 60-bit range");
+            if (owner_hash >= kGoldilocksModulus || blinding >= kGoldilocksModulus)
+                throw Error("non-canonical shield note preimage");
+            if (expected_commitment && *expected_commitment != note_commitment(owner_hash, amount, blinding))
+                throw Error("shield commitment does not match deposited amount");
+            break;
+        }
+        case StarkOp::ShieldedTransfer: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t c0 = r.u64();
+            uint64_t c1 = r.u64();
+            auto proof = read_stark_proof_bytes(r);
+            if (!r.done()) throw Error("trailing transfer bytes");
+            uint64_t domain = shielded_domain_tag(tx.chain_id, false);
+            auto pub = shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
+            verify_stark_or_throw(AirKind::ShieldedSpend, pub, proof);
+            break;
+        }
+        case StarkOp::Unshield: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t amount = r.u64();
+            auto proof = read_stark_proof_bytes(r);
+            if (!r.done()) throw Error("trailing unshield bytes");
+            if (amount == 0) throw Error("unshield amount is zero");
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            if (parsed.public_inputs.size() != 8) throw Error("unshield proof public inputs");
+            if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul) throw Error("unshield public input mismatch");
+            if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
+                throw Error("unshield amount mismatch");
+            if (parsed.public_inputs[6] != hash_to_field(tx.receiver)) throw Error("unshield receiver binding mismatch");
+            if (parsed.public_inputs[7] != shielded_domain_tag(tx.chain_id, true))
+                throw Error("unshield domain tag mismatch");
+            verify_stark_or_throw(AirKind::ShieldedSpend, parsed.public_inputs, proof);
+            break;
+        }
+        default:
+            throw Error("unknown stark op");
     }
 }
 

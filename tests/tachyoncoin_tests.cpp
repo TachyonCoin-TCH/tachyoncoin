@@ -1113,7 +1113,9 @@ TEST(Net, GetTxTimesOutAndRetriesFromAnotherPeer) {
     auto seq = Keypair::generate(); auto prover = Keypair::generate(); auto bob = Keypair::generate();
     auto dx = std::filesystem::temp_directory_path() / "tch-retry-x";
     auto dy = std::filesystem::temp_directory_path() / "tch-retry-y";
-    auto X = start(net_node(seq, prover, dx, false));
+    auto X = start(net_node(seq, prover, dx, true));
+    // Mainnet genesis pays no coinbase, so mine until seq can fund the transfer.
+    for (int h = 1; h <= 4; ++h) X.testing_force_mine(kMainnetGenesisTimeMs + h * 600000);
     auto tx = pay(seq, bob, 1000, 0);
     // A fake v2 peer announces the tx but never answers gettx.
     auto bound = X.p2p_bound();
@@ -1156,6 +1158,7 @@ TEST(Net, GetTxTimesOutAndRetriesFromAnotherPeer) {
     auto ycfg = net_node(seq, prover, dy, false);
     ycfg.seed_nodes = {X.p2p_bound()};
     auto Y = start(ycfg);
+    ASSERT_TRUE(wait_for_cond([&] { return Y.head().height == X.head().height; }, 5000)) << Y.head().height;
     Y.admit(tx);
     EXPECT_EQ(tx_status(X, h)["state"], "unknown");
     EXPECT_TRUE(wait_for_cond([&] { return tx_status(X, h)["state"] == "mempool"; }, 20000)) << tx_status(X, h).dump();
@@ -7733,5 +7736,304 @@ TEST(SoloMining, DagGeneratePaysTchq1Address) {
     EXPECT_EQ(tpl["miner"].get<std::string>(), kExample);
 
     leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+std::vector<uint8_t> rollup_batch_payload(const Id20& id, const Hash& old_root, const Hash& new_root, const Hash& da,
+                                          uint64_t tx_count, const std::vector<uint8_t>& proof) {
+    std::vector<uint8_t> batch;
+    batch.insert(batch.end(), id.begin(), id.end());
+    batch.insert(batch.end(), old_root.begin(), old_root.end());
+    batch.insert(batch.end(), new_root.begin(), new_root.end());
+    batch.insert(batch.end(), da.begin(), da.end());
+    put_u64_le(batch, tx_count);
+    put_u32_le(batch, static_cast<uint32_t>(proof.size()));
+    batch.insert(batch.end(), proof.begin(), proof.end());
+    return batch;
+}
+
+Handle start_admission_leader(const Keypair& seq, const Keypair& prover, const std::filesystem::path& dir,
+                              uint64_t stark_activation_height) {
+    std::filesystem::remove_all(dir);
+    auto cfg = fork_leader(seq, prover, dir.string(), 6048);
+    cfg.network = NetworkKind::Regtest;
+    cfg.consensus.pq_activation_height = 1;
+    cfg.consensus.defi_activation_height = 1;
+    cfg.consensus.stark_activation_height = stark_activation_height;
+    auto h = start(cfg);
+    l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    return h;
+}
+}  // namespace
+
+TEST(SecurityAdmission, StarkProofSwapRejectedByMempoolAndState) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-stark-swap";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+
+    Id20 id{};
+    id.fill(0x11);
+    Hash old_root = root_from_acc(11);
+    Hash da_a = root_from_acc(77);
+    Hash da_b = root_from_acc(88);
+
+    RollupBatchWitness wa;
+    wa.old_acc = hash_to_field(old_root);
+    wa.da_mix = 77;
+    wa.steps.assign(31, 3);
+    auto proof_a = stark_prove_rollup_batch(wa, 3);
+    Hash new_a = root_from_acc(proof_a.public_inputs[1]);
+
+    RollupBatchWitness wb;
+    wb.old_acc = hash_to_field(old_root);
+    wb.da_mix = 88;
+    wb.steps.assign(31, 5);
+    auto proof_b = stark_prove_rollup_batch(wb, 4);
+    Hash new_b = root_from_acc(proof_b.public_inputs[1]);
+    ASSERT_NE(proof_a.bytes, proof_b.bytes);
+
+    auto payload_a = rollup_batch_payload(id, old_root, new_a, da_a, 3, proof_a.bytes);
+    auto payload_b = rollup_batch_payload(id, old_root, new_b, da_b, 4, proof_b.bytes);
+    auto tx_a = Transaction::stark_tx(seq.public_key, StarkOp::RollupBatch, payload_a, fee, nonce, cid);
+    tx_a.sign(seq);
+    auto tx_b = Transaction::stark_tx(seq.public_key, StarkOp::RollupBatch, payload_b, fee, nonce + 1, cid);
+    tx_b.sign(seq);
+    EXPECT_NO_THROW(tx_a.verify_signature());
+    EXPECT_NO_THROW(tx_b.verify_signature());
+    EXPECT_NO_THROW(static_check(tx_a, cid, fee, seq.public_key, true, true, true));
+    EXPECT_NO_THROW(static_check(tx_b, cid, fee, seq.public_key, true, true, true));
+    EXPECT_NO_THROW(admission_verify_stark_proof(tx_a));
+    EXPECT_NO_THROW(admission_verify_stark_proof(tx_b));
+
+    auto swapped = tx_b;
+    swapped.stark_data = rollup_batch_payload(id, old_root, new_b, da_b, 4, proof_a.bytes);
+    swapped.signature = tx_b.signature;
+    swapped.sig_scheme = tx_b.sig_scheme;
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(swapped.to_bytes().data()), 10), "TACH.tx.v5");
+    EXPECT_THROW(swapped.verify_signature(), Error);
+    EXPECT_THROW(static_check(swapped, cid, fee, seq.public_key, true, true, true), Error);
+    EXPECT_THROW(h.admit(swapped), Error);
+
+    State funded = State::apply_genesis({{seq.public_key, 50 * kDecimals}});
+    EXPECT_THROW(execute(funded, {swapped}, cid, fee, seq.public_key, true, true, 10, true), Error);
+    EXPECT_THROW(execute_sequential(funded, {swapped}, cid, fee, seq.public_key, true, true, 10, true), Error);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, CrossNetworkReplayRejected) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-admit-chain-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-admit-chain-b";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto a = start_admission_leader(seq, prover, dir_a, 1);
+    std::filesystem::remove_all(dir_b);
+    auto cfg_b = fork_leader(seq, prover, dir_b.string(), 6048);
+    cfg_b.network = NetworkKind::Regtest;
+    cfg_b.chain_id = "tachyoncoin-other";
+    auto b = start(cfg_b);
+    l2_call(b.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+
+    const uint64_t fee = std::max<uint64_t>(a.min_fee(), 1);
+    auto tx = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, a.account(seq.public_key).nonce,
+                                    a.head().chain_id);
+    tx.sign(seq);
+    EXPECT_NO_THROW(a.admit(tx));
+    EXPECT_THROW(b.admit(tx), Error);
+    EXPECT_THROW(static_check(tx, b.head().chain_id, fee, seq.public_key), Error);
+
+    auto mutated = tx;
+    mutated.chain_id = b.head().chain_id;
+    mutated.signature = tx.signature;
+    EXPECT_THROW(mutated.verify_signature(), Error);
+    EXPECT_THROW(b.admit(mutated), Error);
+
+    State funded = State::apply_genesis({{seq.public_key, 50 * kDecimals}});
+    EXPECT_THROW(execute(funded, {tx}, b.head().chain_id, fee, seq.public_key), Error);
+
+    a.stop();
+    b.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
+TEST(SecurityAdmission, CrossVersionSignatureMoveRejected) {
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto pq = PqKeypair::generate();
+    const std::string cid = "tachyoncoin";
+
+    auto v2 = Transaction::transfer(alice.public_key, bob.public_key, 50, 1, 0, cid);
+    v2.sign(alice);
+    EXPECT_NO_THROW(v2.verify_signature());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(v2.to_bytes().data()), 10), "TACH.tx.v2");
+
+    auto v3 = Transaction::transfer(pq.account_id, bob.public_key, 50, 1, 0, cid);
+    v3.sign_pq(pq);
+    EXPECT_NO_THROW(v3.verify_signature());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(v3.to_bytes().data()), 10), "TACH.tx.v3");
+
+    auto v4 = Transaction::token_create(alice.public_key, "Swap", "SWAP", 8, 1000, 1000, false, 1, 0, cid);
+    v4.sign(alice);
+    EXPECT_NO_THROW(v4.verify_signature());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(v4.to_bytes().data()), 10), "TACH.tx.v4");
+
+    std::vector<uint8_t> shield;
+    put_u64_le(shield, 10);
+    put_u64_le(shield, owner_from_sk(7));
+    put_u64_le(shield, 9);
+    auto v5 = Transaction::stark_tx(alice.public_key, StarkOp::Shield, shield, 1, 0, cid);
+    v5.sign(alice);
+    EXPECT_NO_THROW(v5.verify_signature());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(v5.to_bytes().data()), 10), "TACH.tx.v5");
+
+    auto v4_from_v2 = v4;
+    v4_from_v2.signature = v2.signature;
+    v4_from_v2.sig_scheme = SigScheme::Ed25519;
+    EXPECT_THROW(v4_from_v2.verify_signature(), Error);
+    EXPECT_THROW(static_check(v4_from_v2, cid, 1, alice.public_key), Error);
+
+    auto v5_from_v2 = v5;
+    v5_from_v2.signature = v2.signature;
+    v5_from_v2.sig_scheme = SigScheme::Ed25519;
+    EXPECT_THROW(v5_from_v2.verify_signature(), Error);
+    EXPECT_THROW(static_check(v5_from_v2, cid, 1, alice.public_key, true, true, true), Error);
+
+    auto v2_from_v4 = v2;
+    v2_from_v4.signature = v4.signature;
+    EXPECT_THROW(v2_from_v4.verify_signature(), Error);
+    EXPECT_THROW(static_check(v2_from_v4, cid, 1, alice.public_key), Error);
+
+    auto v2_from_v5 = v2;
+    v2_from_v5.signature = v5.signature;
+    EXPECT_THROW(v2_from_v5.verify_signature(), Error);
+
+    auto v4_from_v5 = v4;
+    v4_from_v5.signature = v5.signature;
+    EXPECT_THROW(v4_from_v5.verify_signature(), Error);
+
+    auto v5_from_v4 = v5;
+    v5_from_v4.signature = v4.signature;
+    EXPECT_THROW(v5_from_v4.verify_signature(), Error);
+
+    auto v5_from_v3 = v5;
+    v5_from_v3.sender = pq.account_id;
+    v5_from_v3.receiver = pq.account_id;
+    v5_from_v3.locks = {pq.account_id};
+    v5_from_v3.sig_scheme = SigScheme::MlDsa44;
+    v5_from_v3.pq_pubkey = v3.pq_pubkey;
+    v5_from_v3.pq_signature = v3.pq_signature;
+    v5_from_v3.signature = {};
+    EXPECT_THROW(v5_from_v3.verify_signature(), Error);
+
+    auto v3_from_v5pq = v3;
+    auto v5_pq = Transaction::stark_tx(pq.account_id, StarkOp::Shield, shield, 1, 0, cid);
+    v5_pq.sign_pq(pq);
+    v3_from_v5pq.pq_signature = v5_pq.pq_signature;
+    v3_from_v5pq.pq_pubkey = v5_pq.pq_pubkey;
+    EXPECT_THROW(v3_from_v5pq.verify_signature(), Error);
+
+    State funded = State::apply_genesis({{alice.public_key, 50 * kDecimals}, {pq.account_id, 50 * kDecimals}});
+    EXPECT_THROW(execute(funded, {v4_from_v2}, cid, 1, alice.public_key), Error);
+    EXPECT_THROW(execute(funded, {v5_from_v2}, cid, 1, alice.public_key, true, true, 10, true), Error);
+    EXPECT_THROW(execute(funded, {v2_from_v4}, cid, 1, alice.public_key), Error);
+}
+
+TEST(SecurityAdmission, ReorderedAdmissionRejectsLowFeeBadNonceLockedUnfundedAndInvalidProof) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-reorder";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto broke = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+    const uint64_t bal = h.account(seq.public_key).balance;
+    ASSERT_GT(bal, fee + 1000);
+
+    auto low = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee > 0 ? fee - 1 : 0, nonce, cid);
+    low.sign(seq);
+    EXPECT_THROW(h.admit(low), Error);
+
+    auto stale = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce == 0 ? 0 : nonce - 1, cid);
+    if (nonce == 0) {
+        auto first = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, 0, cid);
+        first.sign(seq);
+        h.admit(first);
+        l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+        stale.nonce = 0;
+        stale.sign(seq);
+        EXPECT_THROW(h.admit(stale), Error);
+    } else {
+        stale.sign(seq);
+        EXPECT_THROW(h.admit(stale), Error);
+    }
+
+    const uint64_t nonce_now = h.account(seq.public_key).nonce;
+    auto far = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce_now + 33, cid);
+    far.sign(seq);
+    EXPECT_THROW(h.admit(far), Error);
+
+    auto locked = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce_now, cid);
+    locked.locks.clear();
+    locked.sign(seq);
+    EXPECT_THROW(h.admit(locked), Error);
+
+    auto unsorted = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce_now, cid);
+    if (unsorted.locks.size() == 2) std::swap(unsorted.locks[0], unsorted.locks[1]);
+    unsorted.sign(seq);
+    EXPECT_THROW(h.admit(unsorted), Error);
+
+    auto unfunded = Transaction::transfer(broke.public_key, bob.public_key, 1000, fee, 0, cid);
+    unfunded.sign(broke);
+    EXPECT_THROW(h.admit(unfunded), Error);
+
+    auto overspend = Transaction::transfer(seq.public_key, bob.public_key, h.account(seq.public_key).balance, fee,
+                                           nonce_now, cid);
+    overspend.sign(seq);
+    EXPECT_THROW(h.admit(overspend), Error);
+
+    auto pending = Transaction::transfer(seq.public_key, bob.public_key, h.account(seq.public_key).balance / 2, fee,
+                                         nonce_now, cid);
+    pending.sign(seq);
+    EXPECT_NO_THROW(h.admit(pending));
+    auto second = Transaction::transfer(seq.public_key, bob.public_key, h.account(seq.public_key).balance / 2, fee,
+                                        nonce_now + 1, cid);
+    second.sign(seq);
+    EXPECT_THROW(h.admit(second), Error);
+
+    Id20 id{};
+    id.fill(0x22);
+    Hash old_root = root_from_acc(21);
+    Hash da = root_from_acc(33);
+    RollupBatchWitness w;
+    w.old_acc = hash_to_field(old_root);
+    w.da_mix = 33;
+    w.steps.assign(31, 2);
+    auto proof = stark_prove_rollup_batch(w, 2);
+    Hash new_root = root_from_acc(proof.public_inputs[1]);
+    auto bad_proof = proof.bytes;
+    ASSERT_FALSE(bad_proof.empty());
+    bad_proof[bad_proof.size() / 2] ^= 0x01;
+    auto bad_payload = rollup_batch_payload(id, old_root, new_root, da, 2, bad_proof);
+    auto bad_tx = Transaction::stark_tx(seq.public_key, StarkOp::RollupBatch, bad_payload, fee, nonce_now + 1, cid);
+    bad_tx.sign(seq);
+    EXPECT_NO_THROW(bad_tx.verify_signature());
+    EXPECT_NO_THROW(static_check(bad_tx, cid, fee, seq.public_key, true, true, true));
+    EXPECT_THROW(admission_verify_stark_proof(bad_tx), Error);
+    EXPECT_THROW(h.admit(bad_tx), Error);
+
+    auto mp = l2_call(h.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
+    EXPECT_EQ(mp["size"].get<uint64_t>(), 1u);
+
+    h.stop();
     std::filesystem::remove_all(dir);
 }

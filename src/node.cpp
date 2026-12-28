@@ -2721,23 +2721,60 @@ public:
             return {AdmitCode::ConflictKnown, hash, "that nonce is already pending"};
         }
         if (mempool.size() >= kMaxMempool) return {AdmitCode::Rejected, hash, "mempool is full"};
+        const uint64_t next_h = tip().height + 1;
+        const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
+        const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
+        const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
+        // Cheap structural checks first so junk cannot occupy a mempool slot or
+        // force a signature / STARK verification.
         try {
-            const uint64_t next_h = tip().height + 1;
-            const bool pq_active = next_h >= cfg.consensus.pq_activation_height;
-            const bool defi_active = next_h >= cfg.consensus.defi_activation_height;
-            const bool stark_active = next_h >= cfg.consensus.stark_activation_height;
-            static_check(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active, stark_active);
+            static_check_cheap(tx, cfg.chain_id, current_min_fee(), parsed.federation, pq_active, defi_active, stark_active);
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
         uint64_t cur = state.account(tx.sender).nonce;
         if (tx.nonce < cur) return {AdmitCode::Rejected, hash, "nonce too low: account is at " + std::to_string(cur)};
         if (tx.nonce > cur + 32) return {AdmitCode::Rejected, hash, "nonce is too far ahead of the account"};
+        try {
+            tx.verify_signature();
+        } catch (const Error& e) {
+            if (std::string(e.what()) == "bad signature") return {AdmitCode::Invalid, hash, "bad signature"};
+            return {AdmitCode::Invalid, hash, e.what()};
+        } catch (const std::exception& e) {
+            return {AdmitCode::Invalid, hash, e.what()};
+        }
         for (const auto& m : mempool) {
             if (m.tx.sender == tx.sender && m.tx.nonce == tx.nonce) {
                 note_seen(hash, peer, local);
                 bool fresh = record_conflict(m.tx.hash(), tx);
                 return {fresh ? AdmitCode::ConflictNew : AdmitCode::ConflictKnown, hash, "that nonce is already pending"};
+            }
+        }
+        try {
+            const Account acct = state.account(tx.sender);
+            uint64_t pending_tch = 0;
+            uint64_t pending_xsat = 0;
+            for (const auto& m : mempool) {
+                if (m.tx.sender != tx.sender) continue;
+                pending_tch = pending_tch > UINT64_MAX - tx_tch_debit(m.tx) ? UINT64_MAX : pending_tch + tx_tch_debit(m.tx);
+                pending_xsat = pending_xsat > UINT64_MAX - tx_xsat_debit(m.tx) ? UINT64_MAX : pending_xsat + tx_xsat_debit(m.tx);
+            }
+            const uint64_t need_tch = tx_tch_debit(tx);
+            const uint64_t need_xsat = tx_xsat_debit(tx);
+            if (acct.balance < pending_tch || acct.balance - pending_tch < need_tch) {
+                return {AdmitCode::Rejected, hash, "insufficient balance"};
+            }
+            if (acct.xsat < pending_xsat || acct.xsat - pending_xsat < need_xsat) {
+                return {AdmitCode::Rejected, hash, "insufficient xSAT"};
+            }
+        } catch (const std::exception& e) {
+            return {AdmitCode::Invalid, hash, e.what()};
+        }
+        if (tx.is_stark()) {
+            try {
+                admission_verify_stark_proof(tx);
+            } catch (const std::exception& e) {
+                return {AdmitCode::Invalid, hash, e.what()};
             }
         }
         note_seen(hash, peer, local);

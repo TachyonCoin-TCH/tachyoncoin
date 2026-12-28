@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -7980,16 +7981,38 @@ std::vector<uint8_t> rollup_batch_payload(const Id20& id, const Hash& old_root, 
 }
 
 Handle start_admission_leader(const Keypair& seq, const Keypair& prover, const std::filesystem::path& dir,
-                              uint64_t stark_activation_height) {
+                              uint64_t stark_activation_height,
+                              uint64_t rules_v3_height = kStarkPiMldsaCtxActivationHeight,
+                              MempoolPolicy mempool = {}) {
     std::filesystem::remove_all(dir);
     auto cfg = fork_leader(seq, prover, dir.string(), 6048);
     cfg.network = NetworkKind::Regtest;
     cfg.consensus.pq_activation_height = 1;
     cfg.consensus.defi_activation_height = 1;
     cfg.consensus.stark_activation_height = stark_activation_height;
+    cfg.consensus.stark_pi_mldsa_ctx_activation_height = rules_v3_height;
+    cfg.mempool = mempool;
     auto h = start(cfg);
     l2_call(h.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
     return h;
+}
+
+std::string admit_error(Handle& h, const Transaction& tx) {
+    try {
+        h.admit(tx);
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+Transaction signed_batch(const Keypair& seq, const std::string& cid, uint64_t fee, uint64_t nonce, const Id20& id,
+                         const Hash& old_root, const Hash& new_root, const Hash& da, uint64_t tx_count,
+                         const std::vector<uint8_t>& proof) {
+    auto tx = Transaction::stark_tx(seq.public_key, StarkOp::RollupBatch,
+                                    rollup_batch_payload(id, old_root, new_root, da, tx_count, proof), fee, nonce, cid);
+    tx.sign(seq);
+    return tx;
 }
 }  // namespace
 
@@ -8259,6 +8282,309 @@ TEST(SecurityAdmission, ReorderedAdmissionRejectsLowFeeBadNonceLockedUnfundedAnd
 
     auto mp = l2_call(h.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
     EXPECT_EQ(mp["size"].get<uint64_t>(), 1u);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, SignatureInvalidIsDistinctFromUnboundStark) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-bind-pre";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1, kStarkPiMldsaCtxActivationHeight);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+
+    auto bad_sig = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce, cid);
+    bad_sig.sign(seq);
+    bad_sig.signature[0] ^= 0x01;
+    EXPECT_EQ(admit_error(h, bad_sig), "signature invalid");
+    try {
+        bad_sig.verify_signature();
+        FAIL() << "consensus verify_signature should still say bad signature";
+    } catch (const Error& e) {
+        EXPECT_STREQ(e.what(), "bad signature");
+    }
+
+    Id20 id{};
+    id.fill(0x31);
+    Hash old_root = root_from_acc(11);
+    Hash da = root_from_acc(77);
+    RollupBatchWitness w;
+    w.old_acc = hash_to_field(old_root);
+    w.da_mix = 77;
+    w.steps.assign(31, 3);
+    auto v1 = stark_prove_rollup_batch(w, 3);
+    Hash new_root = root_from_acc(v1.public_inputs[1]);
+
+    auto good = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 3, v1.bytes);
+    EXPECT_NO_THROW(good.verify_signature());
+    EXPECT_NO_THROW(admission_verify_stark_proof(good, false));
+
+    auto unbound = good;
+    unbound.stark_data = rollup_batch_payload(id, old_root, root_from_acc(99), da, 3, v1.bytes);
+    unbound.sign(seq);
+    EXPECT_NO_THROW(unbound.verify_signature());
+    const std::string unbound_err = admit_error(h, unbound);
+    EXPECT_NE(unbound_err.find("stark proof does not bind the transition"), std::string::npos) << unbound_err;
+    EXPECT_EQ(unbound_err.find("signature invalid"), std::string::npos) << unbound_err;
+
+    auto v2 = stark_prove_rollup_batch_v2(w, 3, old_root, new_root, da, id);
+    auto v2_pre = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 3, v2.bytes);
+    EXPECT_NO_THROW(v2_pre.verify_signature());
+    const std::string v2_pre_err = admit_error(h, v2_pre);
+    EXPECT_NE(v2_pre_err.find("stark proof does not bind the transition"), std::string::npos) << v2_pre_err;
+
+    Hash high_mut = new_root;
+    high_mut[8] ^= 0x5a;
+    EXPECT_EQ(hash_to_field(high_mut), hash_to_field(new_root));
+    auto pre_trunc_ok = signed_batch(seq, cid, fee, nonce, id, old_root, high_mut, da, 3, v1.bytes);
+    EXPECT_NO_THROW(pre_trunc_ok.verify_signature());
+    EXPECT_NO_THROW(admission_verify_stark_proof(pre_trunc_ok, false));
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, PostActivationRejectsUnboundStarkWithDistinctReasons) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-bind-post";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1, 1);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+
+    auto bad_sig = Transaction::transfer(seq.public_key, seq.public_key, 0, fee, nonce, cid);
+    bad_sig.sign(seq);
+    bad_sig.signature[1] ^= 0x02;
+    EXPECT_EQ(admit_error(h, bad_sig), "signature invalid");
+
+    Id20 id{};
+    id.fill(0x41);
+    Id20 other{};
+    other.fill(0x42);
+    Hash old_root = root_from_acc(21);
+    Hash da = root_from_acc(33);
+    RollupBatchWitness w;
+    w.old_acc = hash_to_field(old_root);
+    w.da_mix = 33;
+    w.steps.assign(31, 2);
+    auto v1 = stark_prove_rollup_batch(w, 2);
+    Hash new_root = root_from_acc(v1.public_inputs[1]);
+    auto v2 = stark_prove_rollup_batch_v2(w, 2, old_root, new_root, da, id);
+
+    auto good = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 2, v2.bytes);
+    EXPECT_NO_THROW(good.verify_signature());
+    EXPECT_NO_THROW(admission_verify_stark_proof(good, true));
+
+    auto wrong_id = signed_batch(seq, cid, fee, nonce, other, old_root, new_root, da, 2, v2.bytes);
+    EXPECT_NO_THROW(wrong_id.verify_signature());
+    const std::string id_err = admit_error(h, wrong_id);
+    EXPECT_NE(id_err.find("stark rollup_id mismatch"), std::string::npos) << id_err;
+    EXPECT_EQ(id_err.find("signature invalid"), std::string::npos) << id_err;
+
+    Hash altered = new_root;
+    altered[0] ^= 0x01;
+    auto altered_tx = signed_batch(seq, cid, fee, nonce, id, old_root, altered, da, 2, v2.bytes);
+    EXPECT_NO_THROW(altered_tx.verify_signature());
+    const std::string alt_err = admit_error(h, altered_tx);
+    EXPECT_NE(alt_err.find("stark proof does not bind the transition"), std::string::npos) << alt_err;
+
+    Hash high_mut = new_root;
+    high_mut[8] ^= 0x5a;
+    EXPECT_EQ(hash_to_field(high_mut), hash_to_field(new_root));
+    auto limb_tx = signed_batch(seq, cid, fee, nonce, id, old_root, high_mut, da, 2, v2.bytes);
+    EXPECT_NO_THROW(limb_tx.verify_signature());
+    const std::string limb_err = admit_error(h, limb_tx);
+    EXPECT_NE(limb_err.find("stark proof does not bind the transition"), std::string::npos) << limb_err;
+
+    auto trunc = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 2, v1.bytes);
+    EXPECT_NO_THROW(trunc.verify_signature());
+    const std::string trunc_err = admit_error(h, trunc);
+    EXPECT_NE(trunc_err.find("stark hash limb truncated"), std::string::npos) << trunc_err;
+
+    State funded = State::apply_genesis({{seq.public_key, 50 * kDecimals}});
+    EXPECT_THROW(execute(funded, {wrong_id}, cid, fee, seq.public_key, true, true, 12, true, true), Error);
+    EXPECT_THROW(execute(funded, {limb_tx}, cid, fee, seq.public_key, true, true, 12, true, true), Error);
+    EXPECT_THROW(execute(funded, {trunc}, cid, fee, seq.public_key, true, true, 12, true, true), Error);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, MempoolStarkBudgetAndProofSizeArePolicyOnly) {
+    MempoolPolicy policy;
+    policy.max_stark_proof_bytes = 256 * 1024;
+    policy.stark_verify_global_budget = 2;
+    policy.stark_verify_peer_budget = 1;
+    policy.stark_verify_local_reserve = 0;
+    policy.stark_verify_window_ms = 60000;
+    auto parsed = NodeConfig::from_toml(
+        "network = \"regtest\"\nchain_id = \"tachyoncoin\"\ndata_dir = \"/tmp/tch-mempool-parse\"\n"
+        "[mempool]\nmax_stark_proof_bytes = 262144\nstark_verify_global_budget = 2\n"
+        "stark_verify_peer_budget = 1\nstark_verify_local_reserve = 1\nstark_verify_window_ms = 60000\n");
+    EXPECT_EQ(parsed.mempool.max_stark_proof_bytes, 262144u);
+    EXPECT_EQ(parsed.mempool.stark_verify_global_budget, 2u);
+    EXPECT_EQ(parsed.mempool.stark_verify_peer_budget, 1u);
+
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-budget";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1, kStarkPiMldsaCtxActivationHeight, policy);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    uint64_t nonce = h.account(seq.public_key).nonce;
+
+    auto mp = l2_call(h.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
+    EXPECT_EQ(mp["max_stark_proof_bytes"].get<uint64_t>(), 256u * 1024u);
+    EXPECT_EQ(mp["stark_verify_global_budget"].get<uint64_t>(), 2u);
+
+    Id20 id{};
+    id.fill(0x51);
+    Hash old_root = root_from_acc(5);
+    std::vector<Transaction> valids;
+    for (int i = 0; i < 3; ++i) {
+        RollupBatchWitness w;
+        w.old_acc = hash_to_field(old_root);
+        w.da_mix = 10 + i;
+        w.steps.assign(31, 1 + i);
+        auto proof = stark_prove_rollup_batch(w, 1 + i);
+        Hash new_root = root_from_acc(proof.public_inputs[1]);
+        Hash da = root_from_acc(10 + i);
+        valids.push_back(signed_batch(seq, cid, fee, nonce + static_cast<uint64_t>(i), id, old_root, new_root, da, 1 + i,
+                                      proof.bytes));
+    }
+
+    std::vector<uint8_t> oversized(policy.max_stark_proof_bytes + 8, 0x5a);
+    auto over_tx = signed_batch(seq, cid, fee, nonce, id, old_root, root_from_acc(1), root_from_acc(2), 1, oversized);
+    const std::string over_err = admit_error(h, over_tx);
+    EXPECT_NE(over_err.find("stark proof exceeds mempool size limit"), std::string::npos) << over_err;
+
+    EXPECT_EQ(h.testing_admit(valids[0], 0, true), "");
+    EXPECT_EQ(h.testing_admit(valids[1], 0, true), "");
+    EXPECT_EQ(h.testing_admit(valids[2], 0, true), "stark verification budget exceeded");
+
+    auto pay = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce + 3, cid);
+    pay.sign(seq);
+    EXPECT_EQ(h.testing_admit(pay, 0, true), "");
+
+    EXPECT_EQ(h.testing_admit(valids[2], 9, false), "stark verification budget exceeded");
+
+    EXPECT_NO_THROW(admission_verify_stark_proof(valids[2], false));
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, JunkFloodStillAdmitsValidTxWithinBound) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-flood";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    MempoolPolicy policy;
+    policy.stark_verify_global_budget = 4;
+    policy.stark_verify_peer_budget = 2;
+    policy.stark_verify_local_reserve = 2;
+    policy.stark_verify_window_ms = 1000;
+    auto h = start_admission_leader(seq, prover, dir, 1, kStarkPiMldsaCtxActivationHeight, policy);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+
+    const bool heavy = std::getenv("TACHYON_HEAVY_ADMISSION_STRESS") != nullptr;
+    const int junk_n = heavy ? 400 : 40;
+    const auto started = std::chrono::steady_clock::now();
+
+    Id20 id{};
+    id.fill(0x61);
+    Hash old_root = root_from_acc(8);
+    RollupBatchWitness w;
+    w.old_acc = hash_to_field(old_root);
+    w.da_mix = 4;
+    w.steps.assign(31, 1);
+    auto proof = stark_prove_rollup_batch(w, 1);
+    Hash new_root = root_from_acc(proof.public_inputs[1]);
+    Hash da = root_from_acc(4);
+
+    for (int i = 0; i < junk_n; ++i) {
+        auto far = Transaction::transfer(seq.public_key, bob.public_key, 1, fee, nonce + 40, cid);
+        far.sign(seq);
+        EXPECT_FALSE(admit_error(h, far).empty());
+
+        auto bad = Transaction::transfer(seq.public_key, bob.public_key, 1, fee, nonce, cid);
+        bad.sign(seq);
+        bad.signature[0] ^= 0xff;
+        EXPECT_EQ(admit_error(h, bad), "signature invalid");
+
+        auto bad_proof = proof.bytes;
+        if (!bad_proof.empty()) bad_proof.back() ^= 0x01;
+        auto junk_stark = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 1, bad_proof);
+        (void)admit_error(h, junk_stark);
+
+        std::vector<uint8_t> huge(kMaxStarkProofBytes + 16, 0x11);
+        auto huge_tx = signed_batch(seq, cid, fee, nonce, id, old_root, new_root, da, 1, huge);
+        EXPECT_FALSE(admit_error(h, huge_tx).empty());
+    }
+
+    auto valid = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce, cid);
+    valid.sign(seq);
+    int attempts = 0;
+    std::string last;
+    for (; attempts < 8; ++attempts) {
+        last = admit_error(h, valid);
+        if (last.empty()) break;
+    }
+    EXPECT_TRUE(last.empty()) << last;
+    EXPECT_LT(attempts, 8);
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    EXPECT_LT(ms, heavy ? 120000 : 20000) << "admission flood took " << ms << " ms";
+
+    auto mp = l2_call(h.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object());
+    EXPECT_GE(mp["size"].get<uint64_t>(), 1u);
+
+    h.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SecurityAdmission, ConcurrentJunkFloodAdmitsValidTx) {
+    if (std::getenv("TACHYON_HEAVY_ADMISSION_STRESS") == nullptr) {
+        GTEST_SKIP() << "optional heavy admission stress; set TACHYON_HEAVY_ADMISSION_STRESS=1";
+    }
+    auto dir = std::filesystem::temp_directory_path() / "tch-admit-flood-mt";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto h = start_admission_leader(seq, prover, dir, 1);
+    const std::string cid = h.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+    const uint64_t nonce = h.account(seq.public_key).nonce;
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 50 && !stop.load(); ++i) {
+                auto bad = Transaction::transfer(seq.public_key, bob.public_key, 1, fee, nonce, cid);
+                bad.sign(seq);
+                bad.signature[static_cast<size_t>(t) % 64] ^= 0x11;
+                (void)h.testing_admit(bad, static_cast<uint64_t>(t + 1), false);
+            }
+        });
+    }
+    auto valid = Transaction::transfer(seq.public_key, bob.public_key, 1000, fee, nonce, cid);
+    valid.sign(seq);
+    const auto started = std::chrono::steady_clock::now();
+    std::string err = admit_error(h, valid);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    stop = true;
+    for (auto& th : threads) th.join();
+    EXPECT_TRUE(err.empty()) << err;
+    EXPECT_LT(ms, 5000) << "valid tx waited " << ms << " ms behind junk";
 
     h.stop();
     std::filesystem::remove_all(dir);

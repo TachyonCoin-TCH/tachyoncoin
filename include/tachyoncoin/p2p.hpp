@@ -30,6 +30,7 @@ enum class TxVerdict {
     Rejected,     // valid signature but not admissible now (stale nonce, mempool full): do not relay
     Invalid,      // malformed / bad signature / bad fee: do not relay, penalize the sender
     ConflictNew,  // signed double-spend of a pending (sender, nonce): not admitted, relayed once
+    Deferred,     // mempool STARK budget exhausted: do not relay, do not mark bad, do not penalize
 };
 // BadBody: the txs do not match the header (mutated or wrong merkle root). Penalize the sender, but the
 // block hash is NOT marked invalid, because the genuine block has the same hash.

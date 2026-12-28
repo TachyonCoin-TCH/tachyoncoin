@@ -1607,6 +1607,43 @@ std::vector<uint8_t> read_stark_proof_bytes(Reader& r) {
     return r.bytes(n);
 }
 
+std::vector<uint8_t> read_stark_proof_bytes_admit(Reader& r, size_t max_proof_bytes) {
+    uint32_t n = r.u32();
+    const size_t cap = max_proof_bytes == 0 ? kMaxStarkProofBytes : std::min(max_proof_bytes, kMaxStarkProofBytes);
+    if (n > kMaxStarkProofBytes) throw Error("stark proof too large");
+    if (n > cap) throw Error("stark proof exceeds mempool size limit");
+    return r.bytes(n);
+}
+
+[[noreturn]] void stark_bind_fail(const std::string& detail) {
+    throw Error("stark proof does not bind the transition: " + detail);
+}
+
+void require_bound_public_inputs(const StarkProof& parsed, AirKind air, const std::vector<uint64_t>& expected,
+                                 bool rules_v3) {
+    if (parsed.air != air) throw Error("stark proof rejected");
+    if (parsed.public_inputs == expected) return;
+    if (rules_v3 && !stark_public_inputs_are_v2(air, parsed.public_inputs)) {
+        stark_bind_fail("stark hash limb truncated");
+    }
+    if (parsed.public_inputs.size() != expected.size()) {
+        stark_bind_fail("stark public inputs missing or altered");
+    }
+    if (rules_v3 && air == AirKind::RollupBatch && parsed.public_inputs.size() == kRollupBatchPublicInputsV2 &&
+        expected.size() == kRollupBatchPublicInputsV2) {
+        for (size_t i = 14; i < 17; ++i) {
+            if (parsed.public_inputs[i] != expected[i]) stark_bind_fail("stark rollup_id mismatch");
+        }
+    }
+    if (rules_v3 && air == AirKind::RollupWithdraw && parsed.public_inputs.size() == kRollupWithdrawPublicInputsV2 &&
+        expected.size() == kRollupWithdrawPublicInputsV2) {
+        for (size_t i = 12; i < 15; ++i) {
+            if (parsed.public_inputs[i] != expected[i]) stark_bind_fail("stark rollup_id mismatch");
+        }
+    }
+    stark_bind_fail("stark public inputs missing or altered");
+}
+
 void verify_stark_or_throw(AirKind air, const std::vector<uint64_t>& pub, const std::vector<uint8_t>& proof) {
     std::string err;
     if (!stark_verify(air, pub, proof, &err)) throw Error(err.empty() ? "stark proof rejected" : err);
@@ -1716,7 +1753,12 @@ uint64_t tx_tch_debit(const Transaction& tx) {
     return tx.fee;
 }
 
-void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
+bool stark_op_carries_proof(StarkOp op) {
+    return op == StarkOp::RollupBatch || op == StarkOp::RollupWithdraw || op == StarkOp::ShieldedTransfer ||
+           op == StarkOp::Unshield;
+}
+
+void admission_check_stark_structure(const Transaction& tx, bool rules_v3, size_t max_proof_bytes) {
     if (!tx.is_stark()) return;
     Reader r(tx.stark_data);
     switch (tx.stark_op) {
@@ -1732,12 +1774,13 @@ void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
             Hash new_root = r.arr32();
             Hash da = r.arr32();
             uint64_t tx_count = r.u64();
-            auto proof = read_stark_proof_bytes(r);
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
             if (!r.done()) throw Error("trailing batch bytes");
             auto pub = rules_v3 ? rollup_batch_public_inputs_v2(old_root, new_root, da, tx_count, id)
                                 : rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root),
                                                              hash_to_field(da), tx_count);
-            verify_stark_or_throw(AirKind::RollupBatch, pub, proof);
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            require_bound_public_inputs(parsed, AirKind::RollupBatch, pub, rules_v3);
             break;
         }
         case StarkOp::RollupDeposit: {
@@ -1751,34 +1794,41 @@ void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
             Id20 id = r.arr20();
             uint64_t amount = r.u64();
             uint64_t nullifier = r.u64();
-            auto proof = read_stark_proof_bytes(r);
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
             if (!r.done()) throw Error("trailing withdraw bytes");
             if (amount == 0) throw Error("withdraw amount is zero");
             if (nullifier >= kGoldilocksModulus) throw Error("non-canonical rollup withdrawal nullifier");
             StarkProof parsed = stark_proof_from_bytes(proof);
-            if (parsed.air != AirKind::RollupWithdraw) throw Error("stark proof rejected");
+            std::vector<uint64_t> expected;
             if (rules_v3) {
-                if (parsed.public_inputs.size() != kRollupWithdrawPublicInputsV2) throw Error("stark proof rejected");
-                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2) throw Error("stark proof rejected");
+                expected.assign(kRollupWithdrawPublicInputsV2, 0);
+                expected[0] = kStarkPublicInputRuleV2;
                 uint64_t recv_limbs[4];
                 hash_to_limbs(tx.receiver, recv_limbs);
-                for (int i = 0; i < 4; ++i) {
-                    if (parsed.public_inputs[5 + i] != recv_limbs[i]) throw Error("stark proof rejected");
-                }
-                if (parsed.public_inputs[9] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
-                if (parsed.public_inputs[11] != nullifier) throw Error("stark proof rejected");
+                for (int i = 0; i < 4; ++i) expected[5 + i] = recv_limbs[i];
+                expected[9] = goldilocks_reduce(amount);
+                expected[11] = nullifier;
                 uint64_t id_limbs[3];
                 id20_to_limbs(id, id_limbs);
-                for (int i = 0; i < 3; ++i) {
-                    if (parsed.public_inputs[12 + i] != id_limbs[i]) throw Error("stark proof rejected");
+                for (int i = 0; i < 3; ++i) expected[12 + i] = id_limbs[i];
+                if (parsed.public_inputs.size() == kRollupWithdrawPublicInputsV2) {
+                    expected[1] = parsed.public_inputs[1];
+                    expected[2] = parsed.public_inputs[2];
+                    expected[3] = parsed.public_inputs[3];
+                    expected[4] = parsed.public_inputs[4];
+                    expected[10] = parsed.public_inputs[10];
                 }
             } else {
-                if (parsed.public_inputs.size() != 5) throw Error("stark proof rejected");
-                if (parsed.public_inputs[1] != hash_to_field(tx.receiver)) throw Error("stark proof rejected");
-                if (parsed.public_inputs[2] != goldilocks_reduce(amount)) throw Error("stark proof rejected");
-                if (parsed.public_inputs[4] != nullifier) throw Error("stark proof rejected");
+                expected.assign(5, 0);
+                expected[1] = hash_to_field(tx.receiver);
+                expected[2] = goldilocks_reduce(amount);
+                expected[4] = nullifier;
+                if (parsed.public_inputs.size() == 5) {
+                    expected[0] = parsed.public_inputs[0];
+                    expected[3] = parsed.public_inputs[3];
+                }
             }
-            verify_stark_or_throw(AirKind::RollupWithdraw, parsed.public_inputs, proof);
+            require_bound_public_inputs(parsed, AirKind::RollupWithdraw, expected, rules_v3);
             break;
         }
         case StarkOp::Shield: {
@@ -1801,8 +1851,94 @@ void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
             uint64_t nul = r.u64();
             uint64_t c0 = r.u64();
             uint64_t c1 = r.u64();
-            auto proof = read_stark_proof_bytes(r);
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
             if (!r.done()) throw Error("trailing transfer bytes");
+            uint64_t domain = shielded_domain_tag(tx.chain_id, false);
+            auto pub = rules_v3 ? shielded_spend_public_inputs_v2(root, nul, c0, c1, 0, 0, Hash{}, domain)
+                                : shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            require_bound_public_inputs(parsed, AirKind::ShieldedSpend, pub, rules_v3);
+            break;
+        }
+        case StarkOp::Unshield: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t amount = r.u64();
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
+            if (!r.done()) throw Error("trailing unshield bytes");
+            if (amount == 0) throw Error("unshield amount is zero");
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            if (rules_v3) {
+                if (parsed.public_inputs.size() != kShieldedSpendPublicInputsV2)
+                    stark_bind_fail(parsed.public_inputs.size() == kShieldedSpendPublicInputsV1
+                                        ? "stark hash limb truncated"
+                                        : "stark public inputs missing or altered");
+                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2)
+                    stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[1] != root || parsed.public_inputs[2] != nul)
+                    stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[5] != 0 || parsed.public_inputs[6] != goldilocks_reduce(amount))
+                    stark_bind_fail("stark public inputs missing or altered");
+                uint64_t recv_limbs[4];
+                hash_to_limbs(tx.receiver, recv_limbs);
+                for (int i = 0; i < 4; ++i) {
+                    if (parsed.public_inputs[7 + i] != recv_limbs[i])
+                        stark_bind_fail("stark public inputs missing or altered");
+                }
+                if (parsed.public_inputs[11] != shielded_domain_tag(tx.chain_id, true))
+                    stark_bind_fail("stark public inputs missing or altered");
+            } else {
+                if (parsed.public_inputs.size() != 8) stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul)
+                    stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
+                    stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[6] != hash_to_field(tx.receiver))
+                    stark_bind_fail("stark public inputs missing or altered");
+                if (parsed.public_inputs[7] != shielded_domain_tag(tx.chain_id, true))
+                    stark_bind_fail("stark public inputs missing or altered");
+            }
+            if (parsed.air != AirKind::ShieldedSpend) throw Error("stark proof rejected");
+            break;
+        }
+        default:
+            throw Error("unknown stark op");
+    }
+}
+
+void admission_verify_stark_proof(const Transaction& tx, bool rules_v3, size_t max_proof_bytes) {
+    admission_check_stark_structure(tx, rules_v3, max_proof_bytes);
+    if (!tx.is_stark() || !stark_op_carries_proof(tx.stark_op)) return;
+    Reader r(tx.stark_data);
+    switch (tx.stark_op) {
+        case StarkOp::RollupBatch: {
+            Id20 id = r.arr20();
+            Hash old_root = r.arr32();
+            Hash new_root = r.arr32();
+            Hash da = r.arr32();
+            uint64_t tx_count = r.u64();
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
+            auto pub = rules_v3 ? rollup_batch_public_inputs_v2(old_root, new_root, da, tx_count, id)
+                                : rollup_batch_public_inputs(hash_to_field(old_root), hash_to_field(new_root),
+                                                             hash_to_field(da), tx_count);
+            verify_stark_or_throw(AirKind::RollupBatch, pub, proof);
+            break;
+        }
+        case StarkOp::RollupWithdraw: {
+            r.arr20();
+            r.u64();
+            r.u64();
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
+            StarkProof parsed = stark_proof_from_bytes(proof);
+            verify_stark_or_throw(AirKind::RollupWithdraw, parsed.public_inputs, proof);
+            break;
+        }
+        case StarkOp::ShieldedTransfer: {
+            uint64_t root = r.u64();
+            uint64_t nul = r.u64();
+            uint64_t c0 = r.u64();
+            uint64_t c1 = r.u64();
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
             uint64_t domain = shielded_domain_tag(tx.chain_id, false);
             auto pub = rules_v3 ? shielded_spend_public_inputs_v2(root, nul, c0, c1, 0, 0, Hash{}, domain)
                                 : shielded_spend_public_inputs(root, nul, c0, c1, 0, 0, 0, domain);
@@ -1810,42 +1946,16 @@ void admission_verify_stark_proof(const Transaction& tx, bool rules_v3) {
             break;
         }
         case StarkOp::Unshield: {
-            uint64_t root = r.u64();
-            uint64_t nul = r.u64();
-            uint64_t amount = r.u64();
-            auto proof = read_stark_proof_bytes(r);
-            if (!r.done()) throw Error("trailing unshield bytes");
-            if (amount == 0) throw Error("unshield amount is zero");
+            r.u64();
+            r.u64();
+            r.u64();
+            auto proof = read_stark_proof_bytes_admit(r, max_proof_bytes);
             StarkProof parsed = stark_proof_from_bytes(proof);
-            if (rules_v3) {
-                if (parsed.public_inputs.size() != kShieldedSpendPublicInputsV2) throw Error("unshield proof public inputs");
-                if (parsed.public_inputs[0] != kStarkPublicInputRuleV2) throw Error("unshield public input rule version");
-                if (parsed.public_inputs[1] != root || parsed.public_inputs[2] != nul)
-                    throw Error("unshield public input mismatch");
-                if (parsed.public_inputs[5] != 0 || parsed.public_inputs[6] != goldilocks_reduce(amount))
-                    throw Error("unshield amount mismatch");
-                uint64_t recv_limbs[4];
-                hash_to_limbs(tx.receiver, recv_limbs);
-                for (int i = 0; i < 4; ++i) {
-                    if (parsed.public_inputs[7 + i] != recv_limbs[i]) throw Error("unshield receiver binding mismatch");
-                }
-                if (parsed.public_inputs[11] != shielded_domain_tag(tx.chain_id, true))
-                    throw Error("unshield domain tag mismatch");
-            } else {
-                if (parsed.public_inputs.size() != 8) throw Error("unshield proof public inputs");
-                if (parsed.public_inputs[0] != root || parsed.public_inputs[1] != nul)
-                    throw Error("unshield public input mismatch");
-                if (parsed.public_inputs[4] != 0 || parsed.public_inputs[5] != goldilocks_reduce(amount))
-                    throw Error("unshield amount mismatch");
-                if (parsed.public_inputs[6] != hash_to_field(tx.receiver)) throw Error("unshield receiver binding mismatch");
-                if (parsed.public_inputs[7] != shielded_domain_tag(tx.chain_id, true))
-                    throw Error("unshield domain tag mismatch");
-            }
             verify_stark_or_throw(AirKind::ShieldedSpend, parsed.public_inputs, proof);
             break;
         }
         default:
-            throw Error("unknown stark op");
+            break;
     }
 }
 

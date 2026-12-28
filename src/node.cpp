@@ -44,7 +44,7 @@ static constexpr size_t kMaxSeenPeers = 64;        // distinct peers remembered 
 static constexpr size_t kMaxConflictSlots = 2000;  // (sender, nonce) slots with competing txs
 static constexpr size_t kMaxPerConflictSlot = 4;
 
-enum class AdmitCode { Accepted, Known, Rejected, Invalid, ConflictNew, ConflictKnown };
+enum class AdmitCode { Accepted, Known, Rejected, Invalid, ConflictNew, ConflictKnown, Deferred };
 struct AdmitResult {
     AdmitCode code = AdmitCode::Invalid;
     Hash hash{};
@@ -292,6 +292,11 @@ public:
     int64_t last_p2p_sync_progress_ms = 0;
     int64_t mining_stall_latched_at_ms = 0;
     bool mining_sync_stall_latched = false;
+    // Mempool-only STARK verification budget. Reset every window. Consensus never reads it.
+    uint64_t stark_budget_window_start_ms = 0;
+    uint32_t stark_budget_global_used = 0;
+    uint32_t stark_budget_local_used = 0;
+    std::map<uint64_t, uint32_t> stark_budget_peer_used;
 
     explicit Node(NodeConfig c)
         : cfg(std::move(c)),
@@ -711,8 +716,8 @@ public:
                 continue;
             }
             Hash h = tx.hash();
-            auto res = try_admit(std::move(tx), false, 0, true);
-            if (res.code != AdmitCode::Accepted) store.delete_mempool(h);
+            auto res = try_admit(std::move(tx), false, 0, true, false);
+            if (res.code != AdmitCode::Accepted && res.code != AdmitCode::Deferred) store.delete_mempool(h);
         }
         for (const auto& [hash, txid] : pays) {
             if (auto it = withdrawals.find(hash); it != withdrawals.end()) it->second.payout_txid = txid;
@@ -2711,7 +2716,35 @@ public:
         if (tip().hash() != last_pruned_tip || now - last_prune_ms > 30000) prune_mempool(now);
     }
 
-    AdmitResult try_admit(Transaction tx, bool persist, uint64_t peer, bool local) {
+    void refresh_stark_budget(uint64_t now) {
+        const uint64_t window = cfg.mempool.stark_verify_window_ms == 0 ? 1000 : cfg.mempool.stark_verify_window_ms;
+        if (stark_budget_window_start_ms == 0 || now < stark_budget_window_start_ms ||
+            now - stark_budget_window_start_ms >= window) {
+            stark_budget_window_start_ms = now;
+            stark_budget_global_used = 0;
+            stark_budget_local_used = 0;
+            stark_budget_peer_used.clear();
+        }
+    }
+
+    bool stark_budget_allows(uint64_t peer, bool local, uint64_t now) {
+        refresh_stark_budget(now);
+        const uint32_t global_cap = cfg.mempool.stark_verify_global_budget;
+        const uint32_t local_reserve = cfg.mempool.stark_verify_local_reserve;
+        if (local) return stark_budget_global_used < global_cap + local_reserve;
+        if (stark_budget_global_used >= global_cap) return false;
+        const uint32_t peer_cap = cfg.mempool.stark_verify_peer_budget;
+        if (stark_budget_peer_used[peer] >= peer_cap) return false;
+        return true;
+    }
+
+    void stark_budget_consume(uint64_t peer, bool local) {
+        ++stark_budget_global_used;
+        if (local) ++stark_budget_local_used;
+        else ++stark_budget_peer_used[peer];
+    }
+
+    AdmitResult try_admit(Transaction tx, bool persist, uint64_t peer, bool local, bool enforce_budget = true) {
         Hash hash = tx.hash();
         if (included.count(hash)) {
             if (peer || local) note_seen(hash, peer, local);
@@ -2741,13 +2774,20 @@ public:
         uint64_t cur = state.account(tx.sender).nonce;
         if (tx.nonce < cur) return {AdmitCode::Rejected, hash, "nonce too low: account is at " + std::to_string(cur)};
         if (tx.nonce > cur + 32) return {AdmitCode::Rejected, hash, "nonce is too far ahead of the account"};
+        if (tx.is_stark()) {
+            try {
+                admission_check_stark_structure(tx, rules_v3, cfg.mempool.max_stark_proof_bytes);
+            } catch (const std::exception& e) {
+                return {AdmitCode::Invalid, hash, e.what()};
+            }
+        }
         try {
             tx.verify_signature(rules_v3);
         } catch (const Error& e) {
-            if (std::string(e.what()) == "bad signature") return {AdmitCode::Invalid, hash, "bad signature"};
-            return {AdmitCode::Invalid, hash, e.what()};
+            if (std::string(e.what()) == "bad signature") return {AdmitCode::Invalid, hash, "signature invalid"};
+            return {AdmitCode::Invalid, hash, "signature invalid"};
         } catch (const std::exception& e) {
-            return {AdmitCode::Invalid, hash, e.what()};
+            return {AdmitCode::Invalid, hash, "signature invalid"};
         }
         for (const auto& m : mempool) {
             if (m.tx.sender == tx.sender && m.tx.nonce == tx.nonce) {
@@ -2776,9 +2816,19 @@ public:
         } catch (const std::exception& e) {
             return {AdmitCode::Invalid, hash, e.what()};
         }
-        if (tx.is_stark()) {
+        if (tx.is_stark() && stark_op_carries_proof(tx.stark_op)) {
+            if (enforce_budget && !stark_budget_allows(peer, local, now_ms())) {
+                return {AdmitCode::Deferred, hash, "stark verification budget exceeded"};
+            }
+            if (enforce_budget) stark_budget_consume(peer, local);
             try {
-                admission_verify_stark_proof(tx, rules_v3);
+                admission_verify_stark_proof(tx, rules_v3, cfg.mempool.max_stark_proof_bytes);
+            } catch (const std::exception& e) {
+                return {AdmitCode::Invalid, hash, e.what()};
+            }
+        } else if (tx.is_stark()) {
+            try {
+                admission_verify_stark_proof(tx, rules_v3, cfg.mempool.max_stark_proof_bytes);
             } catch (const std::exception& e) {
                 return {AdmitCode::Invalid, hash, e.what()};
             }
@@ -3841,6 +3891,17 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.genesis_timestamp_ms = getu("root", "genesis_timestamp_ms", 0);
     auto ghex = get("root", "genesis_block_hex");
     if (!ghex.empty()) cfg.genesis_block_hex = ghex;
+    cfg.mempool.max_stark_proof_bytes = static_cast<size_t>(
+        getu("mempool", "max_stark_proof_bytes", kMaxStarkProofBytes));
+    if (cfg.mempool.max_stark_proof_bytes == 0 || cfg.mempool.max_stark_proof_bytes > kMaxStarkProofBytes)
+        cfg.mempool.max_stark_proof_bytes = kMaxStarkProofBytes;
+    cfg.mempool.stark_verify_global_budget =
+        static_cast<uint32_t>(getu("mempool", "stark_verify_global_budget", 32));
+    cfg.mempool.stark_verify_peer_budget = static_cast<uint32_t>(getu("mempool", "stark_verify_peer_budget", 8));
+    cfg.mempool.stark_verify_local_reserve =
+        static_cast<uint32_t>(getu("mempool", "stark_verify_local_reserve", 8));
+    cfg.mempool.stark_verify_window_ms = getu("mempool", "stark_verify_window_ms", 1000);
+    if (cfg.mempool.stark_verify_window_ms == 0) cfg.mempool.stark_verify_window_ms = 1000;
     cfg.fees.execution_fee = getu("fees", "execution_fee", 1);
     cfg.fees.anchor_vbytes = getu("fees", "anchor_vbytes", 202);
     cfg.fees.sat_per_vb = getu("fees", "sat_per_vb", 50);
@@ -4986,7 +5047,12 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"max_size", detail::kMaxMempool},
                       {"local", local},
                       {"conflict_slots", node.nonce_slots.size()},
-                      {"expiry_hours", detail::kMempoolExpiryMs / 3600000}};
+                      {"expiry_hours", detail::kMempoolExpiryMs / 3600000},
+                      {"max_stark_proof_bytes", node.cfg.mempool.max_stark_proof_bytes},
+                      {"stark_verify_global_budget", node.cfg.mempool.stark_verify_global_budget},
+                      {"stark_verify_peer_budget", node.cfg.mempool.stark_verify_peer_budget},
+                      {"stark_verify_local_reserve", node.cfg.mempool.stark_verify_local_reserve},
+                      {"stark_verify_window_ms", node.cfg.mempool.stark_verify_window_ms}};
         } else if (method == "tachyoncoin_getPeerInfo") {
             // Local RPC only (lists peer IPs); the public gateway does not forward it.
             nlohmann::json arr = nlohmann::json::array();
@@ -5600,6 +5666,12 @@ Hash Handle::admit(Transaction tx) {
     if (res.code != detail::AdmitCode::Accepted) throw Error(res.error);
     return res.hash;
 }
+std::string Handle::testing_admit(Transaction tx, uint64_t peer, bool local) {
+    std::lock_guard lock(shared->mu);
+    auto res = shared->node->try_admit(std::move(tx), true, peer, local);
+    if (res.code == detail::AdmitCode::Accepted) return {};
+    return res.error;
+}
 SubmitResult Handle::wait_tx(Hash hash, uint64_t timeout_ms) { return wait_for(*shared, hash, timeout_ms); }
 SubmitResult Handle::submit(Transaction tx) {
     auto hash = admit(std::move(tx));
@@ -5848,6 +5920,7 @@ Handle start(NodeConfig cfg) {
                 case detail::AdmitCode::ConflictKnown: return TxVerdict::Known;
                 case detail::AdmitCode::Rejected: return TxVerdict::Rejected;
                 case detail::AdmitCode::Invalid: return TxVerdict::Invalid;
+                case detail::AdmitCode::Deferred: return TxVerdict::Deferred;
             }
             return TxVerdict::Invalid;
         };

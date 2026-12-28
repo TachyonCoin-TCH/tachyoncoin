@@ -185,9 +185,17 @@ void static_check_cheap(const Transaction& tx, const std::string& chain_id, uint
 // TCH / xSAT the sender must cover if this transaction is applied. Used only by mempool admission.
 uint64_t tx_tch_debit(const Transaction& tx);
 uint64_t tx_xsat_debit(const Transaction& tx);
+// True for stark ops whose payload carries a STARK proof that admission verifies.
+bool stark_op_carries_proof(StarkOp op);
+// Cheap structural STARK checks for mempool admission: payload shape, proof size
+// against the mempool cap, deserialize, AIR kind, and public-input binding.
+// Does not run FRI. Admission only; consensus apply is unchanged.
+void admission_check_stark_structure(const Transaction& tx, bool rules_v3 = false,
+                                     size_t max_proof_bytes = kMaxStarkProofBytes);
 // Fully verify a v5 STARK proof (and reject a malformed stark payload). Admission only;
 // block execution still verifies proofs in apply. Does not change consensus validity.
-void admission_verify_stark_proof(const Transaction& tx, bool rules_v3 = false);
+void admission_verify_stark_proof(const Transaction& tx, bool rules_v3 = false,
+                                  size_t max_proof_bytes = kMaxStarkProofBytes);
 
 struct Schedule {
     std::vector<std::vector<Transaction>> waves;

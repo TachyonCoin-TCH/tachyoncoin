@@ -473,7 +473,7 @@ def test_mainnet_config_is_filled_locally_and_stays_safe():
             section.setdefault(current, {})[line.split("=")[0].strip()] = line.split("=", 1)[1].strip()
     assert section["[bridge]"]["enable"] == "false"
     assert section["[bridge]"]["sign_wifs"] == "[]"
-    anchor = [value for name, value in section.items() if name not in ("", "[consensus]", "[genesis]", "[keys]", "[bridge]", "[[genesis.allocations]]")]
+    anchor = [value for name, value in section.items() if name not in ("", "[consensus]", "[mempool]", "[genesis]", "[keys]", "[bridge]", "[[genesis.allocations]]")]
     assert len(anchor) == 1 and anchor[0]["enable"] == "false" and anchor[0]["allow_mainnet"] == "false"
     assert anchor[0]["rpc_url"] == '""'
     # Consensus numbers are the template's, untouched.

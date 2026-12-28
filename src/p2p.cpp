@@ -1008,6 +1008,8 @@ struct P2pNode::Impl {
             case TxVerdict::Rejected:
                 if (h != Hash{}) mark_bad(h);
                 break;
+            case TxVerdict::Deferred:
+                break;
             case TxVerdict::Invalid:
                 if (h != Hash{}) mark_bad(h);
                 misbehave(p, 10, "invalid tx");

@@ -5,6 +5,7 @@
 #include "tachyoncoin/fees.hpp"
 #include "tachyoncoin/network.hpp"
 #include "tachyoncoin/randomx.hpp"
+#include "tachyoncoin/stark.hpp"
 #include "tachyoncoin/state.hpp"
 #include "tachyoncoin/store.hpp"
 
@@ -23,6 +24,16 @@ struct FeeConfig {
     uint64_t sat_per_vb = 50;
     uint64_t spread_txs = 4096;
     FeeSchedule schedule() const { return {execution_fee, anchor_vbytes, sat_per_vb, spread_txs}; }
+};
+
+// Mempool admission policy only. Block validation ignores these limits and still
+// verifies every STARK proof in full.
+struct MempoolPolicy {
+    size_t max_stark_proof_bytes = kMaxStarkProofBytes;
+    uint32_t stark_verify_global_budget = 32;
+    uint32_t stark_verify_peer_budget = 8;
+    uint32_t stark_verify_local_reserve = 8;
+    uint64_t stark_verify_window_ms = 1000;
 };
 
 struct ConsensusConfig {
@@ -116,6 +127,7 @@ struct NodeConfig {
     KeysConfig keys;
     FeeConfig fees;
     BatchConfig batch;
+    MempoolPolicy mempool;
     ConsensusConfig consensus;
     std::optional<BitcoinConfig> bitcoin;
     std::optional<BridgeConfig> bridge;
@@ -168,6 +180,8 @@ public:
     std::tuple<uint64_t, uint64_t, uint64_t> supply() const;
     std::optional<BlockSummary> block_summary(uint64_t height) const;
     Hash admit(Transaction tx);
+    // Test-only: admit as a peer or local RPC caller. Returns the admission error, or empty on accept.
+    std::string testing_admit(Transaction tx, uint64_t peer, bool local);
     SubmitResult wait_tx(Hash hash, uint64_t timeout_ms);
     SubmitResult submit(Transaction tx);
     SubmitResult faucet(Pubkey to, uint64_t amount);

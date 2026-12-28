@@ -289,6 +289,11 @@ bool is_never_dialable(uint32_t ip) {
     uint8_t a = ip >> 24;
     return a == 0 || a >= 224;  // "this network", multicast, reserved, broadcast
 }
+bool is_loopback_host(const std::string& host) {
+    if (host == "::1" || host == "localhost" || host == "::ffff:127.0.0.1") return true;
+    auto v = ipv4_of(host);
+    return v && ((*v >> 24) == 127);
+}
 
 }  // namespace
 
@@ -414,6 +419,7 @@ struct P2pNode::Impl {
     std::map<std::string, Addr> addrs;
     std::map<std::string, int> per_ip;
     std::map<std::string, Score> scores;
+    std::set<std::string> ban_exempt_hosts;  // loopback + configured/static/seed peer hosts and IPs
     std::vector<std::thread> threads;
     std::atomic<int> inbound{0};
     std::atomic<int> outbound{0};
@@ -550,7 +556,48 @@ struct P2pNode::Impl {
         auto it = per_ip.find(ip);
         if (it != per_ip.end() && --it->second <= 0) per_ip.erase(it);
     }
+    bool ban_exempt_locked(const std::string& ip) const {
+        if (ip.empty()) return false;
+        if (is_loopback_host(ip)) return true;
+        if (ban_exempt_hosts.count(ip)) return true;
+        for (const auto& [id, a] : addrs) {
+            if (a.configured && (a.ep.host == ip || id == ip)) return true;
+        }
+        return false;
+    }
+    void remember_ban_exempt(const std::string& host) {
+        if (host.empty()) return;
+        std::vector<std::string> resolved;
+        if (ipv4_of(host) || is_loopback_host(host)) resolved.push_back(host);
+        else resolved = resolve_all(host);
+        std::lock_guard lock(mu);
+        ban_exempt_hosts.insert(host);
+        for (const auto& ip : resolved) {
+            ban_exempt_hosts.insert(ip);
+            auto it = scores.find(ip);
+            if (it != scores.end() && it->second.banned_until != 0) {
+                it->second.banned_until = 0;
+                dirty = true;
+            }
+        }
+        auto hit = scores.find(host);
+        if (hit != scores.end() && hit->second.banned_until != 0) {
+            hit->second.banned_until = 0;
+            dirty = true;
+        }
+    }
+    void remember_configured_exemptions() {
+        std::vector<std::string> configured = cfg.connect;
+        configured.insert(configured.end(), cfg.addnode.begin(), cfg.addnode.end());
+        configured.insert(configured.end(), cfg.seed_nodes.begin(), cfg.seed_nodes.end());
+        remember_ban_exempt("127.0.0.1");
+        remember_ban_exempt("::1");
+        for (const auto& raw : configured) {
+            if (auto ep = parse_endpoint(raw, cfg.default_port)) remember_ban_exempt(ep->host);
+        }
+    }
     bool banned_locked(const std::string& ip) const {
+        if (ban_exempt_locked(ip)) return false;
         auto it = scores.find(ip);
         return it != scores.end() && it->second.banned_until > static_cast<int64_t>(now_ms());
     }
@@ -563,8 +610,12 @@ struct P2pNode::Impl {
         return it == scores.end() ? 0 : it->second.score;
     }
     // Basic ban scoring: points decay 1 per minute; reaching 100 bans the IP for 24 h.
+    // Loopback and explicitly configured/seed peers are scored and may be dropped, but
+    // never receive a persisted 24 h ban (IONOS seed peers must not lock each other out).
     void misbehave(const std::shared_ptr<Peer>& p, int points, const std::string& why) {
         bool ban = false;
+        bool drop = false;
+        bool exempt = false;
         {
             std::lock_guard lock(mu);
             auto& s = scores[p->ip];
@@ -572,14 +623,27 @@ struct P2pNode::Impl {
             if (s.updated) s.score = std::max<int64_t>(0, s.score - (now - s.updated) / 60000);
             s.updated = now;
             s.score += points;
-            if (s.score >= kBanThreshold && s.banned_until <= now) {
-                s.banned_until = now + kBanMs;
-                ban = true;
-                dirty = true;
+            exempt = ban_exempt_locked(p->ip);
+            if (s.score >= kBanThreshold) {
+                drop = true;
+                if (exempt) {
+                    if (s.banned_until != 0) {
+                        s.banned_until = 0;
+                        dirty = true;
+                    }
+                } else if (s.banned_until <= now) {
+                    s.banned_until = now + kBanMs;
+                    ban = true;
+                    dirty = true;
+                }
             }
         }
         if (ban) {
             log_line("warn", "p2p: banned " + p->ip + " for 24h (" + why + ")");
+        } else if (drop && exempt) {
+            log_line("warn", "p2p: dropping exempt peer " + p->ip + " without a 24h ban (" + why + ")");
+        }
+        if (drop) {
             std::lock_guard w(p->wmu);
             if (p->fd >= 0) ::shutdown(p->fd, SHUT_RDWR);
         }
@@ -808,8 +872,10 @@ struct P2pNode::Impl {
                 for (const auto& e : j["banned"]) {
                     if (!e.is_object() || !e.contains("ip") || !e["ip"].is_string() || !e.contains("until") || !e["until"].is_number_integer()) continue;
                     int64_t until = e["until"].get<int64_t>();
-                    if (until > now && until < now + 2 * kBanMs && ipv4_of(e["ip"].get<std::string>()))
-                        scores[e["ip"].get<std::string>()].banned_until = until;
+                    auto ip = e["ip"].get<std::string>();
+                    if (until > now && until < now + 2 * kBanMs && ipv4_of(ip) && !is_loopback_host(ip) &&
+                        !ban_exempt_locked(ip))
+                        scores[ip].banned_until = until;
                 }
             }
         } catch (...) {
@@ -828,7 +894,8 @@ struct P2pNode::Impl {
                 j["peers"].push_back({{"addr", id}, {"last_success", a.last_success}, {"fails", a.fails}});
             }
             for (const auto& [ip, s] : scores)
-                if (s.banned_until > now) j["banned"].push_back({{"ip", ip}, {"until", s.banned_until}});
+                if (s.banned_until > now && !ban_exempt_locked(ip))
+                    j["banned"].push_back({{"ip", ip}, {"until", s.banned_until}});
         }
         try {
             std::string tmp = cfg.peers_file + ".tmp";
@@ -2179,8 +2246,12 @@ struct P2pNode::Impl {
         std::vector<std::string> configured = cfg.connect;
         configured.insert(configured.end(), cfg.addnode.begin(), cfg.addnode.end());
         configured.insert(configured.end(), cfg.seed_nodes.begin(), cfg.seed_nodes.end());
+        remember_configured_exemptions();
         for (const auto& raw : configured)
-            if (auto ep = parse_endpoint(raw, cfg.default_port)) add_addr(*ep, true);
+            if (auto ep = parse_endpoint(raw, cfg.default_port)) {
+                remember_ban_exempt(ep->host);
+                add_addr(*ep, true);
+            }
         while (!stop.load()) {
             int64_t now = mono_ms();
             // DNS seeds: every A record becomes a gossip-grade candidate. Refresh every 30 min,
@@ -2493,6 +2564,7 @@ void P2pNode::start() {
     impl_->listen_fd = fd;
     impl_->bound = impl_->cfg.bind_host + ":" + std::to_string(ntohs(addr.sin_port));
     impl_->identity = P2pIdentity::load_or_create(impl_->cfg.identity_file);
+    impl_->remember_configured_exemptions();
     impl_->load_peers();
     impl_->track(std::thread([this] { impl_->accept_loop(); }));
     impl_->track(std::thread([this] { impl_->maintain(); }));
@@ -2564,7 +2636,7 @@ P2pStats P2pNode::stats() const {
     std::lock_guard lock(impl_->mu);
     s.known_addresses = impl_->addrs.size();
     for (const auto& [ip, sc] : impl_->scores)
-        if (sc.banned_until > static_cast<int64_t>(now_ms())) ++s.banned;
+        if (sc.banned_until > static_cast<int64_t>(now_ms()) && !impl_->ban_exempt_locked(ip)) ++s.banned;
     s.inbound = impl_->inbound.load();
     s.outbound = impl_->outbound.load();
     s.persistent_peers = 0;

@@ -51,5 +51,8 @@ bool randomx_dataset_allocated();
 void randomx_prepare_fast(const Hash& seed);
 Hash randomx_current_seed();
 void randomx_shutdown();
+// Live thread-local RandomX VMs (light + fast). Used by tests to confirm
+// short-lived threads destroy their 2 MiB scratchpads on exit.
+int randomx_live_vm_count();
 
 }  // namespace tachyoncoin

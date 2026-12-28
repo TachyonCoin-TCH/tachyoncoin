@@ -52,7 +52,9 @@ python3 pool/tachyon_pool.py \
 
 Defaults: PPLNS with a 1% pool fee, minimum payout 1 TCH, payouts after 6
 confirmations and at least 60 seconds, share difficulty multiplier 4, and a
-minimum share difficulty of 16 (never harder than the live network). The pool
+minimum share difficulty of 16. Per-worker vardiff may rise above the live
+network difficulty so a fast rig is not stuck at the 16-hash floor; every
+accepted share is still checked against the network block target. The pool
 rejects stale-tip shares before RandomX verification, retargets per-worker
 share difficulty toward one share every 8 seconds, and keeps the existing
 `/api/pool/stats` keys while also publishing MiningPoolStats aliases

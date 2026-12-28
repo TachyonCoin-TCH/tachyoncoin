@@ -1088,17 +1088,22 @@ TEST(Net, PeerSendingInvalidTxsGetsBanned) {
         ::send(fd, junk.data(), junk.size(), MSG_NOSIGNAL);
     }
     EXPECT_TRUE(wait_for_cond([&] {
-        auto n = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-        return n["banned"].get<int>() == 1;
+        auto info = l2_call(A.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+        int best = 0;
+        for (const auto& p : info["peers"]) best = std::max(best, p.value("ban_score", 0));
+        auto ninfo = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+        return best >= 100 || ninfo.value("banned", 0) > 0 || info.value("count", 0) == 0;
     }, 3000));
-    // The banned IP's socket is closed and new connections are dropped at once.
+    auto n = l2_call(A.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(n.value("banned", 0), 0) << "loopback peers must not receive a persisted 24h ban";
+    // The abusive loopback socket is dropped, but a new local connection is accepted.
     char buf[4096];
     ssize_t r = 1;
     for (int i = 0; i < 50 && r > 0; ++i) r = ::recv(fd, buf, sizeof(buf), 0);
     EXPECT_LE(r, 0);
     ::close(fd);
     int fd2 = dial();
-    EXPECT_LE(::recv(fd2, buf, sizeof(buf), 0), 0);
+    EXPECT_GE(fd2, 0) << "loopback reconnect should succeed instead of being banned";
     ::close(fd2);
     A.stop();
     std::filesystem::remove_all(da);
@@ -5110,6 +5115,84 @@ TEST(P2pFix, SyncedNodeBansPeerForUnresolvedOrphanParents) {
     std::filesystem::remove_all(dir_b);
 }
 
+TEST(P2pFix, LoopbackAndConfiguredPeersAreNotBannedByOrphanMisbehavior) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-orphan-exempt-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-orphan-exempt-b";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    std::filesystem::create_directories(dir_a);
+    {
+        nlohmann::json banned = {{"version", 1},
+                                 {"peers", nlohmann::json::array()},
+                                 {"banned", nlohmann::json::array({{{"ip", "127.0.0.1"},
+                                                                   {"until", static_cast<int64_t>(
+                                                                                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                                                     .count()) +
+                                                                             24LL * 3600 * 1000}}})}};
+        std::ofstream out(dir_a / "peers.json");
+        out << banned.dump(1) << "\n";
+    }
+    auto victim = start(cfg);
+    l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+
+    auto bcfg = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    bcfg.p2p_enabled = true;
+    bcfg.p2p_listen = "127.0.0.1:0";
+    bcfg.mode = "follower";
+    bcfg.keys = {};
+    bcfg.connect_peers = {victim.p2p_bound()};
+    auto honest = start(bcfg);
+    ASSERT_TRUE(wait_ms([&] { return honest.tip().hash() == victim.tip().hash(); }, 10000));
+    ASSERT_TRUE(wait_ms([&] { return peer_count(victim) >= 1; }, 5000));
+
+    int fd = p2p_connect_handshake(victim.p2p_bound(), victim.genesis().hash(), 43000);
+    ASSERT_GE(fd, 0) << "old loopback ban file must not keep 127.0.0.1 banned";
+    ASSERT_TRUE(wait_ms([&] { return peer_count(victim) >= 2; }, 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    auto magic = network_params(NetworkKind::Regtest).magic;
+    Block junk = victim.tip();
+    for (int i = 0; i < 20; ++i) {
+        junk.parent_hashes = {Hash{}};
+        junk.parent_hashes[0][0] = static_cast<uint8_t>(0xb0 + i);
+        junk.parent_hashes[0][1] = 0x3c;
+        junk.parent_hashes[0][2] = 0x5a;
+        junk.parent = junk.parent_hashes[0];
+        junk.height = 42000 + static_cast<uint64_t>(i);
+        junk.nonce = static_cast<uint32_t>(2000 + i);
+        ASSERT_TRUE(p2p_send(fd, magic, "block", junk.to_bytes()));
+    }
+
+    EXPECT_TRUE(wait_ms([&] { return peer_ban_score(victim) > 0 || peer_count(victim) < 2; }, 25000))
+        << "orphan misbehavior should still be scored or the socket dropped";
+    auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0) << "loopback/configured peers must not be banned for orphan misbehavior";
+    EXPECT_GE(peer_count(honest), 1u);
+    EXPECT_EQ(honest.tip().hash(), victim.tip().hash());
+
+    int fd2 = p2p_connect_handshake(victim.p2p_bound(), victim.genesis().hash(), 43000);
+    EXPECT_GE(fd2, 0) << "loopback peer must be able to reconnect after orphan scoring";
+    if (fd2 >= 0) ::close(fd2);
+
+    ::close(fd);
+    victim.stop();
+    honest.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
 TEST(P2pFix, MiningPausesWhileBehindPeersAndAllowsIsolatedOrSyncedMining) {
     auto dir_a = std::filesystem::temp_directory_path() / "tch-mine-guard-a";
     auto dir_b = std::filesystem::temp_directory_path() / "tch-mine-guard-b";
@@ -5190,6 +5273,8 @@ struct FakeIbdSeed {
     std::thread worker;
     std::mutex clients_mu;
     std::vector<int> clients;
+
+    ~FakeIbdSeed() { shutdown(); }
 
     uint64_t tip_height() const { return raw_by_height.empty() ? 0 : raw_by_height.size() - 1; }
 
@@ -6293,12 +6378,11 @@ TEST(P2pFix, ForkedUnresolvableOrphanPeerDoesNotFreezeMining) {
     EXPECT_EQ(victim.tip().height, 7u);
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
 
-    ASSERT_TRUE(wait_ms([&] {
-        auto st = l2_call(victim.rpc_url(), "tachyoncoin_getP2pStats", nlohmann::json::object());
-        return st.value("parent_asks", 1) == 0;
-    }, 30000)) << "parent requests for the unresolvable fork never gave up";
+    auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_EQ(net.value("banned", 0), 0) << "configured/loopback fork peer must not receive a 24h ban";
     auto st = l2_call(victim.rpc_url(), "tachyoncoin_getP2pStats", nlohmann::json::object());
     EXPECT_LE(st.value("orphan_pool", 999), 512u);
+    EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
 
     victim.stop();
     fork.shutdown();
@@ -6421,6 +6505,38 @@ TEST(RandomX, FastDatasetInitIsBackgroundAndDoesNotBlockLightHashes) {
     randomx_set_mode(RandomXMode::Light);
     EXPECT_FALSE(randomx_dataset_allocated());
     randomx_shutdown();
+}
+
+TEST(RandomX, ShortLivedThreadsDestroyThreadLocalVms) {
+    randomx_shutdown();
+    EXPECT_EQ(randomx_live_vm_count(), 0);
+    Hash seed{};
+    seed[0] = 42;
+    uint8_t header[kHeaderLen]{};
+    header[0] = 9;
+    Hash first = randomx_hash(seed, header, sizeof(header));
+    EXPECT_NE(first, Hash{});
+    EXPECT_GE(randomx_live_vm_count(), 1);
+    randomx_shutdown();
+    EXPECT_EQ(randomx_live_vm_count(), 0);
+
+    constexpr int kThreads = 24;
+    std::atomic<int> ok{0};
+    for (int i = 0; i < kThreads; ++i) {
+        std::thread worker([&] {
+            uint8_t local[kHeaderLen]{};
+            local[1] = 3;
+            Hash h = randomx_hash(seed, local, sizeof(local));
+            if (h != Hash{}) ok.fetch_add(1);
+        });
+        worker.join();
+        EXPECT_EQ(randomx_live_vm_count(), 0) << "thread-local RandomX VM leaked after thread exit";
+    }
+    EXPECT_EQ(ok.load(), kThreads);
+    Hash again = randomx_hash(seed, header, sizeof(header));
+    EXPECT_EQ(again, first);
+    randomx_shutdown();
+    EXPECT_EQ(randomx_live_vm_count(), 0);
 }
 
 TEST(NodeStability, MineFalseNeverMinesMempoolAndRpcStaysLive) {

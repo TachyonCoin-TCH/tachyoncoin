@@ -237,7 +237,9 @@ The miner is a single page under `ui/`. A loopback bridge serves it, holds the w
 
 ## Wallets and post-quantum signatures
 
-New wallets created by `tachyoncoin-wallet keygen`, the miner screen, and the miner package default to ML-DSA-44. Those addresses start with `tchq1`. Pass `--type tch1` (or `--ed25519`) to `keygen` to make a legacy `tch1` wallet. The miner screen LEGACY KEY button does the same. `TACHYON_WALLET_TYPE=tch1 ./start-miner.sh` makes a legacy miner wallet on the first start. Existing Ed25519 wallets keep loading, signing, and receiving.
+New wallets created by `tachyoncoin-wallet keygen`, the miner screen, and the miner package default to ML-DSA-44. Those addresses start with `tchq1`. Pass `--type tch1` (or `--ed25519`) to `keygen` to make a legacy `tch1` wallet. The miner screen LEGACY KEY button does the same. `TACHYON_WALLET_TYPE=tch1 ./start-miner.sh` makes a legacy miner wallet on the first start. `./start-miner.sh tchq1...` and `./start-miner.sh tch1...` both accept a payout address after checksum and account-type checks. Existing Ed25519 wallets keep loading, signing, and receiving.
+
+Build the downloadable solo miner zip with `./scripts/pack-miner-zip.sh`. After packing, put the printed SHA-256 into `miner-package/install.sh` and the Mine page, then redistribute `tachyoncoin-miner-mainnet.zip` and `install.sh`.
 
 ML-DSA-44 has been consensus-active on mainnet since block 12,300. Live nodes already accept a transfer to a `tchq1` address and a later ML-DSA-44 spend from that address. This change does not alter consensus rules.
 

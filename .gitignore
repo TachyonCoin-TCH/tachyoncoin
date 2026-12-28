@@ -29,6 +29,8 @@ dist/
 *.log
 logs/
 mainnet/
+!miner-package/mainnet/
+!miner-package/mainnet/**
 testnet/
 regtest/
 mainnet-keys/

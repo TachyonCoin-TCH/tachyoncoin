@@ -158,6 +158,11 @@ def test_solo_payout_scripts_accept_tchq1():
     assert "--type tchq1|tch1" in minerwallet
     start_miner_text = (ROOT.parent / "miner-package" / "start-miner.sh").read_text()
     assert 'TACHYON_WALLET_TYPE:-tchq1' in start_miner_text
+    assert "^tch1[0-9a-f]{72}$" not in start_miner_text
+    start_mining = (ROOT / "start-mining.sh").read_text()
+    assert 're.fullmatch(r"tch1[0-9a-f]{72}"' not in start_mining
+    check_miner = (ROOT.parent / "miner-package" / "check-miner.sh").read_text()
+    assert "tchq1" in check_miner
     html = (ROOT / "static" / "index.html").read_text()
     assert "LEGACY KEY" in html
     js = (ROOT / "static" / "app.js").read_text()
@@ -264,6 +269,68 @@ def test_miner_resolve_defaults_to_tchq1_and_type_tch1_still_works():
     legacy_addr = legacy.stdout.split()[0]
     assert legacy_addr.startswith("tch1")
     assert not legacy_addr.startswith("tchq1")
+
+
+def test_solo_miner_launcher_accepts_tchq1_and_tch1_and_rejects_bad_checksum():
+    import subprocess
+
+    start = ROOT.parent / "miner-package" / "start-miner.sh"
+    good_pq = "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6"
+    good_legacy = "tch139704244c161bdb256beba1b9ddebb79b571538f74c3fb89967cbb520b46b22d82f599e1"
+    decode_address(good_pq)
+    decode_address(good_legacy)
+    bad_pq = good_pq[:-1] + ("0" if good_pq[-1] != "0" else "1")
+    bad_legacy = good_legacy[:-1] + ("0" if good_legacy[-1] != "0" else "1")
+
+    def run(addr):
+        return subprocess.run(
+            ["bash", str(start), addr],
+            cwd=str(ROOT.parent / "miner-package"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for bad in (bad_pq, bad_legacy, "tchq1notanaddress", "tch1" + ("a" * 72)):
+        proc = run(bad)
+        assert proc.returncode == 2, (bad, proc.returncode, proc.stderr)
+        assert "not a TachyonCoin address" in proc.stderr
+
+    # Valid addresses are accepted by the same checksum and account-type check
+    # the launcher uses. Do not start a node from this unit test.
+    decode_address(good_pq)
+    decode_address(good_legacy)
+    start_text = start.read_text()
+    assert "decode_address(sys.argv[1])" in start_text
+
+
+def test_pack_miner_zip_defaults_to_tchq1_and_accepts_both_address_types():
+    import subprocess
+    import zipfile
+
+    pack = ROOT.parent / "scripts" / "pack-miner-zip.sh"
+    out = Path("/tmp/tachyoncoin-miner-mainnet-test.zip")
+    if out.exists():
+        out.unlink()
+    proc = subprocess.run(["bash", str(pack), str(out)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert out.is_file()
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+        start = zf.read("tachyoncoin-miner/start-miner.sh").decode()
+        wallet = zf.read("tachyoncoin-miner/ui/wallet.py").decode()
+        minerwallet = zf.read("tachyoncoin-miner/ui/minerwallet.py").decode()
+        start_mining = zf.read("tachyoncoin-miner/ui/start-mining.sh").decode()
+        check = zf.read("tachyoncoin-miner/check-miner.sh").decode()
+    assert "tachyoncoin-miner/ui/wallet.py" in names
+    assert "tachyoncoin-miner/ui/minerwallet.py" in names
+    assert "decode_address" in start
+    assert "^tch1[0-9a-f]{72}$" not in start
+    assert 'DEFAULT_SCHEME = SCHEME_MLDSA44' in wallet
+    assert "tchq1" in minerwallet
+    assert "decode_address(payout)" in start_mining
+    assert "tchq1" in check
+    assert 're.fullmatch(r"tch1[0-9a-f]{72}"' not in start_mining
 
 
 def test_sync_guard_pauses_mining_while_behind_peers():
@@ -1067,6 +1134,8 @@ if __name__ == "__main__":
     test_solo_payout_scripts_accept_tchq1()
     test_wallet_cli_default_is_tchq1_and_explicit_tch1_still_works()
     test_miner_resolve_defaults_to_tchq1_and_type_tch1_still_works()
+    test_solo_miner_launcher_accepts_tchq1_and_tch1_and_rejects_bad_checksum()
+    test_pack_miner_zip_defaults_to_tchq1_and_accepts_both_address_types()
     test_sync_guard_pauses_mining_while_behind_peers()
     test_sync_guard_ignores_single_outlier_peer_height()
     test_sync_guard_stall_unconnectable_peer_does_not_deadlock()

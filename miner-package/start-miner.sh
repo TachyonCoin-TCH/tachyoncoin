@@ -31,7 +31,7 @@ except Exception:
 PY
   then
     echo "That is not a TachyonCoin address. New wallets start with tchq1 (77 characters). Legacy wallets start with tch1 (76 characters)." >&2
-    echo "Copy it again from the Receive screen of the wallet. Rewards sent to a mistyped address would be lost." >&2
+    echo "The prefix, length, hex, checksum, and account type must all match. Copy the address again from the Receive screen. Rewards sent to a mistyped address would be lost." >&2
     exit 2
   fi
   MODE="given"

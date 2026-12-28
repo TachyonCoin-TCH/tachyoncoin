@@ -1,2 +1,4 @@
 tachyoncoin-miner mainnet package
-source commit b7182c2 + miner screen fix 778c4e8 + one-command local wallet + sync-before-mining (Dec 14, 2026)
+source: current repository tree
+New local miner wallets default to ML-DSA-44 tchq1 addresses.
+Legacy tch1 wallets and payout addresses remain supported.

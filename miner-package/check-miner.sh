@@ -51,7 +51,7 @@ try:
 except SystemExit:
     print("Peers:         (this node is older than the network update)")
 text = open(sys.argv[1]).read()
-m = re.search(r'(?m)^miner_payout = "((?:tchq1|tch1)[0-9a-f]{72})"', text)
+m = re.search(r'(?m)^miner_payout = "((?:ttchq1|rtchq1|tchq1|ttch1|rtch1|tch1)[0-9a-f]{72})"', text)
 if m:
     acct = call("tachyoncoin_getAccount", {"address": m.group(1)})
     print("Payout wallet:", m.group(1))

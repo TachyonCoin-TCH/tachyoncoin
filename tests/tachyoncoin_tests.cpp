@@ -7451,3 +7451,171 @@ TEST(PoolMining, LiveTipTemplateSurvivesRepeatedGetBlockTemplate) {
     leader.stop();
     std::filesystem::remove_all(dir);
 }
+
+TEST(SoloMining, ExampleTchq1AddressIsValidOffCurvePayout) {
+    constexpr const char* kExample =
+        "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6";
+    auto id = decode_address(kExample);
+    EXPECT_TRUE(is_pq_account(id));
+    EXPECT_FALSE(ed25519_on_curve(id));
+    EXPECT_EQ(encode_address(id), kExample);
+    EXPECT_EQ(decode_address(encode_address_for(NetworkKind::Testnet, id)), id);
+    EXPECT_EQ(decode_address(encode_address_for(NetworkKind::Regtest, id)), id);
+    EXPECT_EQ(encode_address_for(NetworkKind::Testnet, id).rfind("ttchq1", 0), 0u);
+    EXPECT_EQ(encode_address_for(NetworkKind::Regtest, id).rfind("rtchq1", 0), 0u);
+
+    auto cfg = NodeConfig::from_toml(std::string("network = \"regtest\"\nchain_id = \"tachyoncoin-regtest\"\n"
+                                                 "data_dir = \"/tmp/tch-solo-parse\"\nminer_payout = \"") +
+                                     kExample + "\"\n");
+    ASSERT_TRUE(cfg.miner_payout.has_value());
+    EXPECT_EQ(*cfg.miner_payout, id);
+
+    auto legacy = Keypair::generate();
+    auto legacy_cfg = NodeConfig::from_toml(std::string("network = \"regtest\"\nchain_id = \"tachyoncoin-regtest\"\n"
+                                                        "data_dir = \"/tmp/tch-solo-parse-legacy\"\nminer_payout = \"") +
+                                            legacy.address() + "\"\n");
+    ASSERT_TRUE(legacy_cfg.miner_payout.has_value());
+    EXPECT_EQ(*legacy_cfg.miner_payout, legacy.public_key);
+}
+
+TEST(SoloMining, GeneratePaysExampleTchq1AddressAndAllowsSpend) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-solo-tchq1-generate";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    constexpr const char* kExample =
+        "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6";
+    auto payout = decode_address(kExample);
+    auto miner = PqKeypair::generate();
+
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                          "pq_activation_height = 1\ndefi_activation_height = 1\nmine = false\n");
+    text = std::string("miner_payout = \"") + miner.address() + "\"\n" + text;
+    auto leader = start(NodeConfig::from_toml(text));
+
+    auto generated = l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    ASSERT_EQ(generated["blocks"].size(), 1u);
+    auto block = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(block["miner"].get<std::string>(), miner.address());
+    auto mined = l2_call(leader.rpc_url(), "tachyoncoin_getAccount", {{"address", miner.address()}});
+    EXPECT_EQ(mined["account_type"].get<std::string>(), "pq-mldsa44");
+    EXPECT_EQ(std::stoull(mined["balance"].get<std::string>()), 50 * kDecimals);
+
+    auto head = l2_call(leader.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    const std::string chain_id = head["chain_id"].get<std::string>();
+    const uint64_t min_fee = std::stoull(head["min_fee"].get<std::string>());
+    auto spend = Transaction::transfer(miner.account_id, payout, 1 * kDecimals, min_fee, 0, chain_id);
+    spend.sign_pq(miner);
+    auto raw = spend.to_bytes();
+    auto sent = l2_call(leader.rpc_url(), "tachyoncoin_sendTransaction", {{"tx", hex_encode(raw.data(), raw.size())}});
+    EXPECT_EQ(sent["status"].get<std::string>(), "pending");
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto credited = l2_call(leader.rpc_url(), "tachyoncoin_getAccount", {{"address", kExample}});
+    EXPECT_EQ(credited["address"].get<std::string>(), kExample);
+    EXPECT_EQ(credited["account_type"].get<std::string>(), "pq-mldsa44");
+    EXPECT_EQ(std::stoull(credited["balance"].get<std::string>()), 1 * kDecimals);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SoloMining, TemplateSubmitPaysExampleTchq1AndKeepsLegacyPayout) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-solo-tchq1-template";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    constexpr const char* kExample =
+        "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6";
+    auto payout = decode_address(kExample);
+    auto regtest_form = encode_address_for(NetworkKind::Regtest, payout);
+
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                          "pq_activation_height = 1\nmine = false\n");
+    text = std::string("miner_payout = \"") + regtest_form + "\"\n" + text;
+    auto leader = start(NodeConfig::from_toml(text));
+
+    auto tpl = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", {{"miner", kExample}});
+    EXPECT_EQ(tpl["miner"].get<std::string>(), kExample);
+    auto header = hex_decode(tpl.at("header_hex").get<std::string>());
+    auto nonce = mine_nonce(header.data(), header.size(), tpl.at("bits").get<uint32_t>());
+    ASSERT_TRUE(nonce.has_value());
+    auto submitted = l2_call(leader.rpc_url(), "tachyoncoin_submitBlock",
+                             {{"template_id", tpl.at("template_id")}, {"nonce", *nonce}});
+    EXPECT_EQ(submitted["accepted"], true);
+    EXPECT_EQ(submitted["miner"].get<std::string>(), kExample);
+    auto credited = l2_call(leader.rpc_url(), "tachyoncoin_getAccount", {{"address", kExample}});
+    EXPECT_EQ(std::stoull(credited["balance"].get<std::string>()), 50 * kDecimals);
+
+    auto legacy = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", {{"miner", seq.address()}});
+    EXPECT_EQ(legacy["miner"].get<std::string>(), seq.address());
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SoloMining, PreActivationRejectsTchq1MinerPayout) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-solo-tchq1-preactivation";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    constexpr const char* kExample =
+        "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6";
+
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                          "pq_activation_height = 5\nmine = false\n");
+    text = std::string("miner_payout = \"") + kExample + "\"\n" + text;
+    auto leader = start(NodeConfig::from_toml(text));
+    EXPECT_THROW(l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}), std::exception);
+    EXPECT_EQ(leader.tip().height, 0u);
+
+    auto legacy_text = node_toml(dir / "legacy", "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                                 "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                                 "pq_activation_height = 5\nmine = false\n");
+    legacy_text = std::string("miner_payout = \"") + seq.address() + "\"\n" + legacy_text;
+    auto legacy = start(NodeConfig::from_toml(legacy_text));
+    EXPECT_NO_THROW(l2_call(legacy.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
+    auto block = l2_call(legacy.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(block["miner"].get<std::string>(), seq.address());
+
+    leader.stop();
+    legacy.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SoloMining, DagGeneratePaysTchq1Address) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-solo-tchq1-dag";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    constexpr const char* kExample =
+        "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6";
+
+    auto text = node_toml(dir, "127.0.0.1:0", "leader", "", seq, prover, faucet, fed, "",
+                          "[consensus]\nhalving_interval = 300000\npow_limit_bits = 545259519\n"
+                          "pq_activation_height = 1\ndefi_activation_height = 1\n"
+                          "randomx_activation_height = 1\nrandomx_start_bits = 545259504\nrandomx_mode = light\n"
+                          "dag_activation_height = 1\nstark_activation_height = 1\nghostdag_k = 18\nmine = false\n");
+    text = std::string("miner_payout = \"") + kExample + "\"\n" + text;
+    auto leader = start(NodeConfig::from_toml(text));
+    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    auto block = l2_call(leader.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(block["miner"].get<std::string>(), kExample);
+    auto credited = l2_call(leader.rpc_url(), "tachyoncoin_getAccount", {{"address", kExample}});
+    EXPECT_GT(std::stoull(credited["balance"].get<std::string>()), 0u);
+    auto tpl = l2_call(leader.rpc_url(), "tachyoncoin_getBlockTemplate", {{"miner", kExample}});
+    EXPECT_EQ(tpl["miner"].get<std::string>(), kExample);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}

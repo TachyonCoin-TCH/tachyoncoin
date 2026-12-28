@@ -14,22 +14,22 @@ fi
 ADDR="${1:-${TACHYON_PAYOUT:-}}"
 MODE=""
 if [[ -n "$ADDR" ]]; then
-  if [[ ! "$ADDR" =~ ^(tchq1|tch1)[0-9a-f]{72}$ ]]; then
-    echo "That is not a TachyonCoin address. New wallets start with tchq1 (77 characters). Legacy wallets start with tch1 (76 characters)." >&2
-    echo "Copy it again from the Receive screen of the wallet." >&2
-    exit 2
-  fi
-
   if ! python3 - "$ADDR" <<'PY'
-import hashlib, sys
-addr = sys.argv[1]
-prefix = "tchq1" if addr.startswith("tchq1") else "tch1"
-a = addr[len(prefix):]
-c = hashlib.sha256(hashlib.sha256(bytes.fromhex(a[:64])).digest()).digest()[:4].hex()
-sys.exit(0 if c == a[64:] else 1)
+import sys
+from pathlib import Path
+here = Path.cwd()
+for candidate in (here / "ui", here.parent / "ui"):
+    if (candidate / "wallet.py").is_file():
+        sys.path.insert(0, str(candidate))
+        break
+from wallet import decode_address
+try:
+    decode_address(sys.argv[1])
+except Exception:
+    sys.exit(1)
 PY
   then
-    echo "The checksum of that address is wrong, so it has a typo or a missing character." >&2
+    echo "That is not a TachyonCoin address. New wallets start with tchq1 (77 characters). Legacy wallets start with tch1 (76 characters)." >&2
     echo "Copy it again from the Receive screen of the wallet. Rewards sent to a mistyped address would be lost." >&2
     exit 2
   fi

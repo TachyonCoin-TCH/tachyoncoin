@@ -83,6 +83,26 @@ def test_address_roundtrip_and_amounts():
         raise AssertionError("expected rejection")
     except ValueError:
         pass
+    example = "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6"
+    raw = decode_address(example)
+    assert encode_address(raw) == example
+    assert encode_address(raw, "ttchq1").startswith("ttchq1")
+    assert encode_address(raw, "rtchq1").startswith("rtchq1")
+    assert decode_address(encode_address(raw, "ttchq1")) == raw
+    assert decode_address(encode_address(raw, "rtchq1")) == raw
+
+
+def test_solo_payout_scripts_accept_tchq1():
+    example = "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6"
+    decode_address(example)
+    start_miner = (ROOT.parent / "miner-package" / "start-miner.sh").read_text()
+    assert "decode_address" in start_miner
+    start_mining = (ROOT / "start-mining.sh").read_text()
+    assert "decode_address(payout)" in start_mining
+    guide = (ROOT.parent / "miner-package" / "MINING-GUIDE.md").read_text()
+    assert "tchq1PASTE_YOUR_ADDRESS_HERE" in guide
+    minerwallet = (ROOT.parent / "miner-package" / "ui" / "minerwallet.py").read_text()
+    assert "tchq1" in minerwallet
 
 
 def test_sync_guard_pauses_mining_while_behind_peers():
@@ -416,6 +436,12 @@ def test_node_config_testnet_and_regtest():
     assert 'miner_payout = "' + wallet.address + '"' in text
     assert 'listen = "127.0.0.1:29732"' in text
     assert "mainnet" not in text
+    pq = Wallet.generate()
+    pq_path = write_leader(Path("/tmp/tachyon-ui-nodecfg-pq"), pq, "regtest")
+    pq_text = pq_path.read_text()
+    assert pq.address.startswith("tchq1")
+    assert 'miner_payout = "' + pq.address + '"' in pq_text
+    assert "pq_activation_height = 1" in pq_text
 
 
 def test_mainnet_config_is_filled_locally_and_stays_safe():
@@ -790,6 +816,7 @@ if __name__ == "__main__":
     test_rfc_ed25519()
     test_default_wallet_is_mldsa44_and_legacy_ed25519_still_loads()
     test_address_roundtrip_and_amounts()
+    test_solo_payout_scripts_accept_tchq1()
     test_sync_guard_pauses_mining_while_behind_peers()
     test_sync_guard_ignores_single_outlier_peer_height()
     test_sync_guard_stall_unconnectable_peer_does_not_deadlock()

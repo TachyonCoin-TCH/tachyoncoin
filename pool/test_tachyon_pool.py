@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -16,10 +17,30 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tachyon_pool  # noqa: E402
 
+EXAMPLE_TCH1 = "tch139704244c161bdb256beba1b9ddebb79b571538f74c3fb89967cbb520b46b22d82f599e1"
+EXAMPLE_TCHQ1 = "tchq174826de12f5d5f094939bd85a2b44f38ff9a73d7300ddd2e9cbee6377b403c07c2c74de6"
 
-MINER = "tch1" + ("a" * 40)
-MINER_B = "tch1" + ("b" * 40)
-POOL_ADDR = "tch1" + ("c" * 40)
+
+def _classic_address(seed: bytes) -> str:
+    raw = hashlib.sha256(seed).digest()
+    while not tachyon_pool._ed25519_on_curve(raw):
+        raw = hashlib.sha256(raw).digest()
+    checksum = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[:4]
+    return "tch1" + raw.hex() + checksum.hex()
+
+
+def _pq_address(seed: bytes) -> str:
+    raw = hashlib.sha256(seed).digest()
+    while tachyon_pool._ed25519_on_curve(raw):
+        raw = hashlib.sha256(raw).digest()
+    checksum = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[:4]
+    return "tchq1" + raw.hex() + checksum.hex()
+
+
+MINER = _classic_address(b"miner-a")
+MINER_B = _classic_address(b"miner-b")
+POOL_ADDR = _classic_address(b"pool-addr")
+PQ_MINER = _pq_address(b"pq-miner")
 PAYOUT_TX = "ab" * 32
 PARENT_A = "aa" * 32
 PARENT_B = "bb" * 32
@@ -563,7 +584,7 @@ class ConfirmationAndPayoutTests(PoolTestCase):
     async def test_pplns_credit_is_idempotent_and_applies_fee(self):
         now = int(time.time())
         self.server.ledger.record_valid_share(now - 5, MINER, "rig1", "00000001", 10, 10.0, True)
-        other = "tch1" + ("b" * 40)
+        other = MINER_B
         self.server.ledger.record_valid_share(now - 4, other, "rig2", "00000001", 10, 30.0, False)
         self.server.ledger.record_block(10, SELECTED_HASH, 100000000, MINER, "rig1", now - 3)
         blk = self.server.ledger.pending_blocks()[0]
@@ -824,7 +845,7 @@ class PayoutNonceSafetyTests(PoolTestCase):
         timeout_id = self.server.ledger.begin_payout(now, MINER_B, 200_000_000, 1000)
         self.server.ledger.note_payout_unresolved(timeout_id, now, "wallet_bin timeout")
 
-        empty_addr = "tch1" + ("d" * 40)
+        empty_addr = _classic_address(b"empty-addr")
         self._credit(empty_addr, 200_000_000)
         empty_id = self.server.ledger.begin_payout(now, empty_addr, 200_000_000, 1000)
         self.assertIsNotNone(empty_id)
@@ -1067,11 +1088,178 @@ class ChainReconcileTests(PayoutNonceSafetyTests):
         self.assertEqual(self._payout_rows(MINER)[0]["status"], "failed")
 
 
+class MinerAddressLookupTests(PoolTestCase):
+    def test_normalize_accepts_example_tch1_and_tchq1_addresses(self):
+        self.assertEqual(tachyon_pool.normalize_miner_address(EXAMPLE_TCH1), EXAMPLE_TCH1)
+        self.assertEqual(tachyon_pool.normalize_miner_address(EXAMPLE_TCHQ1), EXAMPLE_TCHQ1)
+        self.assertEqual(tachyon_pool.normalize_miner_address("  " + EXAMPLE_TCH1.upper() + "\n"), EXAMPLE_TCH1)
+        self.assertEqual(tachyon_pool.normalize_miner_address(EXAMPLE_TCHQ1.upper()), EXAMPLE_TCHQ1)
+        self.assertEqual(tachyon_pool.normalize_miner_address(MINER), MINER)
+        self.assertEqual(tachyon_pool.normalize_miner_address(PQ_MINER), PQ_MINER)
+
+    def test_normalize_rejects_invalid_addresses(self):
+        classic_body = EXAMPLE_TCH1[4:]
+        pq_body = EXAMPLE_TCHQ1[5:]
+        bad_checksum = EXAMPLE_TCH1[:-1] + ("0" if EXAMPLE_TCH1[-1] != "0" else "1")
+        cases = [
+            "",
+            "tch1nothex",
+            "tch1" + ("a" * 40),
+            "tchq1" + ("b" * 72),
+            "btc1" + classic_body,
+            "ttch1" + classic_body,
+            "ttchq1" + pq_body,
+            "rtch1" + classic_body,
+            bad_checksum,
+            "tchq1" + classic_body,  # classic key with PQ prefix
+            "tch1" + pq_body,  # PQ account with legacy prefix
+            EXAMPLE_TCH1[:-2],
+            EXAMPLE_TCHQ1 + "00",
+        ]
+        for addr in cases:
+            self.assertIsNone(tachyon_pool.normalize_miner_address(addr), addr)
+
+    async def _http_get(self, path: str):
+        srv = await asyncio.start_server(
+            self.server.handle_http_client, "127.0.0.1", 0, limit=tachyon_pool.MAX_HTTP_LINE
+        )
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("utf-8"))
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=2.0)
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+        header, _, body = raw.partition(b"\r\n\r\n")
+        status = int(header.split(b" ")[1])
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        return status, payload
+
+    async def test_http_miner_lookup_accepts_tch1_and_tchq1(self):
+        now = int(time.time())
+        self.server.ledger.record_valid_share(now, EXAMPLE_TCH1, "rig1", "00000001", 10, 16.0, False)
+        self.server.ledger.record_valid_share(now, EXAMPLE_TCHQ1, "rigq", "00000001", 11, 16.0, False)
+
+        status, data = await self._http_get("/api/pool/miner/" + EXAMPLE_TCH1)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["address"], EXAMPLE_TCH1)
+        self.assertTrue(data["found"])
+        self.assertEqual(data["valid_shares"], 1)
+
+        status, data = await self._http_get("/api/pool/miner/" + EXAMPLE_TCHQ1)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["address"], EXAMPLE_TCHQ1)
+        self.assertTrue(data["found"])
+        self.assertEqual(data["valid_shares"], 1)
+
+        status, data = await self._http_get("/api/pool/miner/" + EXAMPLE_TCHQ1.upper())
+        self.assertEqual(status, 200)
+        self.assertEqual(data["address"], EXAMPLE_TCHQ1)
+        self.assertTrue(data["found"])
+
+    async def test_http_miner_lookup_rejects_invalid_addresses(self):
+        for path in (
+            "/api/pool/miner/tch1nothex",
+            "/api/pool/miner/" + "tch1" + ("a" * 40),
+            "/api/pool/miner/" + EXAMPLE_TCH1[:-1] + ("0" if EXAMPLE_TCH1[-1] != "0" else "1"),
+            "/api/pool/miner/ttch1" + EXAMPLE_TCH1[4:],
+        ):
+            status, data = await self._http_get(path)
+            self.assertEqual(status, 400, path)
+            self.assertEqual(data["error"], "invalid tch1 or tchq1 address")
+
+    async def test_authorize_accepts_normalized_tchq1_and_rejects_bad_checksum(self):
+        self.server.pow = FakePow()
+        job = self._install_job("00000041", "tpl-auth", 12, PARENT_A, chain_tip_hash=TIP_A)
+        self.server.current_job = job
+        srv = await asyncio.start_server(
+            self.server.handle_stratum_client, "127.0.0.1", 0, limit=tachyon_pool.MAX_STRATUM_LINE
+        )
+        port = srv.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write((json.dumps({"id": 1, "method": "mining.subscribe", "params": []}) + "\n").encode("utf-8"))
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), timeout=2.0)
+            writer.write(
+                (json.dumps({"id": 2, "method": "mining.authorize", "params": [EXAMPLE_TCHQ1.upper() + ".rigq"]}) + "\n").encode(
+                    "utf-8"
+                )
+            )
+            await writer.drain()
+            auth = json.loads(await asyncio.wait_for(reader.readline(), timeout=2.0))
+            self.assertTrue(auth["result"])
+            stats = self.server.ledger.miner_stats(EXAMPLE_TCHQ1)
+            self.assertTrue(stats["found"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            srv.close()
+            await srv.wait_closed()
+
+        srv = await asyncio.start_server(
+            self.server.handle_stratum_client, "127.0.0.1", 0, limit=tachyon_pool.MAX_STRATUM_LINE
+        )
+        port = srv.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write((json.dumps({"id": 1, "method": "mining.subscribe", "params": []}) + "\n").encode("utf-8"))
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), timeout=2.0)
+            bad = EXAMPLE_TCH1[:-1] + ("0" if EXAMPLE_TCH1[-1] != "0" else "1")
+            writer.write((json.dumps({"id": 2, "method": "mining.authorize", "params": [bad + ".rig1"]}) + "\n").encode("utf-8"))
+            await writer.drain()
+            auth = json.loads(await asyncio.wait_for(reader.readline(), timeout=2.0))
+            self.assertFalse(auth["result"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            srv.close()
+            await srv.wait_closed()
+
+
+class PoolFrontendAddressTests(unittest.TestCase):
+    def test_pool_page_check_miner_accepts_tch1_and_tchq1(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "site", "pool"))
+        with open(os.path.join(root, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(root, "pool.js"), encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertIn("tchq1… or tch1…", html)
+        self.assertIn("pool-address.js", html)
+        self.assertNotIn("/^tch1[a-z0-9]{20,90}$/", js)
+        script = r"""
+const api = require(%s);
+const assert = require("assert");
+const tch1 = %s;
+const tchq1 = %s;
+assert.strictEqual(api.normalizeMinerAddress(tch1), tch1);
+assert.strictEqual(api.normalizeMinerAddress(tchq1), tchq1);
+assert.strictEqual(api.normalizeMinerAddress(" " + tchq1.toUpperCase() + " "), tchq1);
+assert.strictEqual(api.normalizeMinerAddress("tch1nothex"), null);
+assert.strictEqual(api.normalizeMinerAddress("tch1" + "a".repeat(40)), null);
+assert.strictEqual(api.normalizeMinerAddress(tch1.slice(0, -1) + (tch1.endsWith("0") ? "1" : "0")), null);
+assert.strictEqual(api.normalizeMinerAddress("ttch1" + tch1.slice(4)), null);
+console.log("ok");
+""" % (
+            json.dumps(os.path.join(root, "pool-address.js")),
+            json.dumps(EXAMPLE_TCH1),
+            json.dumps(EXAMPLE_TCHQ1),
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ok", proc.stdout)
+
+
 class MlDsaPoolWalletTests(unittest.TestCase):
     def test_pool_accepts_tchq1_and_legacy_tch1_addresses(self):
-        self.assertTrue(tachyon_pool.ADDR_RE.match("tch1" + ("a" * 40)))
-        self.assertTrue(tachyon_pool.ADDR_RE.match("tchq1" + ("b" * 72)))
-        self.assertFalse(tachyon_pool.ADDR_RE.match("btc1" + ("c" * 40)))
+        self.assertEqual(tachyon_pool.normalize_miner_address(EXAMPLE_TCH1), EXAMPLE_TCH1)
+        self.assertEqual(tachyon_pool.normalize_miner_address(EXAMPLE_TCHQ1), EXAMPLE_TCHQ1)
+        self.assertIsNone(tachyon_pool.normalize_miner_address("btc1" + EXAMPLE_TCH1[4:]))
 
     def test_migration_generate_is_idempotent_and_never_prints_the_seed(self):
         wallet_bin = os.environ.get("TACHYONCOIN_WALLET", "")
@@ -1137,7 +1325,7 @@ class MlDsaPoolWalletTests(unittest.TestCase):
 class MlDsaPayoutTests(PoolTestCase):
     def setUp(self):
         super().setUp()
-        self.pq_addr = "tchq1" + ("d" * 72)
+        self.pq_addr = PQ_MINER
         self.wallet_path = os.path.join(self.tmp.name, "pool-wallet.json")
         with open(self.wallet_path, "w", encoding="utf-8") as fh:
             json.dump({"scheme": "ml-dsa-44", "address": self.pq_addr, "seed_hex": "33" * 32}, fh)

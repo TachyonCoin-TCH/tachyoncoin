@@ -7,6 +7,7 @@ Zero external Python dependencies (stdlib + sqlite3 + ctypes to libtachyon_pow.s
 import argparse
 import asyncio
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -23,11 +24,73 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 LOG = logging.getLogger("tachyon_pool")
 TCH_DECIMALS = 100_000_000
 MAX_TARGET_256 = (1 << 256) - 1
-ADDR_RE = re.compile(r"^(?:tchq1|tch1)[a-z0-9]{20,90}$")
+# Mainnet payout addresses: tchq1 (ML-DSA-44) before tch1 (Ed25519), then 32-byte
+# account hex plus a 4-byte SHA-256d checksum. Longest prefix first so tchq1 is
+# not parsed as tch1.
+ADDRESS_PREFIXES = ("tchq1", "tch1")
+ADDR_RE = re.compile(r"^(?:tchq1|tch1)[0-9a-f]{72}$")
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
+
+def _sha256d(data: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def _ed25519_on_curve(raw: bytes) -> bool:
+    if len(raw) != 32:
+        return False
+    p = (1 << 255) - 19
+    d = 0x52036CEE2B6FFE738CC740797779E89800700A4D4141D8AB75EB4DCA135978A3
+    sign_bit = (raw[31] >> 7) & 1
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= p:
+        return False
+    y2 = (y * y) % p
+    u = (y2 - 1) % p
+    if u == 0:
+        return sign_bit == 0
+    v = (d * y2 + 1) % p
+    w = (u * pow(v, p - 2, p)) % p
+    return pow(w, (p - 1) // 2, p) == 1
+
+
+def normalize_miner_address(text: str) -> Optional[str]:
+    """Return a canonical mainnet tch1/tchq1 address, or None if invalid.
+
+    Accepts mixed-case hex, surrounding whitespace, and both legacy Ed25519
+    (tch1) and post-quantum ML-DSA-44 (tchq1) wallets. Checksum and account
+    type must match the repo address conventions.
+    """
+    if not isinstance(text, str):
+        return None
+    raw = "".join(text.split()).lower()
+    prefix = next((item for item in ADDRESS_PREFIXES if raw.startswith(item)), None)
+    if prefix is None:
+        return None
+    body = raw[len(prefix) :]
+    if len(body) != 72 or not _HEX_RE.fullmatch(body):
+        return None
+    try:
+        account = bytes.fromhex(body[:64])
+        given = bytes.fromhex(body[64:])
+    except ValueError:
+        return None
+    if _sha256d(account)[:4] != given:
+        return None
+    if prefix == "tchq1":
+        if _ed25519_on_curve(account):
+            return None
+    elif not _ed25519_on_curve(account):
+        return None
+    canonical = prefix + body
+    if not ADDR_RE.fullmatch(canonical):
+        return None
+    return canonical
 # Chain reconciliation of unresolved 'in_flight' payouts. A row younger than this is left
 # alone so a wallet_bin that is still running (or was orphaned by a pool restart) can finish.
 # wallet_bin is killed after 30 s, and each of its RPC calls times out after 30 s.
@@ -1079,7 +1142,8 @@ class TachyonPoolServer:
                     else:
                         addr, worker = login, "default"
                     worker = re.sub(r"[^a-zA-Z0-9_-]", "", worker)[:32] or "default"
-                    if not ADDR_RE.match(addr):
+                    addr = normalize_miner_address(addr)
+                    if not addr:
                         await client.send_json({"id": req_id, "result": False, "error": [-32004, "invalid tch1 or tchq1 address"]})
                         continue
                     client.authorized = True
@@ -1839,8 +1903,9 @@ class TachyonPoolServer:
                 body = json.dumps({"payouts": self.ledger.recent_payouts(50)}).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
             elif path.startswith("/api/pool/miner/"):
-                addr = path[len("/api/pool/miner/") :].strip("/")
-                if not ADDR_RE.match(addr):
+                raw_addr = unquote(path[len("/api/pool/miner/") :].strip("/"))
+                addr = normalize_miner_address(raw_addr)
+                if not addr:
                     await self._send_http(writer, 400, b'{"error":"invalid tch1 or tchq1 address"}', "application/json")
                     return
                 body = json.dumps(self.ledger.miner_stats(addr)).encode("utf-8")

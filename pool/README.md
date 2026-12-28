@@ -71,7 +71,7 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 - `/api/pool/stats` pool miners, workers, hashrate, blocks found, fee and payout settings, plus MiningPoolStats aliases (`hashrate`, `workers`, `fee`, `height`, `last_block`, `last_block_time`)
 - `/api/pool/blocks` recent blocks found by the pool
 - `/api/pool/payouts` recent payouts
-- `/api/pool/miner/<tchq1 or tch1 address>` stats for one miner
+- `/api/pool/miner/<tchq1 or tch1 address>` stats for one miner. Accepts legacy `tch1` and post-quantum `tchq1` addresses, ignores surrounding whitespace, lowercases mixed-case hex, and rejects bad prefixes, lengths, hex, checksums, or account types.
 
 ## Mine to the pool
 

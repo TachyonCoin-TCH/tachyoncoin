@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mining Pool · Zero-Sync TCH Mining | Tachyon Coin</title>
+<meta name="description" content="Mine Tachyon Coin (TCH) with zero chain sync. Point tachyoncoin-pool-miner at 67.217.243.187:3333 with your tchq1 or tch1 address for PPLNS auto-payouts.">
+<meta name="theme-color" content="#07090c">
+<link rel="stylesheet" href="/assets/site.css">
+<link rel="stylesheet" href="/pool/pool.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="/"><img src="/assets/img/coin-128.png" alt="">Tachyon Coin</a>
+  <span class="sp"></span>
+  <a class="l" href="/whitepaper">Whitepaper</a>
+  <a class="l" href="/mine">Mine TCH</a>
+  <a class="l on" href="/pool">Pool</a>
+  <a class="l" href="/stats">Stats</a>
+  <a class="l" href="/tokens">Tokens</a>
+  <a class="l" href="https://tachyoncoin-explorer.vercel.app">Explorer</a>
+  <a class="l" href="/trade">Trade</a>
+  <a class="l" href="https://github.com/TachyonCoin-TCH/tachyoncoin">GitHub</a>
+  <a class="btn sm primary" href="https://tachyoncoin-wallet.vercel.app">Open wallet</a>
+</div></nav>
+
+<main class="wrap doc">
+  <section class="pool-hero">
+    <div class="pool-badge"><span class="pool-dot" id="pool-status-dot"></span><span id="pool-status-text">Connecting to pool…</span></div>
+    <h1>Tachyon Coin Mining Pool</h1>
+    <p class="muted" style="font-size:17px;max-width:720px">Mine TCH in seconds with <strong>zero blockchain download</strong> and <strong>zero local node</strong>. Only the pool runs a full node; your miner receives live RandomX jobs over Stratum and earns PPLNS payouts straight to your <code>tchq1…</code> or legacy <code>tch1…</code> address.</p>
+  </section>
+
+  <section class="pool-grid">
+    <div class="stat-card">
+      <div class="lbl">Pool Hashrate</div>
+      <div class="val" id="st-hashrate">—</div>
+      <div class="sub">5-minute rolling average</div>
+    </div>
+    <div class="stat-card">
+      <div class="lbl">Active Miners</div>
+      <div class="val" id="st-miners">—</div>
+      <div class="sub" id="st-workers">0 workers connected</div>
+    </div>
+    <div class="stat-card">
+      <div class="lbl">Blocks Found</div>
+      <div class="val" id="st-blocks">—</div>
+      <div class="sub" id="st-blocks-sub">0 confirmed · 0 pending</div>
+    </div>
+    <div class="stat-card">
+      <div class="lbl">Network Height</div>
+      <div class="val" id="st-height">—</div>
+      <div class="sub" id="st-bits">bits —</div>
+    </div>
+    <div class="stat-card">
+      <div class="lbl">Pool Fee</div>
+      <div class="val" id="st-fee">—</div>
+      <div class="sub">100% transparent PPLNS</div>
+    </div>
+    <div class="stat-card">
+      <div class="lbl">Min Payout</div>
+      <div class="val" id="st-payout">—</div>
+      <div class="sub" id="st-confirm">6 block maturity · PPLNS</div>
+    </div>
+  </section>
+
+  <section class="pool-card" id="quick-start">
+    <h2>Zero-Sync Quick Start: 3 Steps</h2>
+    <p class="lead">Start mining in about 15 seconds. No full node, no compiling, and no blockchain download.</p>
+    <ol class="pool-steps">
+      <li class="pool-step">
+        <div class="step-head"><span class="step-num">1</span><h3>Step 1 — Get a wallet address</h3></div>
+        <p>Create a self-custodial wallet at <a href="https://tachyoncoin-wallet.vercel.app">tachyoncoin-wallet.vercel.app</a> and copy your <code>tchq1…</code> address. Legacy <code>tch1…</code> wallets still work.</p>
+      </li>
+      <li class="pool-step">
+        <div class="step-head"><span class="step-num">2</span><h3>Step 2 — Install the zero-sync miner <span class="step-plat">(Linux, WSL, or Chromebook Linux)</span></h3></div>
+        <div class="cmdbox">
+          <pre id="install-cmd">curl -fsSL https://tachyon-coin.com/pool-install.sh | bash</pre>
+          <button class="copybtn" id="copy-install" type="button" aria-label="Copy install command" onclick="(async()=>{try{await navigator.clipboard.writeText(document.getElementById('install-cmd').textContent)}catch(_){}this.textContent='Copied';this.classList.add('ok');setTimeout(()=>{this.textContent='Copy';this.classList.remove('ok')},1500)})()">Copy</button>
+        </div>
+        <p class="step-note">Takes about 3 seconds: it downloads the standalone pool miner, checks its SHA-256, and installs it to <code>~/tachyoncoin-pool-miner</code>. Or <a href="/downloads/tachyoncoin-pool-miner-linux-x86_64.tar.gz">download tachyoncoin-pool-miner-linux-x86_64.tar.gz</a> directly. You can read the script first: <a href="/pool-install.sh">pool-install.sh</a>.</p>
+      </li>
+      <li class="pool-step">
+        <div class="step-head"><span class="step-num">3</span><h3>Step 3 — Start mining <span class="step-plat">(zero chain sync)</span></h3></div>
+        <div class="cmdbox">
+          <pre id="quick-cmd">~/tachyoncoin-pool-miner/tachyoncoin-pool-miner --pool 67.217.243.187:3333 --address YOUR_TCH_ADDRESS --threads 2 --mode light</pre>
+          <button class="copybtn" id="copy-cmd" type="button" aria-label="Copy mining command">Copy</button>
+        </div>
+        <div class="note-box">Replace <code>YOUR_TCH_ADDRESS</code> with your <code>tchq1…</code> or legacy <code>tch1…</code> address. Use <code>--mode fast</code> instead of <code>light</code> if your machine has 4+ GB free RAM for higher hashrate. Paste that address into <a href="#miner-form">Check Your Miner</a> below anytime to check live hashrate, shares, unpaid balance, and payouts.</div>
+      </li>
+    </ol>
+    <div class="startstop" id="pool-start-stop">
+      <h3 class="startstop-title">Start &amp; Stop</h3>
+      <p><strong>Stop mining:</strong> Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the terminal, or run this if the miner is running in the background:</p>
+      <div class="cmdbox">
+        <pre id="stop-cmd">pkill -f tachyoncoin-pool-miner</pre>
+        <button class="copybtn" id="copy-stop" type="button" aria-label="Copy stop command" onclick="(async()=>{try{await navigator.clipboard.writeText(document.getElementById('stop-cmd').textContent)}catch(_){}this.textContent='Copied';this.classList.add('ok');setTimeout(()=>{this.textContent='Copy';this.classList.remove('ok')},1500)})()">Copy</button>
+      </div>
+      <p><strong>Start mining again:</strong> Re-run this command anytime — no re-install or chain sync needed:</p>
+      <div class="cmdbox">
+        <pre id="restart-cmd">~/tachyoncoin-pool-miner/tachyoncoin-pool-miner --pool 67.217.243.187:3333 --address YOUR_TCH_ADDRESS --threads 2 --mode light</pre>
+        <button class="copybtn" id="copy-restart" type="button" aria-label="Copy start command" onclick="(async()=>{try{await navigator.clipboard.writeText(document.getElementById('restart-cmd').textContent)}catch(_){}this.textContent='Copied';this.classList.add('ok');setTimeout(()=>{this.textContent='Copy';this.classList.remove('ok')},1500)})()">Copy</button>
+      </div>
+    </div>
+    <div class="note-box">
+      <strong>Header &amp; miner compatibility:</strong> Tachyon Coin hashes a 184-byte (pre-DAG) or 216-byte (BlockDAG) header with a 4-byte little-endian nonce at offset 180. Standard stock XMRig expects a 76-byte CryptoNote blob at offset 39, so use <code>tachyoncoin-pool-miner</code> (built directly on Tachyon Coin's native RandomX engine).
+    </div>
+  </section>
+
+  <section class="pool-card">
+    <h2>Check Your Miner</h2>
+    <p class="lead">Look up your live hashrate, accepted shares, unpaid balance, and payouts by <code>tchq1…</code> or legacy <code>tch1…</code> address.</p>
+    <form class="lookup-row" id="miner-form">
+      <input id="miner-input" type="text" placeholder="tchq1… or tch1…" autocomplete="off" spellcheck="false">
+      <button class="btn primary" type="submit">Check Stats</button>
+    </form>
+    <div id="miner-error" style="color:#ff8080;font-size:13.5px"></div>
+    <div class="miner-panel" id="miner-panel">
+      <div class="pool-grid" style="margin:0">
+        <div class="stat-card">
+          <div class="lbl">Your Hashrate</div>
+          <div class="val" id="m-hashrate">0 H/s</div>
+        </div>
+        <div class="stat-card">
+          <div class="lbl">Shares (Valid / Invalid)</div>
+          <div class="val" id="m-shares">0 / 0</div>
+        </div>
+        <div class="stat-card">
+          <div class="lbl">Unpaid Balance</div>
+          <div class="val" id="m-unpaid">0.0 TCH</div>
+        </div>
+        <div class="stat-card">
+          <div class="lbl">Total Paid</div>
+          <div class="val" id="m-paid">0.0 TCH</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="pool-card">
+    <h2>Recent Blocks Found</h2>
+    <div class="table-wrap">
+      <table class="pool-table">
+        <thead>
+          <tr><th>Height</th><th>Block Hash</th><th>Reward</th><th>Finder</th><th>Status</th><th>Time</th></tr>
+        </thead>
+        <tbody id="blocks-tbody">
+          <tr><td colspan="6" class="empty-row">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="pool-card">
+    <h2>Recent Payouts</h2>
+    <div class="table-wrap">
+      <table class="pool-table">
+        <thead>
+          <tr><th>Time</th><th>Address</th><th>Amount</th><th>Tx Hash</th><th>Status</th></tr>
+        </thead>
+        <tbody id="payouts-tbody">
+          <tr><td colspan="5" class="empty-row">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script src="/pool/pool-address.js"></script>
+<script>window.TACHYON_POOL_API = "https://rpc.tachyon-coin.com";</script>
+<script src="/pool/pool.js"></script>
+</body>
+</html>

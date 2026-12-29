@@ -263,6 +263,8 @@ public:
     std::map<Hash, Transaction> conflict_txs;  // signed competing txs we did not admit (served to peers once)
     Hash last_pruned_tip{};
     uint64_t last_prune_ms = 0;
+    // Next-block STARK/ML-DSA rule version last applied to the mempool. Empty until the first re-check.
+    std::optional<bool> last_mempool_rules_v3;
     mutable std::map<Hash, BlockUndo> undos;
     uint64_t undo_reorgs_count = 0;
     uint64_t fallback_replay_reorgs_count = 0;
@@ -2403,6 +2405,7 @@ public:
             install_selected_chain(new_virtual);
             ++fallback_replay_reorgs_count;
             resurrect(disconnected, common_height);
+            prune_mempool(now_ms());
             return;
         }
         try {
@@ -2417,6 +2420,7 @@ public:
             if (state.root() != tip().state_root) throw Error("undo DAG reorg state root mismatch");
             ++undo_reorgs_count;
             resurrect(disconnected, common_height);
+            prune_mempool(now_ms());
         } catch (...) {
             install_selected_chain(old_virtual);
             throw;
@@ -2670,14 +2674,60 @@ public:
         return true;
     }
 
-    // Drop mempool txs that a block already included, whose nonce is now used, or that expired.
+    void evict_mempool_tx(const Hash& h, const std::string& reason) {
+        store.delete_mempool(h);
+        if (!receipts.count(h)) rejections[h] = reason;
+        log_line("warn", "evicted mempool tx " + hex_encode(h).substr(0, 16) + ": " + reason);
+    }
+
+    // Re-check one pending tx against the next block (tip+1): ML-DSA context and STARK
+    // public-input version. Full STARK verification runs only when that rule version
+    // changed, and it spends the existing mempool proof-size cap and verify budget.
+    // Returns false when the STARK budget is exhausted and the tx must stay for a later pass.
+    bool mempool_tx_valid_for_next_block(const Transaction& tx, bool rules_v3, bool reverify_stark, uint64_t now,
+                                         std::string& reason) {
+        try {
+            tx.verify_signature(rules_v3);
+        } catch (...) {
+            reason = rules_v3 ? "ML-DSA signature does not use TachyonCoin/tx/v6"
+                              : "ML-DSA signature uses TachyonCoin/tx/v6 before activation";
+            return false;
+        }
+        if (!tx.is_stark()) return true;
+        try {
+            admission_check_stark_structure(tx, rules_v3, cfg.mempool.max_stark_proof_bytes);
+        } catch (const std::exception& e) {
+            reason = e.what();
+            return false;
+        }
+        if (!reverify_stark || !stark_op_carries_proof(tx.stark_op)) return true;
+        if (!stark_budget_allows(0, true, now)) {
+            reason = "stark verification budget exceeded";
+            return false;
+        }
+        stark_budget_consume(0, true);
+        try {
+            admission_verify_stark_proof(tx, rules_v3, cfg.mempool.max_stark_proof_bytes);
+        } catch (const std::exception& e) {
+            reason = e.what();
+            return false;
+        }
+        return true;
+    }
+
+    // Drop mempool txs that a block already included, whose nonce is now used, that expired,
+    // or that fail the next-block ML-DSA context / STARK public-input rules.
     // Relay bookkeeping only: block validity never looks at the mempool.
     void prune_mempool(uint64_t now) {
         last_pruned_tip = tip().hash();
         last_prune_ms = now;
+        const uint64_t next_h = tip().height + 1;
+        const bool rules_v3 = next_h >= cfg.consensus.stark_pi_mldsa_ctx_activation_height;
+        const bool rules_changed = !last_mempool_rules_v3.has_value() || *last_mempool_rules_v3 != rules_v3;
         std::vector<MempoolTx> keep;
         std::vector<Transaction> replaced;  // nonce used by a different confirmed tx
         keep.reserve(mempool.size());
+        bool deferred_stark = false;
         for (auto& m : mempool) {
             Hash h = m.tx.hash();
             bool mined = included.count(h) != 0;
@@ -2686,11 +2736,22 @@ public:
             if (mined || stale || expired) {
                 store.delete_mempool(h);
                 if (stale) replaced.push_back(m.tx);
-            } else {
-                keep.push_back(std::move(m));
+                continue;
             }
+            std::string reason;
+            if (!mempool_tx_valid_for_next_block(m.tx, rules_v3, rules_changed, now, reason)) {
+                if (reason == "stark verification budget exceeded") {
+                    deferred_stark = true;
+                    keep.push_back(std::move(m));
+                    continue;
+                }
+                evict_mempool_tx(h, reason);
+                continue;
+            }
+            keep.push_back(std::move(m));
         }
         mempool = std::move(keep);
+        if (!deferred_stark) last_mempool_rules_v3 = rules_v3;
         // A pending tx whose nonce was taken by a different confirmed tx was double-spent: flag it.
         uint64_t th = tip().height;
         for (const auto& tx : replaced) {
@@ -4843,8 +4904,15 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"stark_pi_mldsa_ctx_activation_height", node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
                       {"stark_pi_mldsa_ctx_active",
                        node.tip().height >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
+                      {"stark_pi_mldsa_ctx_next_active",
+                       (node.tip().height + 1) >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height},
                       {"stark_public_input_rule",
                        node.tip().height >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height ? 2 : 1},
+                      {"stark_public_input_rule_next",
+                       (node.tip().height + 1) >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height ? 2 : 1},
+                      {"pq_sig_ctx", (node.tip().height + 1) >= node.cfg.consensus.stark_pi_mldsa_ctx_activation_height
+                                         ? kPqTxCtxV2
+                                         : ""},
                       {"field", "goldilocks"},
                       {"hash", "sha256"},
                       {"fri_queries", kStarkFriQueries},

@@ -81,3 +81,23 @@ Nodes do not fall back from `TachyonCoin/tx/v6` to the empty context, or
 the reverse, when a signature fails. Historical blocks continue to
 verify with the empty context because each block is checked at its own
 height.
+
+## Pending transactions at block 160000
+
+A transaction signed with the empty context and still pending when the
+next block is 160000 is rejected. The mempool re-checks pending
+transactions against the next block whenever the tip changes, including
+on nodes that do not produce blocks, and again for transactions that
+return to the mempool after a reorg. The sender must sign the payment
+again with `TachyonCoin/tx/v6`.
+
+Users must update their wallets and nodes before block 160000. An
+unupdated wallet keeps signing with the empty context, and those
+payments are not valid for block 160000 or any later block. Wallets
+should read `pq_sig_ctx` or `stark_pi_mldsa_ctx_next_active` from
+`tachyoncoin_getChainHead`. `tachyoncoin_getStarkStatus` keeps the
+tip-based fields `stark_pi_mldsa_ctx_active` and
+`stark_public_input_rule` for existing clients, and adds
+`stark_pi_mldsa_ctx_next_active`, `stark_public_input_rule_next`, and
+`pq_sig_ctx` for the next block. At tip 159999 the next-block fields
+already report the activated rules.

@@ -66,7 +66,9 @@ This hides block and transaction bytes from a passive observer and detects ciphe
 - **Reorgs.** Txs from disconnected blocks return to the mempool if still valid. A pending tx whose
   nonce was used by a different confirmed tx is dropped and reported as "conflicted". Undo logs make
   the state rollback O(disconnected + reconnected); genesis replay is used only when a pre-upgrade
-  block has no stored undo entry.
+  block has no stored undo entry. After the tip changes, including after a reorg, pending txs are
+  re-checked against the next block's ML-DSA context and STARK public-input version. A tx that fails
+  is evicted and the reason is logged.
 - **Compact blocks (protocol v3).** New tips are pushed as `cmpctblock` (header, SipHash-2-4 short
   tx ids). The receiver rebuilds the block from its mempool; missing indexes are fetched with
   `getblocktxn` / `blocktxn`. v1/v2 peers still use `inv` / `getdata`. Sessions stay up with ping/pong.

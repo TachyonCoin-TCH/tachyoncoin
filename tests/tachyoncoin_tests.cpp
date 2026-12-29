@@ -8613,3 +8613,424 @@ TEST(WalletDefault, NewPqWalletIsTchq1AndSignsBeforeAndAfterCtxHeight) {
     EXPECT_EQ(kStarkPiMldsaCtxActivationHeight, 160000u);
     EXPECT_STREQ(kPqTxCtxV2, "TachyonCoin/tx/v6");
 }
+
+// ============================================================================
+// Non-consensus activation-boundary mempool, status, and replay checks.
+// Tests lower consensus.stark_pi_mldsa_ctx_activation_height. Mainnet stays 160000.
+// The lowered height H stands in for 160000: tip H-2 is 159998, tip H-1 is 159999.
+// ============================================================================
+
+namespace {
+
+constexpr uint64_t kTestRulesV3Height = 6;
+
+NodeConfig rules_v3_leader(const Keypair& seq, const Keypair& prover, const std::filesystem::path& dir,
+                           uint64_t rules_height = kTestRulesV3Height, uint64_t dag_height = kDagNever) {
+    std::filesystem::remove_all(dir);
+    auto c = fork_leader(seq, prover, dir.string(), 3);
+    c.network = NetworkKind::Regtest;
+    c.p2p_enabled = false;
+    c.consensus.pq_activation_height = 1;
+    c.consensus.defi_activation_height = 1;
+    c.consensus.stark_activation_height = 1;
+    c.consensus.stark_pi_mldsa_ctx_activation_height = rules_height;
+    c.consensus.dag_activation_height = dag_height;
+    c.consensus.mine = false;
+    return c;
+}
+
+NodeConfig rules_v3_follower(NodeConfig c, const std::filesystem::path& dir, const std::string& genesis_hex) {
+    std::filesystem::remove_all(dir);
+    c.data_dir = dir.string();
+    c.mode = "follower";
+    c.keys = {};
+    c.genesis_block_hex = genesis_hex;
+    return c;
+}
+
+Block rpc_block_at(Handle& h, uint64_t height) {
+    auto b = l2_call(h.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", height}});
+    return Block::from_bytes(hex_decode(b["hex"].get<std::string>()));
+}
+
+void sync_follower(Handle& follower, Handle& leader) {
+    for (uint64_t h = follower.tip().height + 1; h <= leader.tip().height; ++h) {
+        ASSERT_EQ(follower.testing_accept(rpc_block_at(leader, h)), "extended") << "height " << h;
+    }
+}
+
+nlohmann::json tx_status_of(Handle& h, const Hash& tx) {
+    return l2_call(h.rpc_url(), "tachyoncoin_getTxStatus", {{"hash", hex_encode(tx)}});
+}
+
+std::string genesis_hex_of(Handle& h) {
+    auto raw = h.genesis().to_bytes();
+    return hex_encode(raw.data(), raw.size());
+}
+
+void mine_next(Handle& h) { h.testing_force_mine(h.tip().timestamp_ms + 2000); }
+
+void mine_to(Handle& h, uint64_t height) {
+    while (h.tip().height < height) mine_next(h);
+}
+
+void fund_pq(Handle& leader, const Keypair& seq, const PqKeypair& vault, uint64_t amount) {
+    const std::string cid = leader.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(leader.min_fee(), 1);
+    auto fund = Transaction::transfer(seq.public_key, vault.account_id, amount, fee, leader.account(seq.public_key).nonce, cid);
+    fund.sign(seq);
+    leader.admit(fund);
+    mine_next(leader);
+}
+
+Transaction pq_pay(const PqKeypair& vault, const Pubkey& to, uint64_t amount, uint64_t fee, uint64_t nonce,
+                   const std::string& cid, bool domain_ctx) {
+    auto tx = Transaction::transfer(vault.account_id, to, amount, fee, nonce, cid);
+    tx.sign_pq(vault, domain_ctx);
+    return tx;
+}
+
+}  // namespace
+
+TEST(RulesV3Transition, PendingEmptyCtxTxEvictedWhenTipReachesActivationMinusOne) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto dir_l = std::filesystem::temp_directory_path() / "tch-rv3-pending-l";
+    auto dir_f = std::filesystem::temp_directory_path() / "tch-rv3-pending-f";
+    auto leader_cfg = rules_v3_leader(seq, prover, dir_l);
+    auto leader = start(leader_cfg);
+    auto follower = start(rules_v3_follower(leader_cfg, dir_f, genesis_hex_of(leader)));
+
+    mine_next(leader);
+    fund_pq(leader, seq, vault, 8 * kDecimals);
+    mine_to(leader, kTestRulesV3Height - 2);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 2);
+    sync_follower(follower, leader);
+
+    const std::string cid = follower.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(follower.min_fee(), 1);
+    auto pending = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, follower.account(vault.account_id).nonce, cid, false);
+    follower.admit(pending);
+    EXPECT_EQ(tx_status_of(follower, pending.hash())["state"], "mempool");
+
+    mine_next(leader);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 1);
+    ASSERT_EQ(follower.testing_accept(rpc_block_at(leader, kTestRulesV3Height - 1)), "extended");
+    auto st = tx_status_of(follower, pending.hash());
+    EXPECT_NE(st["state"], "mempool") << st.dump();
+    EXPECT_EQ(l2_call(follower.rpc_url(), "tachyoncoin_getMempoolInfo", nlohmann::json::object())["size"], 0);
+    EXPECT_NE(st.value("rejected_reason", std::string{}).find("TachyonCoin/tx/v6"), std::string::npos) << st.dump();
+
+    leader.stop();
+    follower.stop();
+    std::filesystem::remove_all(dir_l);
+    std::filesystem::remove_all(dir_f);
+}
+
+TEST(RulesV3Transition, ReorgAcrossBoundaryEvictsOrReadmitsResurrectedTxs) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto d1 = std::filesystem::temp_directory_path() / "tch-rv3-reorg-1";
+    auto d2 = std::filesystem::temp_directory_path() / "tch-rv3-reorg-2";
+    auto df = std::filesystem::temp_directory_path() / "tch-rv3-reorg-f";
+    auto M1 = start(rules_v3_leader(seq, prover, d1));
+    auto genesis_hex = genesis_hex_of(M1);
+    auto c2 = rules_v3_leader(seq, prover, d2);
+    c2.genesis_block_hex = genesis_hex;
+    auto M2 = start(c2);
+    auto F = start(rules_v3_follower(c2, df, genesis_hex));
+
+    mine_next(M1);
+    fund_pq(M1, seq, vault, 8 * kDecimals);
+    mine_to(M1, kTestRulesV3Height - 2);
+    ASSERT_EQ(M1.tip().height, kTestRulesV3Height - 2);
+    sync_follower(M2, M1);
+    sync_follower(F, M1);
+
+    const std::string cid = M1.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(M1.min_fee(), 1);
+    auto pre = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, M1.account(vault.account_id).nonce, cid, false);
+    M1.admit(pre);
+    mine_next(M1);
+    ASSERT_EQ(tx_status_of(M1, pre.hash())["state"], "confirmed");
+    ASSERT_EQ(F.testing_accept(rpc_block_at(M1, kTestRulesV3Height - 1)), "extended");
+    EXPECT_EQ(tx_status_of(F, pre.hash())["state"], "confirmed");
+
+    mine_next(M2);
+    mine_next(M2);
+    ASSERT_EQ(M2.tip().height, kTestRulesV3Height);
+    EXPECT_EQ(F.testing_accept(rpc_block_at(M2, kTestRulesV3Height - 1)), "stored");
+    EXPECT_EQ(F.testing_accept(rpc_block_at(M2, kTestRulesV3Height)), "extended");
+    EXPECT_EQ(F.tip().hash(), M2.tip().hash());
+    auto resurrected = tx_status_of(F, pre.hash());
+    EXPECT_NE(resurrected["state"], "mempool") << resurrected.dump();
+    EXPECT_NE(resurrected["state"], "confirmed") << resurrected.dump();
+
+    auto M3dir = std::filesystem::temp_directory_path() / "tch-rv3-reorg-3";
+    auto c3 = rules_v3_leader(seq, prover, M3dir);
+    c3.genesis_block_hex = genesis_hex;
+    auto M3 = start(c3);
+    sync_follower(M3, M2);
+    auto post = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, M3.account(vault.account_id).nonce, cid, true);
+    M3.admit(post);
+    mine_next(M3);
+    ASSERT_EQ(M3.tip().height, kTestRulesV3Height + 1);
+    ASSERT_EQ(tx_status_of(M3, post.hash())["state"], "confirmed");
+    ASSERT_EQ(F.testing_accept(rpc_block_at(M3, kTestRulesV3Height + 1)), "extended");
+    EXPECT_EQ(tx_status_of(F, post.hash())["state"], "confirmed");
+
+    auto M4dir = std::filesystem::temp_directory_path() / "tch-rv3-reorg-4";
+    auto c4 = rules_v3_leader(seq, prover, M4dir);
+    c4.genesis_block_hex = genesis_hex;
+    auto M4 = start(c4);
+    sync_follower(M4, M2);
+    mine_next(M4);
+    mine_next(M4);
+    ASSERT_GE(M4.tip().height, kTestRulesV3Height + 2);
+    EXPECT_EQ(F.testing_accept(rpc_block_at(M4, kTestRulesV3Height + 1)), "stored");
+    EXPECT_EQ(F.testing_accept(rpc_block_at(M4, kTestRulesV3Height + 2)), "extended");
+    auto back = tx_status_of(F, post.hash());
+    EXPECT_EQ(back["state"], "mempool") << back.dump();
+
+    M1.stop();
+    M2.stop();
+    M3.stop();
+    M4.stop();
+    F.stop();
+    std::filesystem::remove_all(d1);
+    std::filesystem::remove_all(d2);
+    std::filesystem::remove_all(df);
+    std::filesystem::remove_all(M3dir);
+    std::filesystem::remove_all(M4dir);
+}
+
+TEST(RulesV3Transition, SnapshotRestoreAndFullReplayAcrossBoundary) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-rv3-snap";
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto cfg = rules_v3_leader(seq, prover, dir, kTestRulesV3Height, 1);
+    Hash tip_hash{};
+    Hash state_root{};
+    {
+        auto leader = start(cfg);
+        mine_next(leader);
+        fund_pq(leader, seq, vault, 8 * kDecimals);
+        mine_to(leader, kTestRulesV3Height - 1);
+        const std::string cid = leader.head().chain_id;
+        const uint64_t fee = std::max<uint64_t>(leader.min_fee(), 1);
+        auto tx = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, true);
+        leader.admit(tx);
+        mine_next(leader);
+        ASSERT_EQ(leader.tip().height, kTestRulesV3Height);
+        mine_next(leader);
+        ASSERT_EQ(leader.tip().height, kTestRulesV3Height + 1);
+        tip_hash = leader.tip().hash();
+        state_root = leader.tip().state_root;
+        leader.stop();
+    }
+    auto restored = start(cfg);
+    EXPECT_EQ(restored.tip().hash(), tip_hash);
+    EXPECT_EQ(restored.tip().state_root, state_root);
+    restored.stop();
+
+    {
+        Store store(cfg.data_dir + "/chain.leveldb");
+        for (uint64_t h : store.snapshot_heights()) store.delete_snapshot(h);
+    }
+    auto replayed = start(cfg);
+    EXPECT_EQ(replayed.tip().hash(), tip_hash);
+    EXPECT_EQ(replayed.tip().state_root, state_root);
+    replayed.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RulesV3Transition, BlocksAtBoundaryHeightsPassNodeValidationIncludingDagMerge) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto dir_l = std::filesystem::temp_directory_path() / "tch-rv3-blocks-l";
+    auto dir_f = std::filesystem::temp_directory_path() / "tch-rv3-blocks-f";
+    auto cfg = rules_v3_leader(seq, prover, dir_l, kTestRulesV3Height, 1);
+    auto leader = start(cfg);
+    auto follower = start(rules_v3_follower(cfg, dir_f, genesis_hex_of(leader)));
+
+    mine_next(leader);
+    fund_pq(leader, seq, vault, 12 * kDecimals);
+    mine_to(leader, kTestRulesV3Height - 2);
+    sync_follower(follower, leader);
+
+    const std::string cid = leader.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(leader.min_fee(), 1);
+
+    auto pre = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, false);
+    leader.admit(pre);
+    mine_next(leader);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 1);
+    ASSERT_EQ(follower.testing_accept(rpc_block_at(leader, kTestRulesV3Height - 1)), "extended");
+    EXPECT_EQ(tx_status_of(follower, pre.hash())["state"], "confirmed");
+
+    Block tip_pre_act = leader.tip();
+    State after_pre_act = leader.state();
+    auto post = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, true);
+    leader.admit(post);
+    mine_next(leader);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height);
+    ASSERT_EQ(follower.testing_accept(rpc_block_at(leader, kTestRulesV3Height)), "extended");
+    EXPECT_EQ(tx_status_of(follower, post.hash())["state"], "confirmed");
+
+    Block sibling = mine_manual_dag(cfg, tip_pre_act, {tip_pre_act.hash()}, tip_pre_act.timestamp_ms + 5, after_pre_act, seq);
+    auto stored = leader.testing_accept(sibling);
+    EXPECT_TRUE(stored == "stored" || stored == "extended") << stored;
+    auto follower_sib = follower.testing_accept(sibling);
+    EXPECT_TRUE(follower_sib == "stored" || follower_sib == "extended") << follower_sib;
+    auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
+    EXPECT_GE(tips["count"].get<uint64_t>(), 2u);
+
+    auto next = pq_pay(vault, bob.public_key, 2 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, true);
+    if (tx_status_of(leader, post.hash())["state"] == "confirmed") leader.admit(next);
+    mine_to(leader, kTestRulesV3Height + 1);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height + 1);
+    Block merged = leader.tip();
+    EXPECT_GE(merged.parent_hashes.size(), 2u);
+    sync_follower(follower, leader);
+    if (leader.tip().txs.size() && tx_status_of(leader, next.hash())["state"] == "confirmed") {
+        EXPECT_EQ(tx_status_of(follower, next.hash())["state"], "confirmed");
+    }
+    EXPECT_EQ(follower.state().root(), leader.state().root());
+
+    auto bad = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, false);
+    EXPECT_THROW(leader.admit(bad), std::exception);
+    EXPECT_THROW(execute(leader.state(), {bad}, cid, fee, seq.public_key, true, true, kTestRulesV3Height + 2, true, true),
+                 Error);
+
+    leader.stop();
+    follower.stop();
+    std::filesystem::remove_all(dir_l);
+    std::filesystem::remove_all(dir_f);
+}
+
+TEST(RulesV3Transition, PendingV5ProofEvictedAcrossActivation) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto dir_l = std::filesystem::temp_directory_path() / "tch-rv3-v5-l";
+    auto dir_f = std::filesystem::temp_directory_path() / "tch-rv3-v5-f";
+    auto leader_cfg = rules_v3_leader(seq, prover, dir_l);
+    auto leader = start(leader_cfg);
+    auto follower = start(rules_v3_follower(leader_cfg, dir_f, genesis_hex_of(leader)));
+
+    mine_next(leader);
+    const std::string cid = leader.head().chain_id;
+    const uint64_t fee = std::max<uint64_t>(leader.min_fee(), 1);
+
+    Hash genesis_root = root_from_acc(11);
+    uint64_t authority = rescue_hash2(99, 0x57495448ULL);
+    std::vector<uint8_t> reg;
+    reg.insert(reg.end(), genesis_root.begin(), genesis_root.end());
+    put_u64_le(reg, authority);
+    auto rtx = Transaction::stark_tx(seq.public_key, StarkOp::RollupRegister, reg, fee, leader.account(seq.public_key).nonce, cid);
+    rtx.sign(seq);
+    leader.admit(rtx);
+    mine_next(leader);
+    ASSERT_EQ(leader.state().rollups.size(), 1u);
+    Id20 id = leader.state().rollups.begin()->first;
+
+    mine_to(leader, kTestRulesV3Height - 2);
+    sync_follower(follower, leader);
+
+    RollupBatchWitness w;
+    w.old_acc = hash_to_field(genesis_root);
+    w.da_mix = 77;
+    w.steps.assign(31, 3);
+    auto v1 = stark_prove_rollup_batch(w, 3);
+    Hash new_root = root_from_acc(v1.public_inputs[1]);
+    Hash da = root_from_acc(77);
+    auto batch = signed_batch(seq, cid, fee, follower.account(seq.public_key).nonce, id, genesis_root, new_root, da, 3, v1.bytes);
+    follower.admit(batch);
+    EXPECT_EQ(tx_status_of(follower, batch.hash())["state"], "mempool");
+
+    mine_next(leader);
+    ASSERT_EQ(follower.testing_accept(rpc_block_at(leader, kTestRulesV3Height - 1)), "extended");
+    auto st = tx_status_of(follower, batch.hash());
+    EXPECT_NE(st["state"], "mempool") << st.dump();
+
+    leader.stop();
+    follower.stop();
+    std::filesystem::remove_all(dir_l);
+    std::filesystem::remove_all(dir_f);
+}
+
+TEST(RulesV3Transition, WalletSigningUsesNextBlockContextAtBoundaryTips) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto vault = PqKeypair::generate();
+    auto bob = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-rv3-wallet";
+    auto leader = start(rules_v3_leader(seq, prover, dir));
+    mine_next(leader);
+    fund_pq(leader, seq, vault, 8 * kDecimals);
+    mine_to(leader, kTestRulesV3Height - 2);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 2);
+
+    auto sign_from_head = [&](Handle& h) {
+        auto head = l2_call(h.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+        const bool domain = head.value("stark_pi_mldsa_ctx_next_active", false) ||
+                            head.value("pq_sig_ctx", std::string{}) == kPqTxCtxV2;
+        const uint64_t fee = std::max<uint64_t>(h.min_fee(), 1);
+        return pq_pay(vault, bob.public_key, 1 * kDecimals, fee, h.account(vault.account_id).nonce, h.head().chain_id,
+                      domain);
+    };
+
+    auto at_pre = sign_from_head(leader);
+    EXPECT_NO_THROW(at_pre.verify_signature(false));
+    EXPECT_THROW(at_pre.verify_signature(true), Error);
+    EXPECT_NO_THROW(leader.admit(at_pre));
+    mine_next(leader);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 1);
+
+    auto head = l2_call(leader.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_TRUE(head["stark_pi_mldsa_ctx_next_active"].get<bool>());
+    EXPECT_EQ(head["pq_sig_ctx"].get<std::string>(), kPqTxCtxV2);
+    auto at_boundary = sign_from_head(leader);
+    EXPECT_NO_THROW(at_boundary.verify_signature(true));
+    EXPECT_THROW(at_boundary.verify_signature(false), Error);
+    EXPECT_NO_THROW(leader.admit(at_boundary));
+
+    auto stale = pq_pay(vault, bob.public_key, 1 * kDecimals, std::max<uint64_t>(leader.min_fee(), 1),
+                        leader.account(vault.account_id).nonce, leader.head().chain_id, false);
+    EXPECT_THROW(leader.admit(stale), std::exception);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(RulesV3Transition, GetStarkStatusAtActivationMinusOneReportsNextRule) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-rv3-status";
+    auto leader = start(rules_v3_leader(seq, prover, dir));
+    mine_to(leader, kTestRulesV3Height - 1);
+    ASSERT_EQ(leader.tip().height, kTestRulesV3Height - 1);
+    auto status = l2_call(leader.rpc_url(), "tachyoncoin_getStarkStatus", nlohmann::json::object());
+    EXPECT_EQ(status["stark_pi_mldsa_ctx_activation_height"].get<uint64_t>(), kTestRulesV3Height);
+    EXPECT_FALSE(status["stark_pi_mldsa_ctx_active"].get<bool>());
+    EXPECT_EQ(status["stark_public_input_rule"].get<int>(), 1);
+    EXPECT_TRUE(status["stark_pi_mldsa_ctx_next_active"].get<bool>());
+    EXPECT_EQ(status["stark_public_input_rule_next"].get<int>(), 2);
+    EXPECT_EQ(status["pq_sig_ctx"].get<std::string>(), kPqTxCtxV2);
+
+    mine_next(leader);
+    auto after = l2_call(leader.rpc_url(), "tachyoncoin_getStarkStatus", nlohmann::json::object());
+    EXPECT_TRUE(after["stark_pi_mldsa_ctx_active"].get<bool>());
+    EXPECT_EQ(after["stark_public_input_rule"].get<int>(), 2);
+    EXPECT_EQ(after["stark_public_input_rule_next"].get<int>(), 2);
+
+    leader.stop();
+    std::filesystem::remove_all(dir);
+}

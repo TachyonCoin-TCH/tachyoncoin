@@ -119,9 +119,14 @@ Both are off: `[bitcoin] enable = false` and `[bridge] enable = false`. Enabling
 
 Stop the node (`./ui/stop-mining.sh`), then copy all of `~/.tachyoncoin`: the chain in `mainnet`, the keys in `mainnet-keys`, and `mainnet.conf`. Keep a second copy offline.
 
+## Upgrade before block 160000
+
+From block 160000, ML-DSA-44 transactions must be signed with context `TachyonCoin/tx/v6`, and STARK public inputs use version 2. A transaction signed with the old empty context and still pending at block 160000 is rejected and must be signed again. Update wallets and nodes before block 160000. Details are in [MLDSA_SIGNING.md](MLDSA_SIGNING.md).
+
 ## Before you launch
 
 - [ ] Legal review for issuing and operating the network
+- [ ] Node and wallet updated before block 160000
 - [ ] An independent security audit of this code and of the host
 - [ ] Genesis hash recorded in `src/network.cpp` matches the block you expect
 - [ ] Keys generated offline and not committed

@@ -12,6 +12,7 @@
 #   TACHYON_PAYOUT=tchq1...   pay the block subsidy to this wallet address (legacy tch1, and testnet/regtest ttchq1/rtchq1, also work)
 #   TACHYON_ADDNODE=HOST:9733 join this peer (comma-separate several)
 #   TACHYON_NODE_START_TIMEOUT=600  seconds to wait for RPC while the node loads its saved chain
+#   TACHYON_RANDOMX_MODE=light|fast  RandomX memory mode, saved in your config (light about 256 MB RAM, fast about 2.5 GB RAM)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UI="$ROOT/ui"
@@ -163,6 +164,39 @@ with os.fdopen(fd, "w") as handle:
 tmp.replace(conf)
 PY
   fi
+
+  # RandomX mode: TACHYON_RANDOMX_MODE=light (about 256 MB RAM, any computer) or fast (about 2.5 GB RAM, faster mining).
+  # The choice is written into [consensus] randomx_mode of your local config, so it is kept on every later start.
+  # With the variable unset, the mode already in the config stays. Both modes follow the same chain.
+  if [[ -n "${TACHYON_RANDOMX_MODE:-}" ]]; then
+    case "$TACHYON_RANDOMX_MODE" in light|fast) ;; *) echo "TACHYON_RANDOMX_MODE must be light or fast." >&2; exit 2 ;; esac
+    python3 - "$CONF" "$TACHYON_RANDOMX_MODE" <<'PY'
+import os, re, sys
+from pathlib import Path
+conf = Path(sys.argv[1]); mode = sys.argv[2]
+out, section, done = [], "", False
+for line in conf.read_text().splitlines():
+    st = line.strip()
+    if st.startswith("[") and st.endswith("]"):
+        if section == "consensus" and not done:
+            out.append('randomx_mode = "' + mode + '"'); done = True
+        section = st.strip("[]").strip()
+    elif section == "consensus" and re.match(r"randomx_mode\s*=", st):
+        line = 'randomx_mode = "' + mode + '"'; done = True
+    out.append(line)
+if not done:
+    if section == "consensus":
+        out.append('randomx_mode = "' + mode + '"')
+    else:
+        sys.exit("no [consensus] section in " + str(conf))
+tmp = conf.with_name(conf.name + ".tmp")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as handle:
+    handle.write("\n".join(out) + "\n")
+tmp.replace(conf)
+PY
+  fi
+  echo "RandomX mode: $(grep -E '^randomx_mode' "$CONF" | head -n 1 | tr -d ' "' | cut -d= -f2)   (change it: TACHYON_RANDOMX_MODE=light|fast ./start-miner.sh)"
 
   # M-3: a local RPC token so only the miner UI on this machine can call admin methods (mine/faucet).
   TOKENFILE="$TH/rpc_token"

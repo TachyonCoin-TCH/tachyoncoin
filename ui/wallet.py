@@ -484,6 +484,8 @@ def pq_from_seed(seed: bytes) -> tuple[bytes, bytes]:
 
 # Historical ML-DSA-44 signatures use an empty FIPS 204 context. After
 # stark_pi_mldsa_ctx_activation_height, consensus requires this domain string.
+# A payment signed with the empty context and still pending at block 160000
+# is rejected and must be signed again. Update wallets before that height.
 PQ_TX_CTX_V2 = b"TachyonCoin/tx/v6"
 
 

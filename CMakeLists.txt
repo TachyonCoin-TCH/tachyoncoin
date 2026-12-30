@@ -1,9 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 
 # Portable Mac binaries: Apple Silicon targets macOS 11, Intel targets 10.15.
+# CMAKE_OSX_ARCHITECTURES wins over the host CPU so an Apple Silicon machine
+# can produce an Intel miner.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    execute_process(COMMAND uname -m OUTPUT_VARIABLE _tachyon_host_arch OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(_tachyon_host_arch STREQUAL "arm64" OR _tachyon_host_arch STREQUAL "aarch64")
+    set(_tachyon_target_arch "")
+    if(CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _tachyon_osx_arch_count)
+        if(_tachyon_osx_arch_count EQUAL 1)
+            set(_tachyon_target_arch "${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+    endif()
+    if(_tachyon_target_arch STREQUAL "")
+        execute_process(COMMAND uname -m OUTPUT_VARIABLE _tachyon_target_arch OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    if(_tachyon_target_arch STREQUAL "arm64" OR _tachyon_target_arch STREQUAL "aarch64")
         set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
     else()
         set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version" FORCE)
@@ -264,6 +275,15 @@ set(TACHYON_RANDOMX_SOURCES
     ${TACHYON_RANDOMX_DIR}/src/blake2/blake2b.c
 )
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" TACHYON_ARCH)
+# Cross-compiling an Intel miner on Apple Silicon leaves CMAKE_SYSTEM_PROCESSOR
+# as arm64. RandomX JIT selection must follow the -arch / CMAKE_OSX_ARCHITECTURES
+# target, not the machine that is compiling.
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _tachyon_osx_arch_count)
+    if(_tachyon_osx_arch_count EQUAL 1)
+        string(TOLOWER "${CMAKE_OSX_ARCHITECTURES}" TACHYON_ARCH)
+    endif()
+endif()
 # GNU as accepts --noexecstack. Apple's assembler does not.
 if(APPLE)
     set(TACHYON_RANDOMX_ASM_FLAGS "-I${TACHYON_RANDOMX_DIR}/src")

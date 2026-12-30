@@ -531,6 +531,7 @@ struct P2pNode::Impl {
     static constexpr size_t kMaxOrphansIbd = 4096;
     static constexpr size_t kMaxOrphanBytesIbd = 128 * 1024 * 1024;
     static constexpr int kMaxParentFetchDepth = 96;  // one getblocks page plus overlap from a second peer
+    static constexpr int kMaxParentFetchDepthIbd = 2048;  // allow deep historical side-DAG merges during IBD
     static constexpr size_t kMaxParentAsks = 1024;
     static constexpr size_t kMaxParentAsksIbd = 4096;
     static constexpr int64_t kParentAskTimeoutMs = 8000;
@@ -1298,8 +1299,9 @@ struct P2pNode::Impl {
     }
 
     void ask_parent(const std::shared_ptr<Peer>& preferred, const Hash& parent, int depth) {
-        if (have_block(parent) || depth > kMaxParentFetchDepth) return;
         const bool ibd = ibd_sync_active();
+        const int max_depth = ibd ? kMaxParentFetchDepthIbd : kMaxParentFetchDepth;
+        if (have_block(parent) || depth > max_depth) return;
         if (!ibd && parent_recently_failed(parent)) return;
         std::shared_ptr<Peer> target = preferred;
         {

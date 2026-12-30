@@ -8,6 +8,7 @@
 #include "tachyoncoin/stark.hpp"
 #include "tachyoncoin/state.hpp"
 #include "tachyoncoin/block_cache.hpp"
+#include "tachyoncoin/snapshot.hpp"
 #include "tachyoncoin/store.hpp"
 
 #include <atomic>
@@ -141,6 +142,8 @@ struct NodeConfig {
     std::optional<BitcoinConfig> bitcoin;
     std::optional<BridgeConfig> bridge;
     bool is_leader() const;
+    uint64_t snapshot_interval = kSnapshotInterval;  // 0 disables automatic v2 file snapshots
+    uint64_t snapshot_recent_window = kSnapshotRecentWindow;
     bool testing_hold_block_sync = false;  // test-only: handshake without downloading blocks
     std::map<uint64_t, Hash> testing_checkpoints;  // test-only: extra checkpoints by height
     static NodeConfig from_toml(const std::string& text);
@@ -212,6 +215,7 @@ public:
     void testing_set_mining_sync_stall_ms(int64_t ms);
     uint64_t undo_reorgs_count() const;
     uint64_t fallback_replay_reorgs_count() const;
+    Hash export_snapshot(const std::string& output_path) const;
     struct MemoryStats {
         size_t all_blocks = 0;
         size_t known_blocks = 0;
@@ -229,6 +233,26 @@ public:
     std::vector<std::thread> threads;
     std::atomic<bool> stopped{false};
 };
+
+struct SnapshotExportResult {
+    uint64_t height = 0;
+    Hash block_hash{};
+    Hash state_root{};
+    Hash file_sha256{};
+    size_t bytes = 0;
+};
+
+struct SnapshotImportResult {
+    uint64_t height = 0;
+    Hash block_hash{};
+    Hash state_root{};
+    Hash file_sha256{};
+    uint64_t base_height = 0;
+    size_t bytes = 0;
+};
+
+SnapshotExportResult export_snapshot(NodeConfig cfg, const std::string& output_path);
+SnapshotImportResult import_snapshot(NodeConfig cfg, const std::string& source);
 
 Handle start(NodeConfig cfg);
 

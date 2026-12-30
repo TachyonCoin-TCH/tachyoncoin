@@ -1,0 +1,91 @@
+workflows:
+  macos-pool-miner:
+    name: macos-pool-miner
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ANALYTICS: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+        HOMEBREW_NO_INSTALL_FROM_API: "1"
+    scripts:
+      - name: Show host
+        script: |
+          set -euo pipefail
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+      - name: Install missing Homebrew dependencies
+        script: |
+          set -euo pipefail
+          echo "cmake: $(command -v cmake || true) $(cmake --version | head -n 1 || true)"
+          echo "pkg-config: $(command -v pkg-config || command -v pkgconf || true)"
+          missing=()
+          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+          if ! command -v pkg-config >/dev/null 2>&1 && ! command -v pkgconf >/dev/null 2>&1; then
+            missing+=(pkg-config)
+          fi
+          if [[ ! -d "$(brew --prefix openssl@3 2>/dev/null || true)" ]]; then
+            missing+=(openssl@3)
+          fi
+          for formula in libsodium secp256k1 nlohmann-json leveldb googletest; do
+            if ! brew list --versions "$formula" >/dev/null 2>&1; then
+              missing+=("$formula")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Installing missing bottles only: ${missing[*]}"
+            brew install --force-bottle "${missing[@]}"
+          else
+            echo "All required packages are already present."
+          fi
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          echo "HOMEBREW_PREFIX=$(brew --prefix)" >> "$CM_ENV"
+          echo "OPENSSL_ROOT_DIR=$OPENSSL_PREFIX" >> "$CM_ENV"
+          echo "CMAKE_PREFIX_PATH=$OPENSSL_PREFIX:$(brew --prefix)" >> "$CM_ENV"
+          echo "PKG_CONFIG_PATH=$OPENSSL_PREFIX/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$CM_ENV"
+      - name: Configure and build
+        script: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
+          cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
+            --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
+      - name: Wallet default is tchq1
+        script: |
+          set -euo pipefail
+          ADDR="$(./build/tachyoncoin-wallet keygen --quiet --out "$CM_BUILD_DIR/wallet.json")"
+          echo "created $ADDR"
+          case "$ADDR" in
+            tchq1*) ;;
+            *) echo "expected tchq1, got $ADDR"; exit 1 ;;
+          esac
+      - name: Unit tests
+        script: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure --timeout 120
+          python3 pool/test_tachyon_pool.py
+      - name: Live pool smoke test
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-pool-smoke.sh
+          TACHYON_SMOKE_SECONDS=150 TACHYON_THREADS=2 TACHYON_POOL=67.217.243.187:3333 \
+            ./scripts/macos-pool-smoke.sh build
+      - name: Pack release artifacts
+        script: |
+          set -euo pipefail
+          chmod +x scripts/pack-macos-miner.sh
+          mkdir -p dist
+          ./scripts/pack-macos-miner.sh build dist
+          ls -l dist
+          cat dist/*.sha256
+          test -f dist/tachyoncoin-miner-macos-arm64.tar.gz
+          test -f dist/tachyoncoin-miner-macos-arm64.tar.gz.sha256
+    artifacts:
+      - dist/tachyoncoin-miner-macos-arm64.tar.gz
+      - dist/tachyoncoin-miner-macos-arm64.tar.gz.sha256

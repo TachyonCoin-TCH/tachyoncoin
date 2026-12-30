@@ -41,7 +41,7 @@ TCH follows a capped subsidy. The era-0 reward is 50 TCH per 600 blue blocks, so
 | --- | --- |
 | Cap | 30,000,000 TCH (`3,000,000,000,000,000` base units) |
 | Initial subsidy | 50 TCH (`5,000,000,000` base units) |
-| Halving interval | 300,000 blocks |
+| Halving interval | 300,000 ten-minute-equivalent blocks (180,000,000 one-second blue blocks after block 14,700) |
 | Scheduled supply | 29,999,999.967 TCH (`2,999,999,996,700,000` base units) |
 | Unissued gap | 0.033 TCH (`3,300,000` base units) |
 | Eras with a non-zero reward | 33 (the subsidy shifts from `5,000,000,000` down to `1`) |
@@ -52,9 +52,11 @@ The coinbase may include fees. Newly minted TCH is `coinbase − fees`. Fees are
 
 `tachyoncoin_getsupply` reports the circulating mint, the cap, and the current reward.
 
-Cumulative supply in the table is the total after that era has produced 300,000 blocks. The year is the start of the era at one block every 10 minutes (`height × 10 / (60 × 24 × 365.25)`).
+Halvings count in ten-minute-equivalent heights. Before block 14,700 each block was a 10-minute block, so the two are the same. Since block 14,700 (1-second GHOSTDAG BlockDAG), 600 blue blocks make one ten-minute-equivalent block, and each blue block pays the era reward ÷ 600 (about 0.0833 TCH in era 0). Red blocks pay nothing. The equivalent height is `14,700 + (blue score − 14,700) / 600`, and the real blue score where an era starts is `14,700 + (equivalent height − 14,700) × 600`. For example, era 1 starts at blue score 171,194,700, not at block 300,000.
 
-| Era | First block | Reward (TCH) | Cumulative (TCH) | Approx. year |
+Cumulative supply in the table is the total after that era has produced 300,000 ten-minute-equivalent blocks. The year is the start of the era at one ten-minute-equivalent block every 10 minutes, which means 600 one-second blue blocks every 10 minutes after block 14,700 (`height × 10 / (60 × 24 × 365.25)`). If blocks arrive slower than one per second, every date moves later by the same factor.
+
+| Era | First ten-minute-equivalent height | Reward per ten-minute-equivalent block (TCH) | Cumulative (TCH) | Approx. year |
 | --- | --- | --- | --- | --- |
 | 0 | 0 | 50.00000000 | 15000000.00000000 | 0.00 |
 | 1 | 300000 | 25.00000000 | 22500000.00000000 | 5.70 |

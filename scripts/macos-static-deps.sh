@@ -13,7 +13,7 @@ if [[ "$ARCH" == "arm64" ]]; then
   MIN_OS="${CMAKE_OSX_DEPLOYMENT_TARGET:-11.0}"
   OPENSSL_TARGET="darwin64-arm64-cc"
 elif [[ "$ARCH" == "x86_64" ]]; then
-  MIN_OS="${CMAKE_OSX_DEPLOYMENT_TARGET:-10.15}"
+  MIN_OS="${CMAKE_OSX_DEPLOYMENT_TARGET:-11.0}"
   OPENSSL_TARGET="darwin64-x86_64-cc"
 else
   echo "Unsupported Mac architecture: $ARCH" >&2

@@ -2455,7 +2455,8 @@ public:
             for (const auto& p : block.parent_hashes) {
                 if (p == Hash{}) throw Error("DAG block contains zero parent hash");
             }
-            if (block.parent_hashes != normalize_parents(block.parent_hashes))
+            if (canonical_dag_parents_enforced(cfg.network, block.height, true) &&
+                block.parent_hashes != normalize_parents(block.parent_hashes))
                 throw Error("DAG block parent_hashes must be canonically sorted and deduplicated");
         }
         if (block.chain_id != cfg.chain_id) throw Error("block chain id mismatch");

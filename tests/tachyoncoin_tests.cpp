@@ -9320,3 +9320,49 @@ TEST(Resilience, PoolMinerHelpListsBackupPools) {
     EXPECT_NE(text.find("--backup-pool"), std::string::npos);
     EXPECT_NE(text.find("--pool HOST:PORT"), std::string::npos);
 }
+
+namespace {
+std::vector<uint8_t> read_mainnet_fixture(const std::string& name) {
+    const std::string path = std::string(TACHYONCOIN_SOURCE_DIR) + "/tests/fixtures/" + name;
+    std::ifstream in(path, std::ios::binary);
+    EXPECT_TRUE(in.good()) << "missing fixture " << path;
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+bool parents_canonical(const Block& b) { return b.parent_hashes == normalize_parents(b.parent_hashes); }
+}  // namespace
+
+// Real mainnet blocks around the heights where a from-genesis sync used to stall.
+// Blocks 35303 and 38434 carry unsorted parent lists that the network accepted.
+TEST(Consensus, MainnetHistoricalUnsortedDagParentsReplay) {
+    Block before = Block::from_bytes(read_mainnet_fixture("mainnet-35302.block"));
+    Block first = Block::from_bytes(read_mainnet_fixture("mainnet-35303.block"));
+    Block last = Block::from_bytes(read_mainnet_fixture("mainnet-38434.block"));
+    Block next = Block::from_bytes(read_mainnet_fixture("mainnet-38435.block"));
+    EXPECT_EQ(before.height, 35302u);
+    EXPECT_EQ(first.height, 35303u);
+    EXPECT_EQ(last.height, 38434u);
+    EXPECT_EQ(next.height, 38435u);
+    EXPECT_EQ(hex_encode(first.hash()), "10c54c7f9a5ff888630a1d940c5221235b031a9e0e74d147e16e0fb43e6a6ac8");
+    EXPECT_EQ(hex_encode(last.hash()), "de0dbe476c30d159fb835824d20de9b2377cb98fce51e4a14e2f21c64e8bdbd6");
+
+    // The historical blocks really are unsorted, so the rule decides whether they replay.
+    EXPECT_EQ(first.parent_hashes.size(), 3u);
+    EXPECT_EQ(last.parent_hashes.size(), 2u);
+    EXPECT_FALSE(parents_canonical(first));
+    EXPECT_FALSE(parents_canonical(last));
+
+    EXPECT_EQ(kMainnetCanonicalDagParentsHeight, 38435u);
+    for (const Block* b : {&before, &first, &last}) {
+        EXPECT_FALSE(canonical_dag_parents_enforced(NetworkKind::Mainnet, b->height, true))
+            << "historical mainnet block " << b->height << " would be rejected";
+    }
+    // From the activation height on, the sorted and deduplicated rule still applies.
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 38435, true));
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 182000, true));
+    EXPECT_TRUE(parents_canonical(next));
+    // Before security_v2 the rule never applied, on any network.
+    EXPECT_FALSE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 182000, false));
+    // Regtest and testnet keep enforcing it from security_v2 activation.
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Regtest, 2, true));
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Testnet, 35000, true));
+}

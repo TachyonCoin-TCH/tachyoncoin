@@ -1,3 +1,4 @@
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/node.hpp"
 
 #ifdef __GLIBC__
@@ -45,6 +46,7 @@ const char* kUsage =
 }  // namespace
 
 int main(int argc, char** argv) {
+    tachyoncoin::ignore_sigpipe();
 #ifdef __GLIBC__
     // One malloc arena: the miner, RPC workers and p2p threads otherwise fragment separate arenas and RSS ratchets up.
     mallopt(M_ARENA_MAX, 1);

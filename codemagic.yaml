@@ -1,0 +1,154 @@
+workflows:
+  macos-pool-miner:
+    name: macos-pool-miner
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ANALYTICS: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+    scripts:
+      - name: Show host
+        script: |
+          set -euo pipefail
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+      - name: Install missing tools and static libraries
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-ci-setup.sh scripts/macos-static-deps.sh
+          ./scripts/macos-ci-setup.sh | tee /tmp/macos-ci-setup.log
+          PREFIX="$(awk -F= '/^TACHYON_MACOS_DEPS=/{print $2}' /tmp/macos-ci-setup.log | tail -n 1)"
+          echo "TACHYON_MACOS_DEPS=$PREFIX" >> "$CM_ENV"
+          echo "CMAKE_PREFIX_PATH=$PREFIX" >> "$CM_ENV"
+          echo "OPENSSL_ROOT_DIR=$PREFIX" >> "$CM_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$CM_ENV"
+      - name: Configure and build
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-ci-build.sh scripts/macos-inspect-binaries.sh
+          ./scripts/macos-ci-build.sh
+      - name: Wallet default is tchq1
+        script: |
+          set -euo pipefail
+          ADDR="$(./build/tachyoncoin-wallet keygen --quiet --out "$CM_BUILD_DIR/wallet.json")"
+          echo "created $ADDR"
+          case "$ADDR" in
+            tchq1*) ;;
+            *) echo "expected tchq1, got $ADDR"; exit 1 ;;
+          esac
+      - name: Unit tests
+        script: |
+          set -euo pipefail
+          test -x build/tachyoncoin_tests
+          ctest --test-dir build --output-on-failure --timeout 120
+          python3 pool/test_tachyon_pool.py
+      - name: Live pool smoke test
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-pool-smoke.sh
+          TACHYON_SMOKE_SECONDS=150 TACHYON_THREADS=2 TACHYON_POOL=67.217.243.187:3333 \
+            ./scripts/macos-pool-smoke.sh build
+      - name: Pack release artifacts
+        script: |
+          set -euo pipefail
+          chmod +x scripts/pack-macos-miner.sh
+          mkdir -p dist
+          ./scripts/pack-macos-miner.sh build dist
+          ls -l dist
+          cat dist/*.sha256
+          test -f dist/tachyoncoin-miner-macos-arm64.tar.gz
+          test -f dist/tachyoncoin-miner-macos-arm64.tar.gz.sha256
+    artifacts:
+      - dist/tachyoncoin-miner-macos-arm64.tar.gz
+      - dist/tachyoncoin-miner-macos-arm64.tar.gz.sha256
+      - dist/macos-build.log
+      - dist/CMakeConfigureLog.yaml
+      - dist/CMakeError.log
+
+  macos-pool-miner-x86_64:
+    name: macos-pool-miner-x86_64
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ANALYTICS: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+        TACHYON_MACOS_ARCH: "x86_64"
+        TACHYON_MACOS_DEPS: ".macos-deps-x86_64"
+    scripts:
+      - name: Show host
+        script: |
+          set -euo pipefail
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+      - name: Install Rosetta, tools and x86_64 static libraries
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-ci-setup.sh scripts/macos-static-deps.sh
+          ./scripts/macos-ci-setup.sh | tee /tmp/macos-ci-setup.log
+          PREFIX="$(awk -F= '/^TACHYON_MACOS_DEPS=/{print $2}' /tmp/macos-ci-setup.log | tail -n 1)"
+          echo "TACHYON_MACOS_DEPS=$PREFIX" >> "$CM_ENV"
+          echo "CMAKE_PREFIX_PATH=$PREFIX" >> "$CM_ENV"
+          echo "OPENSSL_ROOT_DIR=$PREFIX" >> "$CM_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$CM_ENV"
+          echo "TACHYON_MACOS_ARCH=x86_64" >> "$CM_ENV"
+      - name: Configure and build x86_64
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-ci-build.sh scripts/macos-inspect-binaries.sh
+          ./scripts/macos-ci-build.sh
+          file build/tachyoncoin-pool-miner build/tachyoncoin-wallet build/tachyoncoin_tests
+          lipo -info build/tachyoncoin-pool-miner
+          lipo -info build/tachyoncoin-wallet
+          lipo -info build/tachyoncoin_tests
+          lipo -info build/tachyoncoin-pool-miner | grep -q 'architecture: x86_64'
+          lipo -info build/tachyoncoin-wallet | grep -q 'architecture: x86_64'
+          lipo -info build/tachyoncoin_tests | grep -q 'architecture: x86_64'
+      - name: Wallet default is tchq1
+        script: |
+          set -euo pipefail
+          ADDR="$(arch -x86_64 ./build/tachyoncoin-wallet keygen --quiet --out "$CM_BUILD_DIR/wallet.json")"
+          echo "created $ADDR"
+          case "$ADDR" in
+            tchq1*) ;;
+            *) echo "expected tchq1, got $ADDR"; exit 1 ;;
+          esac
+      - name: Unit tests
+        script: |
+          set -euo pipefail
+          test -x build/tachyoncoin_tests
+          arch -x86_64 ./build/tachyoncoin_tests
+          python3 pool/test_tachyon_pool.py
+      - name: Live pool smoke test
+        script: |
+          set -euo pipefail
+          chmod +x scripts/macos-pool-smoke.sh
+          TACHYON_SMOKE_SECONDS=150 TACHYON_THREADS=2 TACHYON_POOL=67.217.243.187:3333 \
+            arch -x86_64 ./scripts/macos-pool-smoke.sh build
+      - name: Pack release artifacts
+        script: |
+          set -euo pipefail
+          chmod +x scripts/pack-macos-miner.sh
+          mkdir -p dist
+          ./scripts/pack-macos-miner.sh build dist
+          ls -l dist
+          cat dist/*.sha256
+          test -f dist/tachyoncoin-miner-macos-x86_64.tar.gz
+          test -f dist/tachyoncoin-miner-macos-x86_64.tar.gz.sha256
+    artifacts:
+      - dist/tachyoncoin-miner-macos-x86_64.tar.gz
+      - dist/tachyoncoin-miner-macos-x86_64.tar.gz.sha256
+      - dist/macos-build.log
+      - dist/CMakeConfigureLog.yaml
+      - dist/CMakeError.log

@@ -48,17 +48,15 @@ sudo apt install -y build-essential cmake python3 python3-cryptography unzip pkg
 
 Run the same two `apt` lines as above.
 
-### macOS (untested, best effort)
+### macOS (pool mining)
 
-The authors have not been able to test macOS. If you try it, use the Terminal:
+Pool mining works on Apple Silicon and Intel Macs. From a source checkout:
 
 ~~~
-xcode-select --install
-brew install bash cmake pkg-config openssl@3 libsodium secp256k1 nlohmann-json curl leveldb googletest python
-python3 -m pip install --user --break-system-packages cryptography
+bash scripts/install-macos.sh
 ~~~
 
-You need Homebrew bash (version 5) first in your PATH, because the scripts do not run on the old bash that macOS ships. If a step fails, the Linux route through a virtual machine always works.
+That starts zero-sync pool mining to `67.217.243.187:3333`. A new wallet is `tchq1` and is stored in `~/.tachyoncoin`. The full-node miner screen in this package is still aimed at Linux and WSL.
 
 ## 2. Get the package and unpack it
 

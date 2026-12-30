@@ -1,0 +1,111 @@
+name: macOS pool miner
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-pool-miner-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  linux-probe:
+    name: linux-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Show host
+        run: |
+          echo "linux hosted runner probe"
+          uname -a
+
+  macos:
+    name: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-26 is the current Apple Silicon image. macos-15-intel is Intel.
+          - os: macos-26
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show host
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu
+          echo "runner arch: ${{ matrix.arch }}"
+          test "$(uname -m)" = "${{ matrix.arch }}" -o "$(uname -m)" = "aarch64"
+
+      - name: Install missing tools and static libraries
+        timeout-minutes: 20
+        run: |
+          chmod +x scripts/macos-ci-setup.sh scripts/macos-static-deps.sh
+          ./scripts/macos-ci-setup.sh | tee /tmp/macos-ci-setup.log
+          PREFIX="$(awk -F= '/^TACHYON_MACOS_DEPS=/{print $2}' /tmp/macos-ci-setup.log | tail -n 1)"
+          echo "TACHYON_MACOS_DEPS=$PREFIX" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$PREFIX" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        timeout-minutes: 12
+        run: |
+          chmod +x scripts/macos-ci-build.sh scripts/macos-inspect-binaries.sh
+          ./scripts/macos-ci-build.sh
+
+      - name: Wallet default is tchq1
+        run: |
+          ADDR="$(./build/tachyoncoin-wallet keygen --quiet --out "$RUNNER_TEMP/wallet.json")"
+          echo "created $ADDR"
+          case "$ADDR" in
+            tchq1*) ;;
+            *) echo "expected tchq1, got $ADDR"; exit 1 ;;
+          esac
+
+      - name: Unit tests
+        timeout-minutes: 8
+        run: |
+          test -x build/tachyoncoin_tests
+          ctest --test-dir build --output-on-failure --timeout 120
+          python3 pool/test_tachyon_pool.py
+
+      - name: Live pool smoke test
+        timeout-minutes: 5
+        run: |
+          chmod +x scripts/macos-pool-smoke.sh
+          TACHYON_SMOKE_SECONDS=150 TACHYON_THREADS=2 ./scripts/macos-pool-smoke.sh build
+
+      - name: Pack release artifacts
+        run: |
+          chmod +x scripts/pack-macos-miner.sh
+          mkdir -p dist
+          ./scripts/pack-macos-miner.sh build dist
+          ls -l dist
+          cat dist/*.sha256
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tachyoncoin-macos-build-log-${{ matrix.arch }}
+          path: |
+            dist/macos-build.log
+            dist/CMakeConfigureLog.yaml
+            dist/CMakeError.log
+          if-no-files-found: warn
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tachyoncoin-miner-macos-${{ matrix.arch }}
+          path: |
+            dist/tachyoncoin-miner-macos-${{ matrix.arch }}.tar.gz
+            dist/tachyoncoin-miner-macos-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error

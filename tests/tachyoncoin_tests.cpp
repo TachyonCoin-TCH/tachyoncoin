@@ -8,6 +8,7 @@
 #include <fstream>
 #include "tachyoncoin/demo.hpp"
 #include "tachyoncoin/hashstats.hpp"
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/node.hpp"
 #include "tachyoncoin/p2p.hpp"
 #include "tachyoncoin/snapshot.hpp"
@@ -31,6 +32,12 @@
 #include <thread>
 
 using namespace tachyoncoin;
+
+namespace {
+struct IgnoreSigpipeOnce {
+    IgnoreSigpipeOnce() { tachyoncoin::ignore_sigpipe(); }
+} g_ignore_sigpipe;
+}  // namespace
 
 TEST(Network, MainnetParams) {
     auto mainnet = network_params(NetworkKind::Mainnet);
@@ -8889,7 +8896,8 @@ TEST(RulesV3Transition, BlocksAtBoundaryHeightsPassNodeValidationIncludingDagMer
 
     Block tip_pre_act = leader.tip();
     State after_pre_act = leader.state();
-    auto post = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, true);
+    const uint64_t post_nonce = leader.account(vault.account_id).nonce;
+    auto post = pq_pay(vault, bob.public_key, 1 * kDecimals, fee, post_nonce, cid, true);
     leader.admit(post);
     mine_next(leader);
     ASSERT_EQ(leader.tip().height, kTestRulesV3Height);
@@ -8904,8 +8912,14 @@ TEST(RulesV3Transition, BlocksAtBoundaryHeightsPassNodeValidationIncludingDagMer
     auto tips = l2_call(leader.rpc_url(), "tachyoncoin_getDagTips", nlohmann::json::object());
     EXPECT_GE(tips["count"].get<uint64_t>(), 2u);
 
-    auto next = pq_pay(vault, bob.public_key, 2 * kDecimals, fee, leader.account(vault.account_id).nonce, cid, true);
-    if (tx_status_of(leader, post.hash())["state"] == "confirmed") leader.admit(next);
+    // Accepting the sibling can move the selected tip off the block that
+    // confirmed post. The account nonce then rolls back and post is pending
+    // again, so the next payment must use the nonce of the current tip.
+    const uint64_t next_nonce = leader.account(vault.account_id).nonce;
+    auto next = pq_pay(vault, bob.public_key, 2 * kDecimals, fee, next_nonce, cid, true);
+    if (next_nonce == post_nonce + 1 && tx_status_of(leader, post.hash())["state"] == "confirmed") {
+        leader.admit(next);
+    }
     mine_to(leader, kTestRulesV3Height + 1);
     ASSERT_EQ(leader.tip().height, kTestRulesV3Height + 1);
     Block merged = leader.tip();

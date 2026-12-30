@@ -1,3 +1,4 @@
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/p2p.hpp"
 #include "tachyoncoin/p2p_crypto.hpp"
 #include "tachyoncoin/types.hpp"
@@ -112,6 +113,7 @@ int connect_endpoint(const Endpoint& ep) {
     for (auto* it = res; it; it = it->ai_next) {
         fd = ::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (fd < 0) continue;
+        tachyoncoin::set_nosigpipe(fd);
         timeval tv{};
         tv.tv_sec = 5;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -2218,6 +2220,7 @@ struct P2pNode::Impl {
             socklen_t len = sizeof(in);
             int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&in), &len);
             if (fd < 0) continue;
+            tachyoncoin::set_nosigpipe(fd);
             char ip[64];
             inet_ntop(AF_INET, &in.sin_addr, ip, sizeof(ip));
             std::string ipstr(ip);
@@ -2547,6 +2550,7 @@ P2pNode::~P2pNode() { stop(); }
 
 void P2pNode::start() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) tachyoncoin::set_nosigpipe(fd);
     if (fd < 0) throw Error("p2p socket");
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));

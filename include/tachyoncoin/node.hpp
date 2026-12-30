@@ -9,6 +9,8 @@
 #include "tachyoncoin/state.hpp"
 #include "tachyoncoin/block_cache.hpp"
 #include "tachyoncoin/snapshot.hpp"
+#include "tachyoncoin/p2p.hpp"
+#include "tachyoncoin/snapshot_sync.hpp"
 #include "tachyoncoin/store.hpp"
 
 #include <atomic>
@@ -144,6 +146,13 @@ struct NodeConfig {
     bool is_leader() const;
     uint64_t snapshot_interval = kSnapshotInterval;  // 0 disables automatic v2 file snapshots
     uint64_t snapshot_recent_window = kSnapshotRecentWindow;
+    bool snapshot_sync = false;          // fetch trusted snapshot over P2P into an empty data_dir
+    std::string snapshot_hash;           // user-supplied trusted snapshot SHA-256 hex
+    std::optional<uint64_t> snapshot_height;  // optional height constraint for --snapshot-hash
+    bool backfill_history = false;       // optional background backfill of pre-snapshot blocks
+    uint32_t snapshot_chunk_size = kSnapshotChunkSize;
+    uint64_t snapshot_sync_timeout_ms = 30000;
+    uint64_t backfill_interval_ms = 250;
     bool testing_hold_block_sync = false;  // test-only: handshake without downloading blocks
     std::map<uint64_t, Hash> testing_checkpoints;  // test-only: extra checkpoints by height
     static NodeConfig from_toml(const std::string& text);
@@ -216,6 +225,9 @@ public:
     uint64_t undo_reorgs_count() const;
     uint64_t fallback_replay_reorgs_count() const;
     Hash export_snapshot(const std::string& output_path) const;
+    uint64_t earliest_available_height() const;
+    std::vector<PeerInfo> p2p_peers() const;
+    void refresh_snapshot_catalog();
     struct MemoryStats {
         size_t all_blocks = 0;
         size_t known_blocks = 0;

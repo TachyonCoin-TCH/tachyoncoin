@@ -510,11 +510,11 @@ void SnapshotDownloader::dispatch_manifest_locked(int64_t now_ms) {
     if (manifest_peer_ != 0 && now_ms - manifest_sent_ms_ < cfg_.manifest_timeout_ms) return;
     uint64_t chosen = peers[rr_peer_cursor_ % peers.size()];
     ++rr_peer_cursor_;
+    if (cfg_.send_get_manifest) {
+        if (!cfg_.send_get_manifest(chosen, target_->file_sha256)) return;
+    }
     manifest_peer_ = chosen;
     manifest_sent_ms_ = now_ms;
-    if (cfg_.send_get_manifest) {
-        cfg_.send_get_manifest(chosen, target_->file_sha256);
-    }
 }
 
 void SnapshotDownloader::dispatch_chunks_locked(int64_t now_ms) {

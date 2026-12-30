@@ -45,6 +45,9 @@ public:
     std::optional<uint64_t> snapshot_tip() const;
     void put_snapshot_meta(const std::vector<uint8_t>& bytes);
     std::optional<std::vector<uint8_t>> snapshot_meta() const;
+    void put_block(uint64_t height, const std::vector<uint8_t>& bytes);
+    void put_backfill_floor(uint64_t height);
+    std::optional<uint64_t> backfill_floor() const;
 
 private:
     struct Impl;

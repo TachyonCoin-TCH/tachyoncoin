@@ -285,6 +285,50 @@ public:
     Hash snapshot_rx_seed_hash{};
     std::set<Hash> snapshot_past_txs;
     std::optional<SnapshotBaseMeta> loaded_snapshot_meta;
+    std::atomic<uint64_t> backfill_floor{0};
+    std::function<void()> on_auto_snapshot_written;
+    uint64_t earliest_available_height() const { return snapshot_imported ? backfill_floor.load() : 0; }
+    Hash backfill_parent_hash(const Block& b) const {
+        Hash bh = b.hash();
+        if (auto git = ghostdag.find(bh); git != ghostdag.end() && git->second.selected_parent != Hash{}) {
+            return git->second.selected_parent;
+        }
+        if (!b.parent_hashes.empty()) return b.parent_hashes.front();
+        return b.parent;
+    }
+    std::optional<std::pair<uint64_t, Hash>> next_backfill_target() const {
+        if (!snapshot_imported || backfill_floor <= 1) return std::nullopt;
+        auto it = blocks.find(backfill_floor);
+        if (it == blocks.end()) return std::nullopt;
+        Hash ph = backfill_parent_hash(it->second);
+        if (ph == Hash{}) return std::nullopt;
+        return std::make_pair(backfill_floor - 1, ph);
+    }
+    bool accept_backfill_block(const Block& block) {
+        if (!snapshot_imported || backfill_floor <= 1) return false;
+        auto it = blocks.find(backfill_floor);
+        if (it == blocks.end()) return false;
+        if (block.height != backfill_floor - 1) return false;
+        Hash h = block.hash();
+        if (h != backfill_parent_hash(it->second)) return false;
+        if (block.height == 1 && backfill_parent_hash(block) != genesis_hash) return false;
+        std::vector<Hash> tx_hashes;
+        tx_hashes.reserve(block.txs.size());
+        for (const auto& tx : block.txs) tx_hashes.push_back(tx.hash());
+        Hash expect_root = dag_active(block.height) ? dag_tx_root(block, tx_hashes)
+                         : (block.height >= cfg.consensus.fork1_height ? fork1_tx_root(block, tx_hashes)
+                                                                       : merkle_root(tx_hashes));
+        if (block.tx_root != expect_root) return false;
+        auto raw = block.to_bytes();
+        store.put_block(block.height, raw);
+        store.put_dag_block(h, raw);
+        blocks[block.height] = block;
+        all_blocks[h] = block;
+        by_hash[h] = block.height;
+        backfill_floor = (block.height <= 1) ? 0 : block.height;
+        store.put_backfill_floor(backfill_floor);
+        return true;
+    }
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_index;
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_tx_index;
     struct FeeCursor {
@@ -621,6 +665,20 @@ public:
             snapshot_past_txs.clear();
             for (const auto& h : meta.past_tx_hashes) snapshot_past_txs.insert(h);
             loaded_snapshot_meta = std::move(meta);
+            backfill_floor = store.backfill_floor().value_or(snapshot_base_height);
+            if (backfill_floor > snapshot_base_height) backfill_floor = snapshot_base_height;
+            if (backfill_floor < snapshot_base_height) {
+                const uint64_t bf_start = std::max<uint64_t>(1, backfill_floor);
+                for (uint64_t h = bf_start; h < snapshot_base_height; ++h) {
+                    if (auto raw = store.get_block(h)) {
+                        auto blk = Block::from_bytes(*raw);
+                        Hash bh = blk.hash();
+                        blocks[h] = blk;
+                        all_blocks[bh] = blk;
+                        by_hash[bh] = h;
+                    }
+                }
+            }
         }
         if (store.tip()) repair_selected_chain_height_index(genesis);
         if (auto tip = store.tip()) {
@@ -1501,6 +1559,7 @@ public:
         log_line("info", "wrote v2 snapshot at height " + std::to_string(snap.height) +
                              " bytes=" + std::to_string(bytes.size()) +
                              " sha256=" + hex_encode(ChainSnapshotV2::file_sha256(bytes)));
+        if (on_auto_snapshot_written) on_auto_snapshot_written();
     }
 
     void write_snapshot(bool force) {
@@ -4882,6 +4941,9 @@ struct Handle::Shared {
         verified_pow.erase(it);
         return ok;
     }
+    SnapshotCatalog snapshot_catalog;
+    std::mutex backfill_mu;
+    std::optional<std::pair<uint64_t, Hash>> backfill_inflight;
 };
 
 namespace {
@@ -6669,6 +6731,19 @@ Hash Handle::export_snapshot(const std::string& output_path) const {
     write_snapshot_file_atomic(output_path, bytes);
     return ChainSnapshotV2::file_sha256(bytes);
 }
+uint64_t Handle::earliest_available_height() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->earliest_available_height();
+}
+std::vector<PeerInfo> Handle::p2p_peers() const {
+    if (!shared || !shared->p2p) return {};
+    return shared->p2p->peers();
+}
+void Handle::refresh_snapshot_catalog() {
+    if (!shared) return;
+    shared->snapshot_catalog.refresh();
+    if (shared->p2p) shared->p2p->broadcast_snapshot_advertisement();
+}
 
 SnapshotExportResult export_snapshot(NodeConfig cfg, const std::string& output_path) {
     if (cfg.data_dir.empty()) throw Error("export_snapshot requires data_dir");
@@ -6850,7 +6925,175 @@ SnapshotImportResult import_snapshot(NodeConfig cfg, const std::string& source) 
     return res;
 }
 
+namespace {
+
+Block resolve_expected_genesis(const NodeConfig& cfg) {
+    if (cfg.network == NetworkKind::Mainnet && (!cfg.genesis_block_hex || cfg.genesis_block_hex->empty())) {
+        auto graw = mainnet_genesis_bytes();
+        if (!graw) throw Error("mainnet genesis block is not installed");
+        return Block::from_bytes(*graw);
+    }
+    if (cfg.genesis_block_hex && !cfg.genesis_block_hex->empty()) {
+        return Block::from_bytes(hex_decode(*cfg.genesis_block_hex));
+    }
+    if (!cfg.keys.sequencer_secret.empty()) {
+        auto seq = Keypair::from_secret(parse_hash(cfg.keys.sequencer_secret));
+        return build_genesis(cfg, seq);
+    }
+    throw Error("genesis_block_hex is required to resolve genesis for P2P snapshot sync");
+}
+
+bool p2p_fetch_and_import_snapshot(const NodeConfig& cfg) {
+    if (!cfg.snapshot_sync || !cfg.p2p_enabled || cfg.data_dir.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(cfg.data_dir, ec) && !fs::is_empty(cfg.data_dir, ec)) {
+        return false;  // existing datadir; skip snapshot bootstrap
+    }
+
+    SnapshotTrustPolicy trust;
+    trust.network = cfg.network;
+    if (!cfg.snapshot_hash.empty()) {
+        try {
+            trust.user_hash = parse_hash(cfg.snapshot_hash);
+        } catch (const std::exception& e) {
+            log_line("warn", std::string("snapshot-sync: invalid --snapshot-hash (falling back to IBD): ") + e.what());
+            return false;
+        }
+    }
+    trust.user_height = cfg.snapshot_height;
+    if (!trust.has_any_trusted()) {
+        log_line("warn", "snapshot-sync: no trusted snapshot hash configured; refusing snapshot sync and falling back to normal IBD");
+        return false;
+    }
+
+    Block expected_genesis = resolve_expected_genesis(cfg);
+    fs::path staging_file = fs::path(cfg.data_dir + ".p2p-snap.tmp");
+    if (staging_file.has_parent_path()) fs::create_directories(staging_file.parent_path(), ec);
+    fs::remove(staging_file, ec);
+
+    auto np = network_params(cfg.network);
+    P2pConfig pc;
+    pc.magic = np.magic;
+    pc.default_port = np.p2p_port;
+    pc.bind_host = "127.0.0.1";
+    pc.bind_port = 0;  // ephemeral port during snapshot bootstrap
+    pc.genesis = expected_genesis.hash();
+    pc.addnode = cfg.addnode;
+    pc.connect = cfg.connect_peers;
+    pc.dns_seeds = cfg.dns_seeds;
+    pc.seed_nodes = cfg.seed_nodes;
+    pc.encryption = parse_p2p_encryption(cfg.p2p_encryption);
+    pc.identity_pins = cfg.p2p_pins;
+    pc.height = [] { return uint64_t{0}; };
+
+    std::unique_ptr<P2pNode> temp_p2p;
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust = trust;
+    dcfg.output_path = staging_file.string();
+    dcfg.send_get_manifest = [&temp_p2p](uint64_t pid, const Hash& h) {
+        return temp_p2p && temp_p2p->send_get_snapshot_manifest(pid, h);
+    };
+    dcfg.send_get_chunk = [&temp_p2p](uint64_t pid, const Hash& h, uint32_t idx) {
+        return temp_p2p && temp_p2p->send_get_snapshot_chunk(pid, h, idx);
+    };
+    dcfg.on_bad_peer = [&temp_p2p](uint64_t pid, int pts, const std::string& reason) {
+        if (temp_p2p) temp_p2p->penalize_peer(pid, pts, reason);
+    };
+    SnapshotDownloader downloader(std::move(dcfg));
+
+    pc.on_snapshot_ad = [&downloader](uint64_t pid, const SnapshotAdvertisement& ad) {
+        downloader.on_peer_advertisement(pid, ad, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_snapshot_manifest = [&downloader](uint64_t pid, const SnapshotManifest& m) {
+        downloader.on_manifest(pid, m, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_snapshot_chunk = [&downloader](uint64_t pid, const SnapshotChunkResponse& c) {
+        downloader.on_chunk(pid, c, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_peer_disconnected = [&downloader](uint64_t pid) {
+        downloader.on_peer_disconnected(pid);
+    };
+
+    temp_p2p = std::make_unique<P2pNode>(std::move(pc));
+    temp_p2p->testing_hold_block_sync(true);
+    temp_p2p->start();
+
+    const int64_t deadline = static_cast<int64_t>(now_ms()) + static_cast<int64_t>(cfg.snapshot_sync_timeout_ms);
+    while (static_cast<int64_t>(now_ms()) < deadline) {
+        auto st = downloader.state();
+        if (st == SnapshotDownloadState::Completed || st == SnapshotDownloadState::Failed) break;
+        downloader.tick(static_cast<int64_t>(now_ms()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    temp_p2p->stop();
+    temp_p2p.reset();
+
+    if (downloader.state() != SnapshotDownloadState::Completed) {
+        fs::remove(staging_file, ec);
+        log_line("warn", "snapshot-sync: could not fetch trusted snapshot over P2P (" +
+                         (downloader.error().empty() ? std::string("timeout or no trusted peer") : downloader.error()) +
+                         "); falling back to normal IBD");
+        return false;
+    }
+
+    try {
+        auto res = import_snapshot(cfg, staging_file.string());
+        fs::remove(staging_file, ec);
+        log_line("info", "snapshot-sync: imported P2P snapshot height=" + std::to_string(res.height) +
+                         " base_height=" + std::to_string(res.base_height) +
+                         " sha256=" + hex_encode(res.file_sha256));
+        return true;
+    } catch (const std::exception& e) {
+        fs::remove(staging_file, ec);
+        log_line("warn", std::string("snapshot-sync: staged import failed (falling back to IBD): ") + e.what());
+        return false;
+    }
+}
+
+void backfill_loop(std::shared_ptr<Handle::Shared> shared) {
+    while (!shared->stop.load()) {
+        uint64_t interval_ms = 250;
+        std::optional<std::pair<uint64_t, Hash>> target;
+        bool busy_with_tip = false;
+        {
+            std::lock_guard lock(shared->mu);
+            interval_ms = std::max<uint64_t>(20, shared->node->cfg.backfill_interval_ms);
+            target = shared->node->next_backfill_target();
+        }
+        if (!target) {
+            break;  // backfill complete
+        }
+        if (shared->p2p) {
+            auto peers = shared->p2p->peers();
+            if (auto med = median_ready_peer_height(peers)) {
+                uint64_t local_h = 0;
+                {
+                    std::lock_guard lock(shared->mu);
+                    local_h = shared->node->tip().height;
+                }
+                if (local_h + 2 < *med) busy_with_tip = true;
+            } else {
+                busy_with_tip = true;
+            }
+        }
+        if (!busy_with_tip && shared->p2p) {
+            {
+                std::lock_guard block(shared->backfill_mu);
+                shared->backfill_inflight = target;
+            }
+            shared->p2p->request_backfill_block(target->first, target->second);
+        }
+        std::unique_lock lk(shared->mu);
+        shared->cv.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return shared->stop.load(); });
+    }
+}
+
+}  // namespace
+
 Handle start(NodeConfig cfg) {
+    p2p_fetch_and_import_snapshot(cfg);
     if (cfg.network == NetworkKind::Mainnet) {
         std::string host;
         int port = 0;
@@ -6923,10 +7166,13 @@ Handle start(NodeConfig cfg) {
         };
         pc.hashes_after = [shared](uint64_t have) {
             std::lock_guard lock(shared->mu);
+            uint64_t floor_h = shared->node->earliest_available_height();
+            if (floor_h > 0 && have + 1 < floor_h) return std::vector<Hash>{};
             std::vector<Hash> out;
             for (uint64_t h = have + 1; h <= shared->node->tip().height && out.size() < 64; ++h) {
                 auto it = shared->node->blocks.find(h);
-                if (it != shared->node->blocks.end()) out.push_back(it->second.hash());
+                if (it == shared->node->blocks.end()) break;
+                out.push_back(it->second.hash());
             }
             return out;
         };
@@ -7066,9 +7312,57 @@ Handle start(NodeConfig cfg) {
             }
             return out;
         };
+        shared->snapshot_catalog.configure(shared->node->cfg.data_dir, shared->node->cfg.snapshot_chunk_size);
+        shared->snapshot_catalog.refresh();
+        shared->node->on_auto_snapshot_written = [shared] {
+            shared->snapshot_catalog.refresh();
+            if (shared->p2p) shared->p2p->broadcast_snapshot_advertisement();
+        };
+        pc.snapshot_advertisement = [shared] {
+            uint64_t earliest = shared->node->earliest_available_height();
+            return shared->snapshot_catalog.advertisement(earliest);
+        };
+        pc.snapshot_manifest = [shared](const Hash& file_sha256) {
+            return shared->snapshot_catalog.manifest(file_sha256);
+        };
+        pc.snapshot_chunk = [shared](const Hash& file_sha256, uint32_t idx) {
+            return shared->snapshot_catalog.read_chunk(file_sha256, idx);
+        };
+        pc.on_backfill_block = [shared](const std::vector<uint8_t>& raw) {
+            std::optional<std::pair<uint64_t, Hash>> inflight;
+            {
+                std::lock_guard block(shared->backfill_mu);
+                inflight = shared->backfill_inflight;
+            }
+            if (!inflight) return false;
+            try {
+                Block blk = Block::from_bytes(raw);
+                if (blk.hash() != inflight->second) return false;
+                bool done_all = false;
+                {
+                    std::lock_guard lock(shared->mu);
+                    if (!shared->node->accept_backfill_block(blk)) return false;
+                    done_all = (shared->node->earliest_available_height() == 0);
+                }
+                {
+                    std::lock_guard block(shared->backfill_mu);
+                    shared->backfill_inflight.reset();
+                }
+                if (done_all && shared->p2p) {
+                    shared->p2p->broadcast_snapshot_advertisement();
+                }
+                shared->cv.notify_all();
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
         shared->p2p = std::make_unique<P2pNode>(std::move(pc));
         if (shared->node->cfg.testing_hold_block_sync) shared->p2p->testing_hold_block_sync(true);
         shared->p2p->start();
+        if (shared->node->cfg.backfill_history && shared->node->earliest_available_height() > 0) {
+            handle.threads.emplace_back([shared] { backfill_loop(shared); });
+        }
         shared->node->network_peer_height = [shared]() -> std::optional<uint64_t> {
             if (!shared->p2p) return std::nullopt;
             return median_ready_peer_height(shared->p2p->peers());

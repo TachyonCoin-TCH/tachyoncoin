@@ -42,6 +42,8 @@ const char* kUsage =
     "usage: tachyoncoin-node --config FILE [--mine] [--network NAME] [--addnode H:P] [--connect H:P]\n"
     "                        [--seednode H:P] [--dnsseed HOST] [--no-default-seeds]\n"
     "                        [--export-snapshot FILE] [--load-snapshot FILE|URL]\n"
+    "                        [--snapshot-sync] [--snapshot-hash HEX] [--snapshot-height N]\n"
+    "                        [--backfill-history]\n"
     "env: TACHYON_SEEDS=H:P,H:P  TACHYON_DNS_SEEDS=host1,host2  TACHYON_NO_DEFAULT_SEEDS=1\n";
 
 }  // namespace
@@ -58,6 +60,10 @@ int main(int argc, char** argv) {
     std::string network;
     std::string export_snap;
     std::string load_snap;
+    bool snapshot_sync = false;
+    std::string snapshot_hash;
+    std::optional<uint64_t> snapshot_height;
+    bool backfill_history = false;
     std::vector<std::string> addnode;
     std::vector<std::string> connect;
     std::vector<std::string> seeds;
@@ -74,6 +80,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-default-seeds") no_default_seeds = true;
         else if (a == "--export-snapshot" && i + 1 < argc) export_snap = argv[++i];
         else if (a == "--load-snapshot" && i + 1 < argc) load_snap = argv[++i];
+        else if (a == "--snapshot-sync") snapshot_sync = true;
+        else if (a == "--snapshot-hash" && i + 1 < argc) snapshot_hash = argv[++i];
+        else if (a == "--snapshot-height" && i + 1 < argc) snapshot_height = std::stoull(argv[++i]);
+        else if (a == "--backfill-history") backfill_history = true;
         else {
             std::cerr << kUsage;
             return 2;
@@ -127,6 +137,10 @@ int main(int argc, char** argv) {
                       << " source=" << load_snap << std::endl;
             return 0;
         }
+        if (snapshot_sync) cfg.snapshot_sync = true;
+        if (!snapshot_hash.empty()) cfg.snapshot_hash = snapshot_hash;
+        if (snapshot_height) cfg.snapshot_height = snapshot_height;
+        if (backfill_history) cfg.backfill_history = true;
         if (mine) cfg.consensus.mine = true;
         auto handle = tachyoncoin::start(std::move(cfg));
         std::cout << "tachyoncoin-node listening on " << handle.rpc_url() << std::endl;

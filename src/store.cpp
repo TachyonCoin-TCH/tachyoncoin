@@ -36,6 +36,7 @@ std::string key_snap(uint64_t h) {
 }
 std::string key_snap_tip() { return "m:snap"; }
 std::string key_snap_meta() { return "m:snap_v2_meta"; }
+std::string key_backfill_floor() { return "m:backfill_floor"; }
 
 uint64_t be64(std::string_view s) {
     uint64_t v = 0;
@@ -244,6 +245,26 @@ std::optional<std::vector<uint8_t>> Store::snapshot_meta() const {
     if (s.IsNotFound()) return std::nullopt;
     if (!s.ok()) throw Error(s.ToString());
     return std::vector<uint8_t>(v.begin(), v.end());
+}
+void Store::put_block(uint64_t height, const std::vector<uint8_t>& bytes) {
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_block(height),
+                            leveldb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (!s.ok()) throw Error(s.ToString());
+}
+void Store::put_backfill_floor(uint64_t height) {
+    std::string v(8, '\0');
+    for (int i = 0; i < 8; ++i) v[i] = static_cast<char>((height >> (8 * i)) & 0xff);
+    auto s = impl_->db->Put(leveldb::WriteOptions(), key_backfill_floor(), v);
+    if (!s.ok()) throw Error(s.ToString());
+}
+std::optional<uint64_t> Store::backfill_floor() const {
+    std::string v;
+    auto s = impl_->db->Get(leveldb::ReadOptions(), key_backfill_floor(), &v);
+    if (s.IsNotFound() || v.size() != 8) return std::nullopt;
+    if (!s.ok()) throw Error(s.ToString());
+    uint64_t h = 0;
+    for (int i = 0; i < 8; ++i) h |= static_cast<uint64_t>(static_cast<uint8_t>(v[i])) << (8 * i);
+    return h;
 }
 std::optional<uint64_t> Store::snapshot_tip() const {
     std::string v;

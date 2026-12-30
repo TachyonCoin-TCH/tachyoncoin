@@ -335,6 +335,10 @@ struct P2pNode::Impl {
         std::atomic<uint16_t> listen_port{0};
         std::atomic<uint64_t> txs{0}, blocks{0};
         std::atomic<uint64_t> est_height{0};  // v1 peers: best guess of their height (version + what they fetched)
+        std::atomic<uint64_t> earliest_height{0};  // lowest block height this peer serves (0 = archive)
+        std::atomic<bool> has_snapadv{false};
+        std::mutex smu;
+        std::vector<SnapshotAdEntry> advertised_snapshots;
         std::atomic<bool> encrypted{false};
         std::string session_id;
         std::string peer_identity;
@@ -984,6 +988,7 @@ struct P2pNode::Impl {
         ++sessions;
         auto cleanup = [this, p, is_inbound] {
             clear_peer_block_requests(p->id);
+            if (cfg.on_peer_disconnected) cfg.on_peer_disconnected(p->id);
             {
                 std::lock_guard lock(mu);
                 peers.erase(p->id);
@@ -1013,7 +1018,24 @@ struct P2pNode::Impl {
         }
     }
 
+    bool peer_serves_height(const std::shared_ptr<Peer>& p, uint64_t height) const {
+        if (!p) return false;
+        uint64_t floor_h = p->earliest_height.load();
+        return floor_h == 0 || height == 0 || height >= floor_h;
+    }
+
+    void send_snapadv(const std::shared_ptr<Peer>& p) {
+        if (!p || !cfg.snapshot_advertisement) return;
+        try {
+            auto ad = cfg.snapshot_advertisement();
+            send(p, "snapadv", ad.to_bytes());
+        } catch (...) {
+        }
+    }
+
     void ask_blocks(const std::shared_ptr<Peer>& p, uint64_t from) {
+        uint64_t first_needed = from + 1;
+        if (!peer_serves_height(p, first_needed)) return;
         std::vector<uint8_t> ask;
         append_u64(ask, from);
         p->paused_cursor = -1;
@@ -1322,8 +1344,14 @@ struct P2pNode::Impl {
             ask.asked_peer = target ? target->id : 0;
         }
         if (!target) {
+            uint64_t need_h = local_height() + 1;
             auto peers_now = ready_peers();
-            if (!peers_now.empty()) target = peers_now.front();
+            for (const auto& cand : peers_now) {
+                if (peer_serves_height(cand, need_h)) {
+                    target = cand;
+                    break;
+                }
+            }
         }
         if (!target) return;
         note_block_requests({parent}, target->id);
@@ -1536,6 +1564,9 @@ struct P2pNode::Impl {
                                     bool announced = false) {
         (void)announced;
         ++p->blocks;
+        if (cfg.on_backfill_block && cfg.on_backfill_block(payload)) {
+            return BlockVerdict::Ok;
+        }
         Hash hash{};
         try {
             hash = Block::from_bytes(payload).hash();
@@ -2144,6 +2175,7 @@ struct P2pNode::Impl {
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
                 }
                 version_done = true;
+                send_snapadv(p);
                 if (!send(p, "verack", {})) break;
                 if (p->version.load() >= 2) {
                     std::vector<uint8_t> hello;
@@ -2161,6 +2193,15 @@ struct P2pNode::Impl {
             if (name == "verack") {
                 if (p->ready.exchange(true)) continue;
                 if (!p->inbound && !p->dialed.empty()) dial_ok(p->dialed);
+                if (p->has_snapadv.load() && cfg.on_snapshot_ad) {
+                    SnapshotAdvertisement ad;
+                    ad.earliest_height = p->earliest_height.load();
+                    {
+                        std::lock_guard slock(p->smu);
+                        ad.snapshots = p->advertised_snapshots;
+                    }
+                    cfg.on_snapshot_ad(p->id, ad);
+                }
                 // Ask from a little below our tip, so a peer on a different branch sends the fork point.
                 if (!hold_sync.load()) {
                     uint64_t mine = cfg.height ? cfg.height() : 0;
@@ -2284,6 +2325,65 @@ struct P2pNode::Impl {
                 reply_addr(p);
             } else if (name == "addr" && payload.size() >= 4) {
                 handle_addr(p, payload);
+            } else if (name == "snapadv") {
+                try {
+                    auto ad = SnapshotAdvertisement::from_bytes(payload);
+                    p->earliest_height = ad.earliest_height;
+                    p->has_snapadv = true;
+                    {
+                        std::lock_guard lock(p->smu);
+                        p->advertised_snapshots = ad.snapshots;
+                    }
+                    if (p->ready.load() && cfg.on_snapshot_ad) cfg.on_snapshot_ad(p->id, ad);
+                } catch (...) {
+                    misbehave(p, 20, "malformed snapadv");
+                }
+            } else if (name == "getsnapadv") {
+                send_snapadv(p);
+            } else if (name == "getsnapman" && p->ready.load()) {
+                if (cfg.snapshot_manifest) {
+                    try {
+                        auto req = SnapshotManifestRequest::from_bytes(payload);
+                        if (auto man = cfg.snapshot_manifest(req.file_sha256)) {
+                            send(p, "snapman", man->to_bytes());
+                        }
+                    } catch (...) {
+                        misbehave(p, 20, "malformed getsnapman");
+                    }
+                }
+            } else if (name == "snapman" && p->ready.load()) {
+                if (cfg.on_snapshot_manifest) {
+                    try {
+                        auto man = SnapshotManifest::from_bytes(payload);
+                        cfg.on_snapshot_manifest(p->id, man);
+                    } catch (...) {
+                        misbehave(p, 20, "malformed snapman");
+                    }
+                }
+            } else if (name == "getsnapchk" && p->ready.load()) {
+                if (cfg.snapshot_chunk) {
+                    try {
+                        auto req = SnapshotChunkRequest::from_bytes(payload);
+                        if (auto bytes = cfg.snapshot_chunk(req.file_sha256, req.chunk_index)) {
+                            SnapshotChunkResponse resp;
+                            resp.file_sha256 = req.file_sha256;
+                            resp.chunk_index = req.chunk_index;
+                            resp.data = std::move(*bytes);
+                            send(p, "snapchk", resp.to_bytes());
+                        }
+                    } catch (...) {
+                        misbehave(p, 20, "malformed getsnapchk");
+                    }
+                }
+            } else if (name == "snapchk" && p->ready.load()) {
+                if (cfg.on_snapshot_chunk) {
+                    try {
+                        auto resp = SnapshotChunkResponse::from_bytes(payload);
+                        cfg.on_snapshot_chunk(p->id, resp);
+                    } catch (...) {
+                        misbehave(p, 20, "malformed snapchk");
+                    }
+                }
             }
         }
     }
@@ -2775,6 +2875,11 @@ std::vector<PeerInfo> P2pNode::peers() const {
         i.encrypted = p->encrypted.load();
         i.session_id = p->session_id;
         i.peer_identity = p->peer_identity;
+        i.earliest_height = p->earliest_height.load();
+        {
+            std::lock_guard slock(p->smu);
+            i.snapshots = p->advertised_snapshots;
+        }
         out.push_back(i);
     }
     return out;
@@ -2876,6 +2981,68 @@ std::vector<std::string> select_diverse_outbound_ips(const std::vector<std::stri
         }
     }
     return chosen;
+}
+
+
+void P2pNode::broadcast_snapshot_advertisement() {
+    if (!impl_ || impl_->stop.load()) return;
+    for (const auto& p : impl_->ready_peers()) impl_->send_snapadv(p);
+}
+
+bool P2pNode::send_get_snapshot_manifest(uint64_t peer_id, const Hash& file_sha256) {
+    if (!impl_ || impl_->stop.load()) return false;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end() || !it->second->ready.load()) return false;
+        p = it->second;
+    }
+    SnapshotManifestRequest req{file_sha256};
+    return impl_->send(p, "getsnapman", req.to_bytes());
+}
+
+bool P2pNode::send_get_snapshot_chunk(uint64_t peer_id, const Hash& file_sha256, uint32_t chunk_index) {
+    if (!impl_ || impl_->stop.load()) return false;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end() || !it->second->ready.load()) return false;
+        p = it->second;
+    }
+    SnapshotChunkRequest req{file_sha256, chunk_index};
+    return impl_->send(p, "getsnapchk", req.to_bytes());
+}
+
+void P2pNode::penalize_peer(uint64_t peer_id, int points, const std::string& reason) {
+    if (!impl_ || impl_->stop.load()) return;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end()) return;
+        p = it->second;
+    }
+    impl_->misbehave(p, points, reason);
+}
+
+bool P2pNode::request_backfill_block(uint64_t target_height, const Hash& hash) {
+    if (!impl_ || impl_->stop.load()) return false;
+    auto ready = impl_->ready_peers();
+    for (const auto& p : ready) {
+        if (!impl_->peer_serves_height(p, target_height)) continue;
+        std::vector<uint8_t> out;
+        append_u32(out, 1);
+        out.insert(out.end(), hash.begin(), hash.end());
+        if (impl_->send(p, "getdata", out)) return true;
+    }
+    return false;
+}
+
+bool P2pNode::is_ibd_active() const {
+    if (!impl_) return false;
+    return impl_->ibd_sync_active();
 }
 
 }  // namespace tachyoncoin

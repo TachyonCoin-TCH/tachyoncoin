@@ -9810,3 +9810,654 @@ TEST(SnapshotV2, CliExportAndLoadSnapshot) {
     std::filesystem::remove(cfg_b_path);
     std::filesystem::remove(snap_path);
 }
+
+// =========================== Phase 3: P2P Snapshot Sync Tests ===========================
+
+TEST(SnapshotP2p, AdvertisementManifestChunkWireRoundTrip) {
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 10000;
+    SnapshotAdEntry e;
+    e.height = 20000;
+    e.file_size = 65536;
+    e.chunk_size = 4096;
+    e.file_sha256 = sha256(std::vector<uint8_t>{1, 2, 3, 4});
+    e.manifest_root = sha256(std::vector<uint8_t>{5, 6, 7, 8});
+    ad.snapshots.push_back(e);
+
+    auto ad_bytes = ad.to_bytes();
+    auto ad2 = SnapshotAdvertisement::from_bytes(ad_bytes);
+    EXPECT_EQ(ad2.version, kSnapshotSyncWireVersion);
+    EXPECT_EQ(ad2.earliest_height, 10000u);
+    ASSERT_EQ(ad2.snapshots.size(), 1u);
+    EXPECT_EQ(ad2.snapshots[0], e);
+
+    // Malformed advertisement (bad version / trailing bytes) must throw.
+    auto bad_ad = ad_bytes;
+    bad_ad[0] = 99;
+    EXPECT_THROW(SnapshotAdvertisement::from_bytes(bad_ad), Error);
+    auto trail_ad = ad_bytes;
+    trail_ad.push_back(0xAA);
+    EXPECT_THROW(SnapshotAdvertisement::from_bytes(trail_ad), Error);
+
+    // Manifest round-trip.
+    SnapshotManifest m;
+    m.file_sha256 = e.file_sha256;
+    m.height = 20000;
+    m.file_size = 1000;
+    m.chunk_size = 512;
+    m.chunk_hashes = {sha256(std::vector<uint8_t>(512, 1)), sha256(std::vector<uint8_t>(488, 2))};
+    auto m_bytes = m.to_bytes();
+    auto m2 = SnapshotManifest::from_bytes(m_bytes);
+    EXPECT_EQ(m2.file_sha256, m.file_sha256);
+    EXPECT_EQ(m2.height, m.height);
+    EXPECT_EQ(m2.file_size, m.file_size);
+    EXPECT_EQ(m2.chunk_size, m.chunk_size);
+    EXPECT_EQ(m2.chunk_hashes, m.chunk_hashes);
+    EXPECT_EQ(m2.manifest_root(), m.manifest_root());
+    EXPECT_EQ(m2.expected_chunk_size(0), 512u);
+    EXPECT_EQ(m2.expected_chunk_size(1), 488u);
+
+    // Chunk request / response round-trip.
+    SnapshotChunkRequest creq{e.file_sha256, 7};
+    auto creq2 = SnapshotChunkRequest::from_bytes(creq.to_bytes());
+    EXPECT_EQ(creq2.file_sha256, creq.file_sha256);
+    EXPECT_EQ(creq2.chunk_index, 7u);
+
+    SnapshotChunkResponse cresp{e.file_sha256, 7, std::vector<uint8_t>(300, 0x42)};
+    auto cresp2 = SnapshotChunkResponse::from_bytes(cresp.to_bytes());
+    EXPECT_EQ(cresp2.file_sha256, cresp.file_sha256);
+    EXPECT_EQ(cresp2.chunk_index, 7u);
+    EXPECT_EQ(cresp2.data, cresp.data);
+
+    // Live P2P snapadv round-trip between two P2pNodes on ephemeral ports.
+    auto np = network_params(NetworkKind::Regtest);
+    Hash gen = sha256(std::vector<uint8_t>{'s', 'n', 'a', 'p', 'a', 'd', 'v'});
+
+    P2pConfig srv_cfg;
+    srv_cfg.magic = np.magic;
+    srv_cfg.bind_host = "127.0.0.1";
+    srv_cfg.bind_port = 0;
+    srv_cfg.genesis = gen;
+    srv_cfg.encryption = P2pEncryptionMode::Off;
+    srv_cfg.height = [] { return uint64_t{20000}; };
+    srv_cfg.snapshot_advertisement = [ad] { return ad; };
+    P2pNode srv(std::move(srv_cfg));
+    srv.testing_hold_block_sync(true);
+    srv.start();
+
+    P2pConfig cli_cfg;
+    cli_cfg.magic = np.magic;
+    cli_cfg.bind_host = "127.0.0.1";
+    cli_cfg.bind_port = 0;
+    cli_cfg.genesis = gen;
+    cli_cfg.encryption = P2pEncryptionMode::Off;
+    cli_cfg.connect = {srv.bound()};
+    cli_cfg.height = [] { return uint64_t{0}; };
+    P2pNode cli(std::move(cli_cfg));
+    cli.testing_hold_block_sync(true);
+    cli.start();
+
+    bool saw_ad = false;
+    for (int i = 0; i < 80 && !saw_ad; ++i) {
+        for (const auto& pi : cli.peers()) {
+            if (pi.ready && pi.earliest_height == 10000u && pi.snapshots.size() == 1u && pi.snapshots[0] == e) {
+                saw_ad = true;
+                break;
+            }
+        }
+        if (!saw_ad) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    cli.stop();
+    srv.stop();
+    EXPECT_TRUE(saw_ad);
+}
+
+TEST(SnapshotP2p, ParallelChunkFetchFromMultiplePeers) {
+    // Build a deterministic 4 KiB payload split into 8 chunks of 512 bytes.
+    std::vector<uint8_t> payload(4096);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+
+    auto tmp_src = std::filesystem::temp_directory_path() / "tch-p3-parallel-src.tachsnap";
+    auto tmp_dst = std::filesystem::temp_directory_path() / "tch-p3-parallel-dst.tachsnap";
+    std::filesystem::remove(tmp_src);
+    std::filesystem::remove(tmp_dst);
+    {
+        std::ofstream out(tmp_src, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    auto manifest = build_snapshot_manifest_from_file(tmp_src.string(), 10000, 512);
+    ASSERT_EQ(manifest.chunk_hashes.size(), 8u);
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 0;
+    ad.snapshots.push_back(SnapshotAdEntry{manifest.height, manifest.file_size, manifest.chunk_size,
+                                           manifest.file_sha256, manifest.manifest_root()});
+
+    auto np = network_params(NetworkKind::Regtest);
+    Hash gen = sha256(std::vector<uint8_t>{'p', 'a', 'r', 'a', 'l', 'l', 'e', 'l'});
+
+    auto make_peer = [&]() {
+        P2pConfig cfg;
+        cfg.magic = np.magic;
+        cfg.bind_host = "127.0.0.1";
+        cfg.bind_port = 0;
+        cfg.genesis = gen;
+        cfg.encryption = P2pEncryptionMode::Off;
+        cfg.height = [] { return uint64_t{10000}; };
+        cfg.snapshot_advertisement = [ad] { return ad; };
+        cfg.snapshot_manifest = [manifest](const Hash& h) -> std::optional<SnapshotManifest> {
+            if (h == manifest.file_sha256) return manifest;
+            return std::nullopt;
+        };
+        cfg.snapshot_chunk = [manifest, payload](const Hash& h, uint32_t idx) -> std::optional<std::vector<uint8_t>> {
+            if (h != manifest.file_sha256 || idx >= manifest.chunk_hashes.size()) return std::nullopt;
+            size_t off = static_cast<size_t>(idx) * manifest.chunk_size;
+            size_t len = manifest.expected_chunk_size(idx);
+            // Small stagger so all 3 peers participate concurrently.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::vector<uint8_t>(payload.begin() + static_cast<std::ptrdiff_t>(off),
+                                        payload.begin() + static_cast<std::ptrdiff_t>(off + len));
+        };
+        auto node = std::make_unique<P2pNode>(std::move(cfg));
+        node->testing_hold_block_sync(true);
+        node->start();
+        return node;
+    };
+
+    auto p1 = make_peer();
+    auto p2 = make_peer();
+    auto p3 = make_peer();
+
+    std::unique_ptr<P2pNode> client;
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust.network = NetworkKind::Regtest;
+    dcfg.trust.user_hash = manifest.file_sha256;
+    dcfg.trust.user_height = 10000;
+    dcfg.output_path = tmp_dst.string();
+    dcfg.max_concurrent_requests = 6;
+    dcfg.max_in_flight_per_peer = 2;
+    dcfg.send_get_manifest = [&client](uint64_t pid, const Hash& h) {
+        return client && client->send_get_snapshot_manifest(pid, h);
+    };
+    dcfg.send_get_chunk = [&client](uint64_t pid, const Hash& h, uint32_t idx) {
+        return client && client->send_get_snapshot_chunk(pid, h, idx);
+    };
+    SnapshotDownloader dl(std::move(dcfg));
+
+    P2pConfig ccfg;
+    ccfg.magic = np.magic;
+    ccfg.bind_host = "127.0.0.1";
+    ccfg.bind_port = 0;
+    ccfg.genesis = gen;
+    ccfg.encryption = P2pEncryptionMode::Off;
+    ccfg.connect = {p1->bound(), p2->bound(), p3->bound()};
+    ccfg.height = [] { return uint64_t{0}; };
+    ccfg.on_snapshot_ad = [&dl](uint64_t pid, const SnapshotAdvertisement& a) {
+        dl.on_peer_advertisement(pid, a, static_cast<int64_t>(now_ms()));
+    };
+    ccfg.on_snapshot_manifest = [&dl](uint64_t pid, const SnapshotManifest& m) {
+        dl.on_manifest(pid, m, static_cast<int64_t>(now_ms()));
+    };
+    ccfg.on_snapshot_chunk = [&dl](uint64_t pid, const SnapshotChunkResponse& c) {
+        dl.on_chunk(pid, c, static_cast<int64_t>(now_ms()));
+    };
+    client = std::make_unique<P2pNode>(std::move(ccfg));
+    client->testing_hold_block_sync(true);
+    client->start();
+
+    for (int i = 0; i < 200 && dl.state() != SnapshotDownloadState::Completed && dl.state() != SnapshotDownloadState::Failed; ++i) {
+        dl.tick(static_cast<int64_t>(now_ms()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    auto st = dl.stats();
+    client->stop();
+    p1->stop();
+    p2->stop();
+    p3->stop();
+
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::Completed) << dl.error();
+    EXPECT_EQ(st.completed_chunks, 8u);
+    EXPECT_EQ(st.rejected_chunks, 0u);
+    EXPECT_GE(st.chunks_by_peer.size(), 2u);
+
+    std::ifstream in(tmp_dst, std::ios::binary);
+    std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), {});
+    EXPECT_EQ(got, payload);
+
+    std::filesystem::remove(tmp_src);
+    std::filesystem::remove(tmp_dst);
+}
+
+TEST(SnapshotP2p, CorruptedChunkRejectedPenalizedAndRefetched) {
+    std::vector<uint8_t> payload(2048);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 19 + 5) & 0xff);
+
+    auto tmp_src = std::filesystem::temp_directory_path() / "tch-p3-corrupt-src.tachsnap";
+    std::filesystem::remove(tmp_src);
+    {
+        std::ofstream out(tmp_src, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    auto manifest = build_snapshot_manifest_from_file(tmp_src.string(), 10000, 512);
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 0;
+    ad.snapshots.push_back(SnapshotAdEntry{manifest.height, manifest.file_size, manifest.chunk_size,
+                                           manifest.file_sha256, manifest.manifest_root()});
+
+    // Pure-logic + penalty verification with 1 corrupt peer (id=1) and 1 honest peer (id=2).
+    std::map<uint64_t, int> penalties;
+    std::vector<std::tuple<uint64_t, Hash, uint32_t>> reqs;
+    std::vector<std::pair<uint64_t, Hash>> man_reqs;
+
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust.network = NetworkKind::Regtest;
+    dcfg.trust.user_hash = manifest.file_sha256;
+    dcfg.max_concurrent_requests = 4;
+    dcfg.max_in_flight_per_peer = 2;
+    dcfg.send_get_manifest = [&](uint64_t pid, const Hash& h) {
+        man_reqs.emplace_back(pid, h);
+        return true;
+    };
+    dcfg.send_get_chunk = [&](uint64_t pid, const Hash& h, uint32_t idx) {
+        reqs.emplace_back(pid, h, idx);
+        return true;
+    };
+    dcfg.on_bad_peer = [&](uint64_t pid, int pts, const std::string&) { penalties[pid] += pts; };
+    SnapshotDownloader dl(std::move(dcfg));
+
+    int64_t t = 1000;
+    dl.on_peer_advertisement(1, ad, t);
+    dl.on_peer_advertisement(2, ad, t);
+    ASSERT_FALSE(man_reqs.empty());
+    dl.on_manifest(man_reqs.front().first, manifest, t);
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::FetchingChunks);
+
+    // Pump requests: peer 1 always returns corrupted data, peer 2 returns valid chunks.
+    for (int round = 0; round < 10 && dl.state() == SnapshotDownloadState::FetchingChunks; ++round) {
+        auto batch = std::move(reqs);
+        reqs.clear();
+        for (const auto& [pid, h, idx] : batch) {
+            size_t off = static_cast<size_t>(idx) * manifest.chunk_size;
+            size_t len = manifest.expected_chunk_size(idx);
+            std::vector<uint8_t> data(payload.begin() + static_cast<std::ptrdiff_t>(off),
+                                      payload.begin() + static_cast<std::ptrdiff_t>(off + len));
+            if (pid == 1) data[0] ^= 0xff;  // corrupt!
+            dl.on_chunk(pid, SnapshotChunkResponse{h, idx, std::move(data)}, t + round * 10);
+        }
+    }
+
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::Completed) << dl.error();
+    auto st = dl.stats();
+    EXPECT_GE(st.rejected_chunks, 1u);
+    EXPECT_EQ(st.blacklisted_peers.count(1u), 1u);
+    EXPECT_EQ(st.blacklisted_peers.count(2u), 0u);
+    EXPECT_GE(penalties[1], 50);
+    EXPECT_EQ(penalties[2], 0);
+    EXPECT_EQ(dl.completed_bytes(), payload);
+
+    std::filesystem::remove(tmp_src);
+}
+
+TEST(SnapshotP2p, UntrustedAndMismatchedSnapshotHashRefused) {
+    Hash advertised_hash = sha256(std::vector<uint8_t>{'a', 'd', 'v'});
+    Hash other_hash = sha256(std::vector<uint8_t>{'o', 't', 'h', 'e', 'r'});
+
+    // 1. Empty trust policy (no user hash, empty built-in table) refuses snapshot sync immediately.
+    {
+        SnapshotDownloaderConfig dcfg;
+        dcfg.trust.network = NetworkKind::Regtest;
+        SnapshotDownloader dl(std::move(dcfg));
+        EXPECT_EQ(dl.state(), SnapshotDownloadState::Failed);
+    }
+
+    // 2. Mismatched user_hash or user_height must never trigger manifest/chunk fetch.
+    {
+        bool asked = false;
+        SnapshotDownloaderConfig dcfg;
+        dcfg.trust.network = NetworkKind::Regtest;
+        dcfg.trust.user_hash = other_hash;
+        dcfg.send_get_manifest = [&](uint64_t, const Hash&) {
+            asked = true;
+            return true;
+        };
+        SnapshotDownloader dl(std::move(dcfg));
+        SnapshotAdvertisement ad;
+        ad.snapshots.push_back(SnapshotAdEntry{10000, 4096, 512, advertised_hash, advertised_hash});
+        dl.on_peer_advertisement(1, ad, 1000);
+        dl.tick(2000);
+        EXPECT_FALSE(asked);
+        EXPECT_EQ(dl.state(), SnapshotDownloadState::WaitingForPeers);
+    }
+    {
+        SnapshotTrustPolicy policy;
+        policy.network = NetworkKind::Regtest;
+        policy.user_hash = advertised_hash;
+        policy.user_height = 20000;
+        EXPECT_FALSE(policy.is_trusted(10000, advertised_hash));
+        EXPECT_TRUE(policy.is_trusted(20000, advertised_hash));
+        EXPECT_FALSE(policy.is_trusted(20000, other_hash));
+    }
+}
+
+TEST(SnapshotP2p, PreSnapshotBlockRequestsRoutedOnlyToArchivePeers) {
+    auto dir_archive = std::filesystem::temp_directory_path() / "tch-p3-route-archive";
+    auto dir_snap = std::filesystem::temp_directory_path() / "tch-p3-route-snap";
+    auto dir_fresh = std::filesystem::temp_directory_path() / "tch-p3-route-fresh";
+    auto snap_file = std::filesystem::temp_directory_path() / "tch-p3-route.tachsnap";
+    std::filesystem::remove_all(dir_archive);
+    std::filesystem::remove_all(dir_snap);
+    std::filesystem::remove_all(dir_fresh);
+    std::filesystem::remove(snap_file);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_archive, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_arch = NodeConfig::from_toml(dag_toml(dir_archive, seq, prover, faucet, fed, ghex, 1));
+    cfg_arch.p2p_enabled = true;
+    cfg_arch.p2p_listen = "127.0.0.1:0";
+    cfg_arch.p2p_encryption = "off";
+    cfg_arch.snapshot_recent_window = 4;
+
+    auto node_arch = start(cfg_arch);
+    for (int i = 0; i < 10; ++i) node_arch.testing_force_mine(1'700'000'000'000 + i * 1000);
+    ASSERT_EQ(node_arch.tip().height, 10u);
+    node_arch.export_snapshot(snap_file.string());
+
+    auto cfg_snap = NodeConfig::from_toml(dag_toml(dir_snap, seq, prover, faucet, fed, ghex, 1));
+    cfg_snap.p2p_enabled = true;
+    cfg_snap.p2p_listen = "127.0.0.1:0";
+    cfg_snap.p2p_encryption = "off";
+    auto imp = import_snapshot(cfg_snap, snap_file.string());
+    ASSERT_GT(imp.base_height, 1u);
+
+    auto node_snap = start(cfg_snap);
+    EXPECT_EQ(node_snap.earliest_available_height(), imp.base_height);
+    EXPECT_EQ(node_arch.earliest_available_height(), 0u);
+
+    // Connect a fresh genesis node to BOTH the snapshot-imported node and the archive node.
+    auto cfg_fresh = NodeConfig::from_toml(dag_toml(dir_fresh, seq, prover, faucet, fed, ghex, 1));
+    cfg_fresh.p2p_enabled = true;
+    cfg_fresh.p2p_listen = "127.0.0.1:0";
+    cfg_fresh.p2p_encryption = "off";
+    cfg_fresh.connect_peers = {node_snap.p2p_bound(), node_arch.p2p_bound()};
+    auto node_fresh = start(cfg_fresh);
+
+    // Verify node_fresh learns earliest_height of both peers and syncs all blocks 1..10 from the archive peer.
+    bool synced = false;
+    bool saw_snap_floor = false;
+    bool saw_arch_zero = false;
+    for (int i = 0; i < 200; ++i) {
+        for (const auto& pi : node_fresh.p2p_peers()) {
+            if (!pi.ready) continue;
+            if (pi.earliest_height == imp.base_height) saw_snap_floor = true;
+            if (pi.earliest_height == 0) saw_arch_zero = true;
+        }
+        if (node_fresh.tip().height == 10u && saw_snap_floor && saw_arch_zero) {
+            synced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(saw_snap_floor);
+    EXPECT_TRUE(saw_arch_zero);
+    EXPECT_TRUE(synced);
+    EXPECT_EQ(node_fresh.tip().hash(), node_arch.tip().hash());
+
+    // Also verify a raw P2pNode at height 0 connected ONLY to node_snap never sends getblocks(0)
+    // and receives 0 blocks from node_snap.
+    auto np = network_params(NetworkKind::Regtest);
+    std::atomic<int> blocks_from_snap{0};
+    P2pConfig probe_cfg;
+    probe_cfg.magic = np.magic;
+    probe_cfg.bind_host = "127.0.0.1";
+    probe_cfg.bind_port = 0;
+    probe_cfg.genesis = genesis.hash();
+    probe_cfg.encryption = P2pEncryptionMode::Off;
+    probe_cfg.connect = {node_snap.p2p_bound()};
+    probe_cfg.height = [] { return uint64_t{0}; };
+    probe_cfg.block_bytes = [](const Hash&) { return std::optional<std::vector<uint8_t>>{}; };
+    probe_cfg.on_block = [&](const std::vector<uint8_t>&) {
+        ++blocks_from_snap;
+        return BlockVerdict::Ok;
+    };
+    P2pNode probe(std::move(probe_cfg));
+    probe.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    probe.stop();
+    EXPECT_EQ(blocks_from_snap.load(), 0);
+
+    node_fresh.stop();
+    node_snap.stop();
+    node_arch.stop();
+    std::filesystem::remove_all(dir_archive);
+    std::filesystem::remove_all(dir_snap);
+    std::filesystem::remove_all(dir_fresh);
+    std::filesystem::remove(snap_file);
+}
+
+TEST(SnapshotP2p, OptionalBackgroundBackfillBehindFlag) {
+    auto dir_arch = std::filesystem::temp_directory_path() / "tch-p3-bf-arch";
+    auto dir_nobf = std::filesystem::temp_directory_path() / "tch-p3-bf-off";
+    auto dir_bf = std::filesystem::temp_directory_path() / "tch-p3-bf-on";
+    auto snap_file = std::filesystem::temp_directory_path() / "tch-p3-bf.tachsnap";
+    std::filesystem::remove_all(dir_arch);
+    std::filesystem::remove_all(dir_nobf);
+    std::filesystem::remove_all(dir_bf);
+    std::filesystem::remove(snap_file);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_arch, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_arch = NodeConfig::from_toml(dag_toml(dir_arch, seq, prover, faucet, fed, ghex, 1));
+    cfg_arch.p2p_enabled = true;
+    cfg_arch.p2p_listen = "127.0.0.1:0";
+    cfg_arch.p2p_encryption = "off";
+    cfg_arch.snapshot_recent_window = 4;
+
+    auto node_arch = start(cfg_arch);
+    uint64_t t_ms = 1'700'000'000'000;
+    for (int i = 0; i < 10; ++i) {
+        t_ms += 1000;
+        node_arch.testing_force_mine(t_ms);
+    }
+    node_arch.export_snapshot(snap_file.string());
+
+    // Node 1: backfill_history = false (default).
+    auto cfg_nobf = NodeConfig::from_toml(dag_toml(dir_nobf, seq, prover, faucet, fed, ghex, 1));
+    cfg_nobf.p2p_enabled = true;
+    cfg_nobf.p2p_listen = "127.0.0.1:0";
+    cfg_nobf.p2p_encryption = "off";
+    cfg_nobf.connect_peers = {node_arch.p2p_bound()};
+    cfg_nobf.backfill_history = false;
+    auto imp1 = import_snapshot(cfg_nobf, snap_file.string());
+    ASSERT_GT(imp1.base_height, 1u);
+    auto node_nobf = start(cfg_nobf);
+
+    // Node 2: backfill_history = true.
+    auto cfg_bf = NodeConfig::from_toml(dag_toml(dir_bf, seq, prover, faucet, fed, ghex, 1));
+    cfg_bf.p2p_enabled = true;
+    cfg_bf.p2p_listen = "127.0.0.1:0";
+    cfg_bf.p2p_encryption = "off";
+    cfg_bf.connect_peers = {node_arch.p2p_bound()};
+    cfg_bf.backfill_history = true;
+    cfg_bf.backfill_interval_ms = 30;
+    auto imp2 = import_snapshot(cfg_bf, snap_file.string());
+    ASSERT_EQ(imp2.base_height, imp1.base_height);
+    auto node_bf = start(cfg_bf);
+
+    // Mine 2 more tip blocks while backfill runs to ensure tip sync is undisturbed.
+    t_ms += 1000;
+    node_arch.testing_force_mine(t_ms);
+    t_ms += 1000;
+    node_arch.testing_force_mine(t_ms);
+
+    bool bf_done = false;
+    for (int i = 0; i < 200; ++i) {
+        if (node_bf.earliest_available_height() == 0 && node_bf.tip().height == 12u && node_nobf.tip().height == 12u) {
+            bf_done = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(bf_done);
+    EXPECT_EQ(node_bf.earliest_available_height(), 0u);
+    EXPECT_EQ(node_nobf.earliest_available_height(), imp1.base_height);
+    EXPECT_EQ(node_bf.tip().hash(), node_arch.tip().hash());
+
+    node_bf.stop();
+    node_nobf.stop();
+    node_arch.stop();
+
+    // Verify blocks 1..base_height-1 were persisted in node_bf's Store (and NOT in node_nobf's).
+    {
+        Store st_bf((dir_bf / "chain.leveldb").string());
+        for (uint64_t h = 0; h <= 12; ++h) {
+            EXPECT_TRUE(st_bf.get_block(h).has_value()) << "missing backfilled block at height " << h;
+        }
+        Store st_nobf((dir_nobf / "chain.leveldb").string());
+        EXPECT_FALSE(st_nobf.get_block(1).has_value());
+    }
+
+    std::filesystem::remove_all(dir_arch);
+    std::filesystem::remove_all(dir_nobf);
+    std::filesystem::remove_all(dir_bf);
+    std::filesystem::remove(snap_file);
+}
+
+TEST(SnapshotP2p, EndToEndSnapshotSyncMatchesGenesisNode) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-p3-e2e-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-p3-e2e-b";
+    auto dir_s = std::filesystem::temp_directory_path() / "tch-p3-e2e-snap";
+    auto dir_g = std::filesystem::temp_directory_path() / "tch-p3-e2e-gen";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_s);
+    std::filesystem::remove_all(dir_g);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    cfg_base.genesis.allocations.push_back({encode_address_for(cfg_base.network, alice.public_key), 200000});
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_a = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg_a.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_a.p2p_enabled = true;
+    cfg_a.p2p_listen = "127.0.0.1:0";
+    cfg_a.p2p_encryption = "off";
+    cfg_a.snapshot_interval = 10;
+    cfg_a.snapshot_recent_window = 4;
+    cfg_a.snapshot_chunk_size = 512;
+
+    auto node_a = start(cfg_a);
+
+    uint64_t t_ms = 1'700'000'000'000;
+    for (int i = 0; i < 10; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+    ASSERT_EQ(node_a.tip().height, 10u);
+
+    auto snap_path_a = dir_a / "snapshots" / "snapshot-10.tachsnap";
+    ASSERT_TRUE(std::filesystem::exists(snap_path_a));
+    auto snap_manifest = build_snapshot_manifest_from_file(snap_path_a.string(), 10, 512);
+    ASSERT_GT(snap_manifest.chunk_hashes.size(), 2u);
+    const std::string trusted_hex = hex_encode(snap_manifest.file_sha256);
+
+    // Start second peer B that also holds the same snapshot so Node S can fetch in parallel.
+    auto cfg_b = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    cfg_b.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_b.p2p_enabled = true;
+    cfg_b.p2p_listen = "127.0.0.1:0";
+    cfg_b.p2p_encryption = "off";
+    cfg_b.snapshot_interval = 10;
+    cfg_b.snapshot_recent_window = 4;
+    cfg_b.snapshot_chunk_size = 512;
+    cfg_b.connect_peers = {node_a.p2p_bound()};
+    auto node_b = start(cfg_b);
+    for (int i = 0; i < 100 && node_b.tip().height < 10u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_EQ(node_b.tip().height, 10u);
+    std::filesystem::create_directories(dir_b / "snapshots");
+    std::filesystem::copy_file(snap_path_a, dir_b / "snapshots" / "snapshot-10.tachsnap",
+                               std::filesystem::copy_options::overwrite_existing);
+    node_b.refresh_snapshot_catalog();
+
+    // Start fresh Node S with snapshot_sync = true and the trusted hash.
+    auto cfg_s = NodeConfig::from_toml(dag_toml(dir_s, seq, prover, faucet, fed, ghex, 1));
+    cfg_s.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_s.p2p_enabled = true;
+    cfg_s.p2p_listen = "127.0.0.1:0";
+    cfg_s.p2p_encryption = "off";
+    cfg_s.snapshot_sync = true;
+    cfg_s.snapshot_hash = trusted_hex;
+    cfg_s.snapshot_height = 10;
+    cfg_s.snapshot_sync_timeout_ms = 10000;
+    cfg_s.connect_peers = {node_a.p2p_bound(), node_b.p2p_bound()};
+
+    auto node_s = start(cfg_s);
+    // Node S must immediately be at height 10 from the P2P snapshot with earliest_available_height > 0.
+    EXPECT_EQ(node_s.tip().height, 10u);
+    EXPECT_EQ(node_s.tip().hash(), node_a.tip().hash());
+    EXPECT_EQ(node_s.tip().state_root, node_a.tip().state_root);
+    EXPECT_GT(node_s.earliest_available_height(), 1u);
+
+    // Start fresh Node G syncing from genesis for comparison.
+    auto cfg_g = NodeConfig::from_toml(dag_toml(dir_g, seq, prover, faucet, fed, ghex, 1));
+    cfg_g.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_g.p2p_enabled = true;
+    cfg_g.p2p_listen = "127.0.0.1:0";
+    cfg_g.p2p_encryption = "off";
+    cfg_g.connect_peers = {node_a.p2p_bound()};
+    auto node_g = start(cfg_g);
+
+    // Submit a new tx and mine 4 more blocks on Node A; both Node S and Node G must follow identically.
+    auto tx2 = Transaction::transfer(alice.public_key, bob.public_key, 4200, node_a.min_fee(), 0, cfg_a.chain_id);
+    tx2.sign(alice);
+    node_a.admit(tx2);
+    for (int i = 0; i < 4; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+
+    bool both_caught_up = false;
+    for (int i = 0; i < 200; ++i) {
+        if (node_s.tip().height == 14u && node_g.tip().height == 14u) {
+            both_caught_up = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(both_caught_up);
+    EXPECT_EQ(node_s.tip().hash(), node_g.tip().hash());
+    EXPECT_EQ(node_s.tip().state_root, node_g.tip().state_root);
+    EXPECT_EQ(node_s.tip_work(), node_g.tip_work());
+    EXPECT_EQ(node_s.account(bob.public_key).balance, 4200u);
+    EXPECT_EQ(node_s.account(bob.public_key).balance, node_g.account(bob.public_key).balance);
+    EXPECT_EQ(node_s.account(alice.public_key).balance, node_g.account(alice.public_key).balance);
+
+    node_g.stop();
+    node_s.stop();
+    node_b.stop();
+    node_a.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_s);
+    std::filesystem::remove_all(dir_g);
+}

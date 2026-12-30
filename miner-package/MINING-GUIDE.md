@@ -99,7 +99,7 @@ The first start builds the software. That takes about 5 to 15 minutes (use `TACH
 
 Open **http://127.0.0.1:8080** in your browser (on Windows, use your normal Windows browser). Press **START MINING**.
 
-If the screen says **SYNCING x / y**, your node is still downloading the chain. Mining starts by itself once it has caught up, so blocks are not mined on an old, low-difficulty part of the chain and lost. The found list and the session total count only blocks that are still on the chain; a block that was replaced is shown as **ORPHANED**.
+A new node starts from the pinned chain snapshot at block 180,000, downloaded from its peers, and then checks every block after it. To sync from genesis instead, start with `TACHYON_FULL_SYNC=1 ./start-miner.sh`. If the screen says **SYNCING x / y**, your node is still catching up. Mining starts by itself once it has caught up, so blocks are not mined on an old, low-difficulty part of the chain and lost. The found list and the session total count only blocks that are still on the chain; a block that was replaced is shown as **ORPHANED**.
 
 ## 4. Check on it
 

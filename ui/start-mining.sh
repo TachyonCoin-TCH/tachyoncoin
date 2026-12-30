@@ -13,6 +13,7 @@
 #   TACHYON_ADDNODE=HOST:9733 join this peer (comma-separate several)
 #   TACHYON_NODE_START_TIMEOUT=600  seconds to wait for RPC while the node loads its saved chain
 #   TACHYON_RANDOMX_MODE=light|fast  RandomX memory mode, saved in your config (light about 256 MB RAM, fast about 2.5 GB RAM)
+#   TACHYON_FULL_SYNC=1   mainnet: sync the whole chain from genesis instead of starting from the pinned snapshot
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UI="$ROOT/ui"
@@ -262,6 +263,16 @@ PY
   ADDRESS="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$KEYS/payout.json")"
   if [[ -n "${TACHYON_PAYOUT:-}" ]]; then ADDRESS="$TACHYON_PAYOUT"; fi
   if [[ "${TACHYON_NODE_MINE:-0}" == "1" ]]; then NODE_ARGS+=(--mine); fi
+  # New mainnet nodes start from the pinned snapshot downloaded from peers, then
+  # validate every block after it. TACHYON_FULL_SYNC=1 syncs from genesis instead.
+  # The node only tries this when its data folder is empty, and falls back to a
+  # normal sync if no peer serves the pinned snapshot.
+  if [[ "${TACHYON_FULL_SYNC:-0}" != "1" ]]; then
+    NODE_ARGS+=(--snapshot-sync)
+    echo "Snapshot sync is on for a new chain (set TACHYON_FULL_SYNC=1 to sync from genesis instead)."
+  else
+    echo "TACHYON_FULL_SYNC=1: syncing from genesis."
+  fi
   NODE_ARGS=(--config "$CONF" "${NODE_ARGS[@]}")
 else
   # ---- testnet and regtest ----

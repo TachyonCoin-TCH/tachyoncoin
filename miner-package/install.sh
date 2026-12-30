@@ -209,6 +209,9 @@ done
 say ""
 ./show-wallet.sh || true
 say ""
+say "A new node starts from the pinned chain snapshot (block 180,000) downloaded from its peers,"
+say "then checks every block after it. If no peer serves the snapshot, it syncs from genesis instead."
+say "To sync from genesis on purpose:  TACHYON_FULL_SYNC=1 ./start-miner.sh"
 say "Open the miner screen:  http://127.0.0.1:$UI_PORT   and press START MINING if it is not mining."
 say "Check later:  cd ~/tachyoncoin-miner  then  ./check-miner.sh   (Peers should be 1 or more)"
 say "Stop:         cd ~/tachyoncoin-miner  then  ./stop-miner.sh"

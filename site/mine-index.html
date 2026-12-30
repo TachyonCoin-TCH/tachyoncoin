@@ -97,7 +97,7 @@ cd tachyoncoin-miner</code></pre>
 <h2>3. Start mining</h2>
 <pre><code>./start-miner.sh</code></pre>
 <p>The first time, the miner makes a wallet on this computer and prints your <code>tchq1</code> address and the key file, <code>~/.tachyoncoin/miner-wallet.json</code>. Later starts reuse the same wallet. Already have a wallet? Mine to its Receive address instead: <code>./start-miner.sh tchq1YOURADDRESS</code>. A legacy <code>tch1</code> address still works.</p>
-<p>The first start builds the software (about 5 to 15 minutes). When it is ready, open <b>http://127.0.0.1:8080</b> in your browser and press <b>START MINING</b>. If the screen says <b>SYNCING</b>, your node is still downloading the chain; mining starts by itself once it has caught up. On a computer with little memory use <code>TACHYON_JOBS=1 ./start-miner.sh</code>.</p>
+<p>The first start builds the software (about 5 to 15 minutes). When it is ready, open <b>http://127.0.0.1:8080</b> in your browser and press <b>START MINING</b>. If the screen says <b>SYNCING</b>, your node is still catching up; a new node starts from the pinned chain snapshot at block 180,000 and then checks every block after it (use <code>TACHYON_FULL_SYNC=1</code> to sync from genesis instead). Mining starts by itself once it has caught up. On a computer with little memory use <code>TACHYON_JOBS=1 ./start-miner.sh</code>.</p>
 
 <h2>4. Back up your wallet file</h2>
 <p>Copy <code>~/.tachyoncoin/miner-wallet.json</code> to a USB stick or another safe place. <b>If you lose it, you lose the TCH in that wallet.</b> Anyone who gets the file can spend your TCH, so never share it or upload it. To see your address and the key file location again later, run <code>./show-wallet.sh</code>.</p>

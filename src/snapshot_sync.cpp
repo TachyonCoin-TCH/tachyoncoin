@@ -256,11 +256,21 @@ SnapshotChunkResponse SnapshotChunkResponse::from_bytes(const std::vector<uint8_
     return resp;
 }
 
-std::vector<TrustedSnapshotEntry> builtin_trusted_snapshots(NetworkKind /*network*/) {
-    // Built-in release table of pinned snapshot hashes. Populated at release time once
-    // canonical snapshot heights are established; empty by default so nodes never trust
-    // peer-advertised hashes without an explicit pinned or user-supplied hash.
-    return {};
+std::vector<TrustedSnapshotEntry> builtin_trusted_snapshots(NetworkKind network) {
+    // Built-in release table of pinned snapshot hashes. Nodes never trust
+    // peer-advertised hashes without an entry here or an explicit user-supplied hash.
+    //
+    // Mainnet 180000: TACH.snap.v2 written automatically at height 180000 by two
+    // independent full nodes that synced the chain from the bootstrap copy; both files
+    // were byte-identical.
+    static const std::vector<TrustedSnapshotEntry> table = {
+        {NetworkKind::Mainnet, 180000,
+         "b4ede450b454c61e8309e6f576f0cfce13ba5ec229e01f7bd39373f7514e5fb0"},
+    };
+    std::vector<TrustedSnapshotEntry> out;
+    for (const auto& e : table)
+        if (e.network == network) out.push_back(e);
+    return out;
 }
 
 bool SnapshotTrustPolicy::has_any_trusted() const {

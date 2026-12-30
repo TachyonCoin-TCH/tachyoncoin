@@ -1,5 +1,7 @@
 #include "tachyoncoin/snapshot.hpp"
 
+#include "tachyoncoin/snapshot_sync.hpp"
+
 #include "tachyoncoin/common.hpp"
 
 #include <curl/curl.h>
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 
 namespace tachyoncoin {
 namespace {
@@ -807,7 +810,14 @@ std::vector<uint64_t> list_snapshot_file_heights(const std::string& dir) {
 void prune_snapshot_files(const std::string& dir, size_t keep) {
     auto heights = list_snapshot_file_heights(dir);
     if (heights.size() <= keep) return;
+    // Snapshots pinned in the release table stay on disk so peers can keep
+    // downloading them after newer automatic snapshots have been written.
+    std::set<uint64_t> pinned;
+    for (auto net : {NetworkKind::Mainnet, NetworkKind::Testnet, NetworkKind::Regtest}) {
+        for (const auto& e : builtin_trusted_snapshots(net)) pinned.insert(e.height);
+    }
     for (size_t i = 0; i + keep < heights.size(); ++i) {
+        if (pinned.count(heights[i])) continue;
         std::error_code ec;
         std::filesystem::remove(snapshot_file_path(dir, heights[i]), ec);
     }

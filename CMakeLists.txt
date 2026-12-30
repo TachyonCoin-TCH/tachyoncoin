@@ -86,8 +86,10 @@ endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SODIUM REQUIRED libsodium)
-pkg_check_modules(SECP256K1 REQUIRED libsecp256k1)
+# IMPORTED_TARGET keeps the full library path. Bare pkg-config names such as
+# "sodium" become -lsodium, which the macOS linker will not find in a private prefix.
+pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+pkg_check_modules(SECP256K1 REQUIRED IMPORTED_TARGET libsecp256k1)
 find_package(nlohmann_json 3.11 QUIET)
 if(NOT nlohmann_json_FOUND)
     include(FetchContent)
@@ -100,6 +102,20 @@ endif()
 find_package(CURL REQUIRED)
 find_library(LEVELDB_LIB leveldb REQUIRED)
 find_path(LEVELDB_INCLUDE leveldb/db.h REQUIRED)
+if(NOT EXISTS "${LEVELDB_LIB}")
+    message(FATAL_ERROR "LevelDB must resolve to a library file, got '${LEVELDB_LIB}'")
+endif()
+if(APPLE)
+    foreach(_tachyon_lib IN ITEMS ${OPENSSL_CRYPTO_LIBRARY} ${OPENSSL_SSL_LIBRARY} ${LEVELDB_LIB})
+        if(_tachyon_lib AND NOT EXISTS "${_tachyon_lib}")
+            message(FATAL_ERROR "macOS link library must be a full path, got '${_tachyon_lib}'")
+        endif()
+    endforeach()
+    message(STATUS "OpenSSL crypto: ${OPENSSL_CRYPTO_LIBRARY}")
+    message(STATUS "LevelDB: ${LEVELDB_LIB}")
+    message(STATUS "libsodium: ${SODIUM_LINK_LIBRARIES}")
+    message(STATUS "libsecp256k1: ${SECP256K1_LINK_LIBRARIES}")
+endif()
 find_package(GTest QUIET)
 if(NOT GTest_FOUND)
     include(FetchContent)
@@ -131,8 +147,8 @@ add_library(tachyoncoin_mldsa44 STATIC
     third_party/mldsa44/symmetric-shake.c
 )
 target_compile_definitions(tachyoncoin_mldsa44 PRIVATE DILITHIUM_MODE=2)
-target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44 ${SODIUM_INCLUDE_DIRS})
-target_link_libraries(tachyoncoin_mldsa44 PUBLIC ${SODIUM_LIBRARIES})
+target_include_directories(tachyoncoin_mldsa44 PUBLIC third_party/mldsa44)
+target_link_libraries(tachyoncoin_mldsa44 PUBLIC PkgConfig::SODIUM)
 set_property(TARGET tachyoncoin_mldsa44 PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 # ML-KEM-768 (FIPS 203), PQClean clean C, vendored like third_party/mldsa44.
@@ -149,8 +165,8 @@ add_library(tachyoncoin_mlkem768 STATIC
     third_party/mlkem768/symmetric-shake.c
     third_party/mlkem768/verify.c
 )
-target_include_directories(tachyoncoin_mlkem768 PUBLIC third_party/mlkem768 ${SODIUM_INCLUDE_DIRS})
-target_link_libraries(tachyoncoin_mlkem768 PUBLIC ${SODIUM_LIBRARIES})
+target_include_directories(tachyoncoin_mlkem768 PUBLIC third_party/mlkem768)
+target_link_libraries(tachyoncoin_mlkem768 PUBLIC PkgConfig::SODIUM)
 set_property(TARGET tachyoncoin_mlkem768 PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 # RandomX v1.2.1, vendored like third_party/mldsa44. Portable interpreter plus
@@ -249,8 +265,8 @@ add_library(tachyoncoin
     src/node.cpp
     src/demo.cpp
 )
-target_include_directories(tachyoncoin PUBLIC include ${SODIUM_INCLUDE_DIRS} ${SECP256K1_INCLUDE_DIRS} ${LEVELDB_INCLUDE})
-target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 tachyoncoin_mlkem768 tachyoncoin_randomx OpenSSL::Crypto ${SODIUM_LIBRARIES} ${SECP256K1_LIBRARIES}
+target_include_directories(tachyoncoin PUBLIC include ${LEVELDB_INCLUDE})
+target_link_libraries(tachyoncoin PUBLIC tachyoncoin_mldsa44 tachyoncoin_mlkem768 tachyoncoin_randomx OpenSSL::Crypto PkgConfig::SODIUM PkgConfig::SECP256K1
     nlohmann_json::nlohmann_json CURL::libcurl ${LEVELDB_LIB} pthread)
 
 add_executable(tachyoncoin-node src/main_node.cpp)
@@ -269,6 +285,13 @@ target_link_libraries(tachyon-miner PRIVATE tachyoncoin)
 
 add_executable(tachyoncoin-pool-miner src/main_pool_miner.cpp)
 target_link_libraries(tachyoncoin-pool-miner PRIVATE tachyoncoin)
+if(APPLE)
+    add_custom_command(TARGET tachyoncoin-pool-miner POST_BUILD
+        COMMAND otool -L $<TARGET_FILE:tachyoncoin-pool-miner>
+        COMMAND vtool -show-build $<TARGET_FILE:tachyoncoin-pool-miner>
+        COMMENT "Print pool miner linkage and minimum macOS version"
+        VERBATIM)
+endif()
 
 add_executable(tachyoncoin-demo src/main_demo.cpp)
 target_link_libraries(tachyoncoin-demo PRIVATE tachyoncoin)

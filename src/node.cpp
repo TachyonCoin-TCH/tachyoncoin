@@ -1714,6 +1714,12 @@ public:
                 have = true;
             }
         }
+        // Every DAG tip can be checkpoint-ineligible, for example when a block that
+        // merges the checkpoint picks the checkpoint's sibling as its selected parent
+        // because that sibling has the lower hash. Returning an empty hash here made
+        // install_selected_chain() clear the selected chain. Keep the current virtual
+        // tip instead, which already satisfies the checkpoints.
+        if (!have) return virtual_tip;
         return best;
     }
 
@@ -2010,6 +2016,8 @@ public:
     }
 
     void install_selected_chain(const Hash& tip_hash) {
+        // Never clear the selected chain for an empty tip hash.
+        if (tip_hash == Hash{}) return;
         std::vector<Block> path;
         Hash cursor = tip_hash;
         std::set<Hash> seen;

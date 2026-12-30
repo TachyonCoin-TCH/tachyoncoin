@@ -1471,5 +1471,114 @@ class DefaultMaturityTests(unittest.TestCase):
         self.assertEqual(parsed.min_confirm_age, 1800.0)
 
 
+
+
+class PendingBalanceTests(MinerAddressLookupTests):
+    def _share(self, ts, addr, weight):
+        self.server.ledger.record_valid_share(ts, addr, "rig", "00000001", 10, weight, False)
+
+    async def _lookup(self, addr):
+        status, data = await MinerAddressLookupTests._http_get(self, "/api/pool/miner/" + addr)
+        return status, data
+
+    async def test_miner_pending_matches_later_pplns_credit(self):
+        now = int(time.time())
+        self.server.args.confirmations = 600
+        self.server.args.min_confirm_age = 1800.0
+        self._share(now - 100, MINER, 10.0)
+        self._share(now - 99, MINER_B, 30.0)
+        self.server.ledger.record_block(1000, SELECTED_HASH, 100000000, MINER, "rig", now - 90)
+        self.server.network_height = 1100
+
+        status, data = await self._lookup(MINER)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["immature_base"], "24750000")
+        self.assertEqual(data["immature_tch"], "0.2475")
+        self.assertEqual(data["immature_blocks"], 1)
+        self.assertEqual(data["unpaid_base"], "0")
+        blk = data["pending"][0]
+        self.assertEqual(blk["height"], 1000)
+        self.assertEqual(blk["confirmations"], 100)
+        self.assertEqual(blk["confirmations_required"], 600)
+        self.assertEqual(blk["confirmations_remaining"], 500)
+        # Age rule: about 1800 - 90 = 1710 s left, longer than 500 confirmations.
+        self.assertGreater(blk["seconds_remaining"], 1700)
+        self.assertLessEqual(blk["seconds_remaining"], 1710)
+
+        status, other = await self._lookup(MINER_B)
+        self.assertEqual(other["immature_base"], "74250000")
+
+        status, pend = await self._http_get("/api/pool/pending")
+        self.assertEqual(status, 200)
+        self.assertEqual(pend["pending_total_base"], "99000000")
+        self.assertEqual(pend["pending_blocks"], 1)
+        self.assertNotIn("credits", pend["blocks"][0])
+
+        row = self.server.ledger.pending_blocks()[0]
+        self.server.ledger.credit_block_pplns(int(row["id"]), int(row["created_ts"]), 100000000, 1.0, 1000, now)
+        self.server._pending_cache = None
+        status, after = await self._lookup(MINER)
+        self.assertEqual(after["immature_base"], "0")
+        self.assertEqual(after["pending"], [])
+        self.assertEqual(after["unpaid_base"], "24750000")
+
+    async def test_countdown_uses_confirmations_when_slower_than_age_rule(self):
+        now = int(time.time())
+        self.server.args.confirmations = 600
+        self.server.args.min_confirm_age = 1800.0
+        self._share(now - 2000, MINER, 1.0)
+        self.server.ledger.record_block(1000, SELECTED_HASH, 100000000, MINER, "rig", now - 1900)
+        self.server.network_height = 1100
+        self.server._height_samples.clear()
+        self.server._note_network_height(1000, now - 300)
+        self.server._note_network_height(1100, now)
+        self.assertAlmostEqual(self.server.observed_block_interval(), 3.0, places=3)
+        _, data = await self._lookup(MINER)
+        blk = data["pending"][0]
+        self.assertEqual(blk["age_remaining_seconds"], 0)
+        self.assertEqual(blk["confirmations_remaining"], 500)
+        self.assertAlmostEqual(blk["seconds_remaining"], 1500, delta=2)
+        self.assertEqual(data["next_maturity_seconds"], blk["seconds_remaining"])
+
+    async def test_orphaned_block_drops_out_of_pending(self):
+        now = int(time.time())
+        self._share(now - 50, MINER, 1.0)
+        self.server.ledger.record_block(1000, ORPHAN_HASH, 100000000, MINER, "rig", now - 40)
+        _, data = await self._lookup(MINER)
+        self.assertEqual(data["immature_blocks"], 1)
+        row = self.server.ledger.pending_blocks()[0]
+        self.server.ledger.mark_block_orphaned(int(row["id"]), now)
+        self.server._pending_cache = None
+        _, data = await self._lookup(MINER)
+        self.assertEqual(data["immature_blocks"], 0)
+        self.assertEqual(data["immature_base"], "0")
+        _, pend = await self._http_get("/api/pool/pending")
+        self.assertEqual(pend["pending_blocks"], 0)
+        self.assertIsNone(pend["next_maturity_seconds"])
+
+    async def test_stats_include_pending_total(self):
+        now = int(time.time())
+        self._share(now - 50, MINER, 1.0)
+        self.server.ledger.record_block(1000, SELECTED_HASH, 100000000, MINER, "rig", now - 40)
+        stats = self.server.stats_payload()
+        self.assertEqual(stats["pending_total_base"], "99000000")
+        self.assertIn("min_confirm_age", stats)
+        self.assertIn("block_interval_sec", stats)
+
+
+class PoolFrontendPendingTests(unittest.TestCase):
+    def test_pool_page_shows_pending_countdown(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "site", "pool"))
+        with open(os.path.join(root, "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(root, "pool.js"), encoding="utf-8") as fh:
+            js = fh.read()
+        for needle in ("m-pending", "m-pending-tbody", "st-pending"):
+            self.assertIn(needle, html)
+        self.assertIn("seconds_remaining", js)
+        self.assertIn("immature_tch", js)
+        proc = subprocess.run(["node", "--check", os.path.join(root, "pool.js")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,44 @@ SHARE_PRUNE_SEC = 2 * 24 * 3600
 # share target easier than that floor unless the network itself is easier.
 DEFAULT_MIN_SHARE_DIFF = 16.0
 BROADCAST_TIMEOUT_SEC = 5.0
+# Pending (immature) balance estimates for the public pool page.
+PENDING_CACHE_TTL_SEC = 5.0
+# Re-estimate a pending block's PPLNS split at most this often (late-flushed shares).
+PENDING_SPLIT_RECHECK_SEC = 60.0
+HEIGHT_SAMPLE_WINDOW_SEC = 600.0
+HEIGHT_SAMPLE_MIN_SPAN_SEC = 20.0
+DEFAULT_BLOCK_INTERVAL_SEC = 3.0
+MAX_BLOCK_INTERVAL_SEC = 600.0
+
+
+def split_pplns_reward(rows, net_reward: int, finder: str) -> Dict[str, int]:
+    """Split a block reward (after the pool fee) across PPLNS share weights.
+
+    rows are share rows with "address" and "weight" from the PPLNS window that
+    ends at the found block. With no shares the finder gets the whole amount.
+    The last address in sorted order receives the rounding remainder, so the
+    credits always add up to net_reward. Used both when a matured block is
+    credited and when the pending (immature) balance is estimated.
+    """
+    if not rows:
+        rows = [{"address": finder, "weight": 1.0}]
+    total_w = sum(float(r["weight"]) for r in rows)
+    credits: Dict[str, int] = {}
+    if total_w > 0 and net_reward > 0:
+        per_addr: Dict[str, float] = {}
+        for r in rows:
+            per_addr[r["address"]] = per_addr.get(r["address"], 0.0) + float(r["weight"])
+        distributed = 0
+        addrs = sorted(per_addr.keys())
+        for i, addr in enumerate(addrs):
+            if i == len(addrs) - 1:
+                credit = max(0, net_reward - distributed)
+            else:
+                credit = int(net_reward * (per_addr[addr] / total_w))
+                distributed += credit
+            if credit > 0:
+                credits[addr] = credit
+    return credits
 
 
 def format_tch(base: int) -> str:
@@ -536,31 +574,17 @@ class PoolLedger:
                     (block_created_ts + 2, pplns_window),
                 )
             )
-            if not rows:
-                # Fallback: credit finder if shares table was somehow empty
-                rows = [{"address": blk["finder"], "weight": 1.0}]
-            total_w = sum(float(r["weight"]) for r in rows)
-            if total_w > 0 and net_reward > 0:
-                per_addr: Dict[str, float] = {}
-                for r in rows:
-                    per_addr[r["address"]] = per_addr.get(r["address"], 0.0) + float(r["weight"])
-                distributed = 0
-                addrs = sorted(per_addr.keys())
-                for i, addr in enumerate(addrs):
-                    if i == len(addrs) - 1:
-                        credit = max(0, net_reward - distributed)
-                    else:
-                        credit = int(net_reward * (per_addr[addr] / total_w))
-                        distributed += credit
-                    if credit > 0:
-                        conn.execute(
-                            """
-                            INSERT INTO balances(address, pending_base, paid_base)
-                            VALUES(?, ?, 0)
-                            ON CONFLICT(address) DO UPDATE SET pending_base=balances.pending_base + excluded.pending_base
-                            """,
-                            (addr, credit),
-                        )
+            # Fallback inside split_pplns_reward: credit finder if shares table was somehow empty
+            for addr, credit in split_pplns_reward(rows, net_reward, blk["finder"]).items():
+                if credit > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO balances(address, pending_base, paid_base)
+                        VALUES(?, ?, 0)
+                        ON CONFLICT(address) DO UPDATE SET pending_base=balances.pending_base + excluded.pending_base
+                        """,
+                        (addr, credit),
+                    )
             conn.execute(
                 "UPDATE blocks SET status='confirmed', confirmed_ts=? WHERE id=? AND status='pending'",
                 (now_ts, block_id),
@@ -570,6 +594,38 @@ class PoolLedger:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+    def estimate_block_pplns(self, block_created_ts: int, reward_base: int, fee_pct: float, pplns_window: int, finder: str) -> Dict[str, int]:
+        """Estimate the PPLNS credits a not-yet-matured block will pay, without writing anything.
+
+        Uses the same share window and split as credit_block_pplns, so the estimate
+        matches what is credited once the block matures (unless later shares land
+        with a timestamp at or before the block, which only happens within seconds).
+        """
+        self.flush(force=True)
+        net_reward = int(reward_base * (100.0 - fee_pct) / 100.0)
+        rows = list(
+            self.conn.execute(
+                "SELECT address, weight FROM shares WHERE ts <= ? ORDER BY id DESC LIMIT ?",
+                (block_created_ts + 2, pplns_window),
+            )
+        )
+        return split_pplns_reward(rows, net_reward, finder)
+
+    def recent_block_interval(self, limit: int = 60) -> Optional[float]:
+        """Average seconds per block from recent pool-found blocks, or None."""
+        rows = self.conn.execute(
+            "SELECT height, created_ts FROM blocks ORDER BY id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        if len(rows) < 2:
+            return None
+        heights = [int(r["height"]) for r in rows]
+        times = [int(r["created_ts"]) for r in rows]
+        dh = max(heights) - min(heights)
+        dt = max(times) - min(times)
+        if dh <= 0 or dt <= 0:
+            return None
+        return dt / dh
 
     def mark_block_orphaned(self, block_id: int, now_ts: int):
         self.conn.execute(
@@ -931,6 +987,13 @@ class TachyonPoolServer:
         self._stats_cache_ts = 0.0
         self._stats_lock = threading.Lock()
         self._ip_conns: Dict[str, int] = {}
+        # Recent (time, height) samples of the chain tip, used to estimate the block interval
+        # for the pending-balance countdown.
+        self._height_samples: deque = deque()
+        self._pending_split_cache: Dict[int, Tuple[tuple, Dict[str, int]]] = {}
+        self._pending_cache: Optional[dict] = None
+        self._pending_cache_ts = 0.0
+        self._pending_lock = threading.Lock()
 
     def _build_job_from_template(self, tpl: dict) -> ActiveJob:
         self.job_seq += 1
@@ -1001,6 +1064,7 @@ class TachyonPoolServer:
                 return
 
             self.network_height = max(0, int(tpl["height"]) - 1)
+            self._note_network_height(self.network_height)
             self.network_bits = int(tpl["bits"])
             self.network_algo = tpl["pow_algorithm"]
 
@@ -1478,6 +1542,7 @@ class TachyonPoolServer:
         head = await asyncio.to_thread(self.rpc.call, "tachyoncoin_getChainHead", {})
         tip_h = int(head.get("height", 0))
         self.network_height = tip_h
+        self._note_network_height(tip_h)
         now_ts = int(time.time())
 
         min_confirm_age = float(getattr(self.args, "min_confirm_age", 0.0) or 0.0)
@@ -1923,6 +1988,183 @@ class TachyonPoolServer:
             )
         return True
 
+    def _note_network_height(self, height: int, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else float(now)
+        height = int(height)
+        samples = self._height_samples
+        if samples and height < samples[-1][1]:
+            samples.clear()
+        if samples and height == samples[-1][1]:
+            return
+        samples.append((now, height))
+        cutoff = now - HEIGHT_SAMPLE_WINDOW_SEC
+        while len(samples) > 2 and samples[0][0] < cutoff:
+            samples.popleft()
+
+    def observed_block_interval(self) -> float:
+        """Seconds per block observed recently (tip samples first, then pool-found blocks)."""
+        samples = self._height_samples
+        if len(samples) >= 2:
+            dt = samples[-1][0] - samples[0][0]
+            dh = samples[-1][1] - samples[0][1]
+            if dt >= HEIGHT_SAMPLE_MIN_SPAN_SEC and dh > 0:
+                return min(MAX_BLOCK_INTERVAL_SEC, max(0.05, dt / dh))
+        est = self.ledger.recent_block_interval()
+        if est:
+            return min(MAX_BLOCK_INTERVAL_SEC, max(0.05, est))
+        return DEFAULT_BLOCK_INTERVAL_SEC
+
+    def _pending_splits(self, blocks: List[sqlite3.Row]) -> Dict[int, Dict[str, int]]:
+        out: Dict[int, Dict[str, int]] = {}
+        live_ids = set()
+        for blk in blocks:
+            bid = int(blk["id"])
+            live_ids.add(bid)
+            key = (
+                int(blk["created_ts"]),
+                int(blk["reward_base"]),
+                float(self.args.fee_pct),
+                int(self.args.pplns_window),
+            )
+            cached = self._pending_split_cache.get(bid)
+            if cached is not None and cached[0] == key and (time.time() - cached[2]) < PENDING_SPLIT_RECHECK_SEC:
+                out[bid] = cached[1]
+                continue
+            credits = self.ledger.estimate_block_pplns(
+                int(blk["created_ts"]),
+                int(blk["reward_base"]),
+                float(self.args.fee_pct),
+                int(self.args.pplns_window),
+                str(blk["finder"]),
+            )
+            self._pending_split_cache[bid] = (key, credits, time.time())
+            out[bid] = credits
+        for bid in list(self._pending_split_cache.keys()):
+            if bid not in live_ids:
+                del self._pending_split_cache[bid]
+        return out
+
+    def pending_snapshot(self) -> dict:
+        """Pending (immature) blocks with per-miner estimated PPLNS credits and countdowns."""
+        now = time.time()
+        with self._pending_lock:
+            if self._pending_cache is not None and (now - self._pending_cache_ts) < PENDING_CACHE_TTL_SEC:
+                return self._pending_cache
+            blocks = self.ledger.pending_blocks()
+            splits = self._pending_splits(blocks)
+            tip = int(self.network_height or 0)
+            required = max(0, int(self.args.confirmations))
+            min_age = float(getattr(self.args, "min_confirm_age", 0.0) or 0.0)
+            interval = self.observed_block_interval()
+            items = []
+            total = 0
+            for blk in blocks:
+                credits = splits.get(int(blk["id"]), {})
+                height = int(blk["height"])
+                created = int(blk["created_ts"])
+                confs = max(0, tip - height) if tip > 0 else 0
+                confs_left = max(0, required - confs)
+                age = max(0.0, now - created)
+                age_left = max(0.0, min_age - age)
+                conf_left_sec = confs_left * interval
+                remaining = max(age_left, conf_left_sec)
+                net = sum(credits.values())
+                total += net
+                items.append(
+                    {
+                        "id": int(blk["id"]),
+                        "height": height,
+                        "hash": blk["block_hash"],
+                        "found_at": created,
+                        "confirmations": min(confs, required) if required else confs,
+                        "confirmations_required": required,
+                        "confirmations_remaining": confs_left,
+                        "age_seconds": int(age),
+                        "age_remaining_seconds": int(round(age_left)),
+                        "seconds_remaining": int(round(remaining)),
+                        "matures_at": int(round(now + remaining)),
+                        "net_reward_base": net,
+                        "credits": credits,
+                    }
+                )
+            snap = {
+                "timestamp": int(now),
+                "network_height": tip,
+                "confirmations_required": required,
+                "min_confirm_age": min_age,
+                "block_interval_sec": round(interval, 3),
+                "blocks": items,
+                "total_base": total,
+            }
+            self._pending_cache = snap
+            self._pending_cache_ts = time.time()
+            return snap
+
+    @staticmethod
+    def _public_pending_block(item: dict, amount: Optional[int] = None) -> dict:
+        out = {
+            "height": item["height"],
+            "hash": item["hash"],
+            "found_at": item["found_at"],
+            "confirmations": item["confirmations"],
+            "confirmations_required": item["confirmations_required"],
+            "confirmations_remaining": item["confirmations_remaining"],
+            "age_seconds": item["age_seconds"],
+            "age_remaining_seconds": item["age_remaining_seconds"],
+            "seconds_remaining": item["seconds_remaining"],
+            "matures_at": item["matures_at"],
+        }
+        if amount is None:
+            out["amount_base"] = str(item["net_reward_base"])
+            out["amount_tch"] = format_tch(item["net_reward_base"])
+        else:
+            out["amount_base"] = str(amount)
+            out["amount_tch"] = format_tch(amount)
+        return out
+
+    def pool_pending_payload(self) -> dict:
+        snap = self.pending_snapshot()
+        blocks = [self._public_pending_block(b) for b in snap["blocks"]]
+        nxt = min(blocks, key=lambda b: b["seconds_remaining"]) if blocks else None
+        return {
+            "timestamp": snap["timestamp"],
+            "network_height": snap["network_height"],
+            "confirmations_required": snap["confirmations_required"],
+            "min_confirm_age": snap["min_confirm_age"],
+            "block_interval_sec": snap["block_interval_sec"],
+            "pending_blocks": len(blocks),
+            "pending_total_base": str(snap["total_base"]),
+            "pending_total_tch": format_tch(snap["total_base"]),
+            "next_maturity_seconds": nxt["seconds_remaining"] if nxt else None,
+            "blocks": blocks,
+        }
+
+    def miner_pending_payload(self, address: str) -> dict:
+        snap = self.pending_snapshot()
+        blocks = []
+        total = 0
+        for item in snap["blocks"]:
+            amt = int(item["credits"].get(address, 0))
+            if amt <= 0:
+                continue
+            total += amt
+            blocks.append(self._public_pending_block(item, amt))
+        nxt = min(blocks, key=lambda b: b["seconds_remaining"]) if blocks else None
+        last = max(blocks, key=lambda b: b["seconds_remaining"]) if blocks else None
+        return {
+            "timestamp": snap["timestamp"],
+            "network_height": snap["network_height"],
+            "confirmations_required": snap["confirmations_required"],
+            "min_confirm_age": snap["min_confirm_age"],
+            "block_interval_sec": snap["block_interval_sec"],
+            "immature_base": str(total),
+            "immature_tch": format_tch(total),
+            "immature_blocks": len(blocks),
+            "next_maturity_seconds": nxt["seconds_remaining"] if nxt else None,
+            "all_mature_seconds": last["seconds_remaining"] if last else None,
+            "pending": blocks,
+        }
+
     def cached_stats_payload(self) -> dict:
         now = time.time()
         with self._stats_lock:
@@ -1967,6 +2209,7 @@ class TachyonPoolServer:
             "fee_pct": self.args.fee_pct,
             "min_payout_tch": self.args.min_payout,
             "confirmations": self.args.confirmations,
+            "min_confirm_age": float(getattr(self.args, "min_confirm_age", 0.0) or 0.0),
             "payout_scheme": "PPLNS",
             "timestamp": int(now),
             # MiningPoolStats / tracker aliases. Existing website keys above stay unchanged.
@@ -1983,6 +2226,14 @@ class TachyonPoolServer:
             "last_block": last["height"] if last else None,
             "last_block_time": last["timestamp"] if last else None,
         }
+        try:
+            pend = self.pool_pending_payload()
+            payload["pending_total_base"] = pend["pending_total_base"]
+            payload["pending_total_tch"] = pend["pending_total_tch"]
+            payload["pending_next_maturity_seconds"] = pend["next_maturity_seconds"]
+            payload["block_interval_sec"] = pend["block_interval_sec"]
+        except Exception as exc:
+            LOG.warning("pending summary failed: %s", exc)
         return payload
 
     async def handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -2020,6 +2271,9 @@ class TachyonPoolServer:
             elif path == "/api/pool/blocks":
                 body = json.dumps({"blocks": self.ledger.recent_blocks(50)}).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
+            elif path == "/api/pool/pending":
+                body = json.dumps(self.pool_pending_payload()).encode("utf-8")
+                await self._send_http(writer, 200, body, "application/json")
             elif path == "/api/pool/payouts":
                 body = json.dumps({"payouts": self.ledger.recent_payouts(50)}).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
@@ -2029,7 +2283,12 @@ class TachyonPoolServer:
                 if not addr:
                     await self._send_http(writer, 400, b'{"error":"invalid tch1 or tchq1 address"}', "application/json")
                     return
-                body = json.dumps(self.ledger.miner_stats(addr)).encode("utf-8")
+                payload = self.ledger.miner_stats(addr)
+                try:
+                    payload.update(self.miner_pending_payload(addr))
+                except Exception as exc:
+                    LOG.warning("pending balance estimate failed: %s", exc)
+                body = json.dumps(payload).encode("utf-8")
                 await self._send_http(writer, 200, body, "application/json")
             elif self.args.static_dir:
                 await self._serve_static(writer, path)

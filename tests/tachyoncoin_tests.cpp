@@ -4518,6 +4518,94 @@ TEST(Phase4, MergesetFastPathMatchesFullWalk) {
     EXPECT_EQ(run_plain.mergeset_reds, run_cached.mergeset_reds);
 }
 
+TEST(Phase4, BoundedMergesetAndGhostdagMatchFullReferenceAtScale) {
+    // Build a 240-block multi-parent DAG with varying difficulty and k=4 so both
+    // blue and red mergeset blocks occur frequently, then assert 100% equivalence
+    // between bounded blue_work-ordered mergeset/GHOSTDAG and full genesis walks,
+    // and assert that per-block block lookups stay O(|mergeset|), not O(chain).
+    SynthDag dag;
+    const uint32_t k = 4;
+    Hash genesis = dag.add({}, 0x207fffff, 1000, k);
+    std::vector<Hash> history = {genesis};
+    std::vector<Hash> tips = {genesis};
+    uint32_t rng = 0x13579bdfu;
+    auto next_rand = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    const uint32_t bits_pool[3] = {0x207fffff, 0x205fffff, 0x203fffff};
+    size_t multi_parent_checked = 0;
+    size_t saw_reds = 0;
+    size_t late_max_visited = 0;
+
+    for (int step = 1; step <= 240; ++step) {
+        std::vector<Hash> parents;
+        if (tips.size() < 2 || (next_rand() % 2 == 0 && tips.size() < 8)) {
+            // Branch from a recent ancestor (1..6 blocks back) to create genuine parallel tips.
+            size_t back = 1 + (next_rand() % std::min<size_t>(6, history.size()));
+            parents.push_back(history[history.size() - back]);
+        } else {
+            // Merge 2..min(6, tips.size()) tips so anticones exceed k=4 and produce red blocks.
+            size_t max_take = std::min<size_t>(6, tips.size());
+            size_t take = 2 + (next_rand() % (max_take - 1));
+            std::set<size_t> idxs;
+            while (idxs.size() < take) idxs.insert(next_rand() % tips.size());
+            for (size_t idx : idxs) parents.push_back(tips[idx]);
+        }
+
+        auto base_view = dag.view();
+        if (parents.size() > 1) {
+            ++multi_parent_checked;
+            Hash sel = selected_parent_hash(base_view, parents);
+
+            size_t visited_blocks = 0;
+            DagView counted_view = base_view;
+            counted_view.block = [&](const Hash& h) {
+                ++visited_blocks;
+                return base_view.block(h);
+            };
+            auto fast = mergeset_blocks(counted_view, sel, parents);
+            auto full = mergeset_blocks_full(base_view, sel, parents);
+            std::sort(fast.begin(), fast.end());
+            std::sort(full.begin(), full.end());
+            ASSERT_EQ(fast, full) << "step=" << step;
+            if (step >= 200) late_max_visited = std::max(late_max_visited, visited_blocks);
+
+            // Also check ghostdag_run against a view with full inclusive_past.
+            DagView full_view = base_view;
+            full_view.inclusive_past = [&](const Hash& h) -> std::shared_ptr<const std::set<Hash>> {
+                return std::make_shared<std::set<Hash>>(dag_past(base_view, h, true));
+            };
+            auto gd_fast = ghostdag_run(base_view, parents, k, true);
+            auto gd_full = ghostdag_run(full_view, parents, k, true);
+            ASSERT_EQ(gd_fast.selected_parent, gd_full.selected_parent) << "step=" << step;
+            ASSERT_EQ(gd_fast.blue_score, gd_full.blue_score) << "step=" << step;
+            ASSERT_EQ(gd_fast.blue_work, gd_full.blue_work) << "step=" << step;
+            ASSERT_EQ(gd_fast.mergeset_blues, gd_full.mergeset_blues) << "step=" << step;
+            ASSERT_EQ(gd_fast.mergeset_reds, gd_full.mergeset_reds) << "step=" << step;
+            if (!gd_fast.mergeset_reds.empty()) ++saw_reds;
+        }
+
+        uint32_t bits = bits_pool[next_rand() % 3];
+        Hash h = dag.add(parents, bits, 1000 + static_cast<uint64_t>(step) * 1000, k);
+        history.push_back(h);
+        std::set<Hash> parent_set(parents.begin(), parents.end());
+        std::vector<Hash> next_tips;
+        for (const auto& t : tips) {
+            if (!parent_set.count(t)) next_tips.push_back(t);
+        }
+        next_tips.push_back(h);
+        tips = std::move(next_tips);
+    }
+
+    EXPECT_GT(multi_parent_checked, 50u);
+    EXPECT_GT(saw_reds, 0u);
+    // At depth 200+, bounded mergeset lookup must stay far below chain length (240).
+    EXPECT_LT(late_max_visited, 80u);
+}
+
 TEST(ColdStart, SnapshotRoundTripAndCorruptFallback) {
     auto dir = std::filesystem::temp_directory_path() / "tch-cold-snap";
     std::filesystem::remove_all(dir);

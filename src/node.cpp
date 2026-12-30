@@ -837,45 +837,44 @@ public:
     }
 
     void note_block_indexes(const Hash& hash, const GhostdagData& gd) {
-        auto steal_or_copy = [&](auto& idx, const Hash& parent, auto&& rebuild) {
-            auto it = idx.find(parent);
-            // Steal only when this index uniquely owns the set and the parent is no
-            // longer a tip. Erase first so later lookups cannot observe a mutated set.
-            if (it != idx.end() && it->second.use_count() == 1 && !dag_tips.count(parent)) {
-                auto stolen = it->second;
-                idx.erase(it);
-                return stolen;
-            }
-            if (it != idx.end()) return std::make_shared<std::set<Hash>>(*it->second);
-            return std::make_shared<std::set<Hash>>(*rebuild(parent));
+        // Every block in past(m) \ past(selected_parent) is already listed in
+        // mergeset_blues or mergeset_reds, so the only new transactions added to
+        // past_tx_index[hash] are the direct transactions of those mergeset blocks
+        // plus hash itself. past_index is no longer populated because GHOSTDAG uses
+        // bounded blue_work-ordered traversal directly over all_blocks/ghostdag.
+        std::vector<Hash> added_txs;
+        auto collect_txs = [&](const Hash& bh) {
+            auto bit = all_blocks.find(bh);
+            if (bit == all_blocks.end()) return;
+            for (const auto& tx : bit->second.txs) added_txs.push_back(tx.hash());
         };
-        std::shared_ptr<std::set<Hash>> past;
+        for (const auto& m : gd.mergeset_blues)
+            if (m != gd.selected_parent) collect_txs(m);
+        for (const auto& m : gd.mergeset_reds) collect_txs(m);
+        collect_txs(hash);
+
+        if (gd.selected_parent != Hash{} && added_txs.empty()) {
+            if (auto it = past_tx_index.find(gd.selected_parent); it != past_tx_index.end()) {
+                past_tx_index[hash] = it->second;
+                note_fee_cursor(hash, gd);
+                return;
+            }
+        }
         std::shared_ptr<std::set<Hash>> txs;
         if (gd.selected_parent != Hash{}) {
-            past = steal_or_copy(past_index, gd.selected_parent, [&](const Hash& h) { return inclusive_past_of(h); });
-            txs = steal_or_copy(past_tx_index, gd.selected_parent, [&](const Hash& h) { return inclusive_past_txs_of(h); });
+            auto it = past_tx_index.find(gd.selected_parent);
+            if (it != past_tx_index.end() && it->second.use_count() == 1 && !dag_tips.count(gd.selected_parent)) {
+                txs = it->second;
+                past_tx_index.erase(it);
+            } else if (it != past_tx_index.end()) {
+                txs = std::make_shared<std::set<Hash>>(*it->second);
+            } else {
+                txs = std::make_shared<std::set<Hash>>(*inclusive_past_txs_of(gd.selected_parent));
+            }
         } else {
-            past = std::make_shared<std::set<Hash>>();
             txs = std::make_shared<std::set<Hash>>();
         }
-        past->insert(hash);
-        for (const auto& m : gd.mergeset_blues) {
-            if (m == gd.selected_parent) continue;
-            auto mp = inclusive_past_of(m);
-            past->insert(mp->begin(), mp->end());
-            auto mt = inclusive_past_txs_of(m);
-            txs->insert(mt->begin(), mt->end());
-        }
-        for (const auto& m : gd.mergeset_reds) {
-            auto mp = inclusive_past_of(m);
-            past->insert(mp->begin(), mp->end());
-            auto mt = inclusive_past_txs_of(m);
-            txs->insert(mt->begin(), mt->end());
-        }
-        auto bit = all_blocks.find(hash);
-        if (bit != all_blocks.end())
-            for (const auto& tx : bit->second.txs) txs->insert(tx.hash());
-        past_index[hash] = std::move(past);
+        for (const auto& th : added_txs) txs->insert(th);
         past_tx_index[hash] = std::move(txs);
         note_fee_cursor(hash, gd);
     }
@@ -1569,9 +1568,6 @@ public:
             if (it == ghostdag.end()) return std::nullopt;
             return it->second;
         };
-        view.inclusive_past = [this](const Hash& h) -> std::shared_ptr<const std::set<Hash>> {
-            return inclusive_past_of(h);
-        };
         return view;
     }
 
@@ -1783,9 +1779,10 @@ public:
                                 blue);
     }
 
-    // Shared helper used by execute_dag_block, accept_dag_block wave preview, produce, and
-    // getBlockTemplate so merged-block fees and coinbase accounting can never diverge.
-    void apply_mergeset_state(State& st, std::set<Hash>& seen, const GhostdagData& gd, uint64_t block_height) const {
+    // Shared helper used by execute_dag_block, produce, and getBlockTemplate so
+    // merged-block fees and coinbase accounting can never diverge.
+    void apply_mergeset_state_ro(State& st, const std::set<Hash>* base_seen, std::set<Hash>& extra_seen,
+                                 const GhostdagData& gd, uint64_t block_height) const {
         const bool pq_active = block_height >= cfg.consensus.pq_activation_height;
         const bool defi_active = block_height >= cfg.consensus.defi_activation_height;
         const bool stark_active = block_height >= cfg.consensus.stark_activation_height;
@@ -1799,7 +1796,7 @@ public:
             for (const auto& tx : mb.txs) {
                 if (all_mb_fees <= UINT64_MAX - tx.fee) all_mb_fees += tx.fee;
                 Hash th = tx.hash();
-                if (!seen.insert(th).second) continue;
+                if ((base_seen && base_seen->count(th)) || !extra_seen.insert(th).second) continue;
                 const uint64_t need_fee = min_fee_for(mb.height, mb.parent);
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, mb.height,
                                  stark_active, stark_pi_mldsa_ctx_active(mb.height)))
@@ -1828,26 +1825,40 @@ public:
         for (const auto& r : gd.mergeset_reds) apply_merged(r, false);
     }
 
-    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs) const {
+    void apply_mergeset_state(State& st, std::set<Hash>& seen, const GhostdagData& gd, uint64_t block_height) const {
+        apply_mergeset_state_ro(st, nullptr, seen, gd, block_height);
+    }
+
+    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs,
+                            uint32_t* out_waves = nullptr) const {
         const State& parent_state = ensure_dag_state(gd.selected_parent);
         State st = parent_state;
-        auto seen = past_tx_hashes(gd.selected_parent);
         const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
         const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
         const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
-        apply_mergeset_state(st, seen, gd, block.height);
+        const bool has_mergeset = gd.mergeset_blues.size() > 1 || !gd.mergeset_reds.empty();
+
+        std::shared_ptr<std::set<Hash>> base_seen;
+        std::set<Hash> extra_seen;
+        if (has_mergeset || (!strict_own_txs && !block.txs.empty())) {
+            base_seen = inclusive_past_txs_of(gd.selected_parent);
+        }
+        if (has_mergeset) {
+            apply_mergeset_state_ro(st, base_seen.get(), extra_seen, gd, block.height);
+        }
 
         const uint64_t need_fee = min_fee_for(block.height, gd.selected_parent);
         uint64_t fees = 0;
         if (strict_own_txs) {
             auto exec = execute(st, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
                                 stark_active, stark_pi_mldsa_ctx_active(block.height));
+            if (out_waves) *out_waves = exec.waves;
             st = std::move(exec.state);
             for (const auto& tx : block.txs) fees += tx.fee;
         } else {
             for (const auto& tx : block.txs) {
                 Hash th = tx.hash();
-                if (!seen.insert(th).second) continue;
+                if ((base_seen && base_seen->count(th)) || !extra_seen.insert(th).second) continue;
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
                                  stark_active, stark_pi_mldsa_ctx_active(block.height)))
                     fees += tx.fee;
@@ -1906,6 +1917,40 @@ public:
     // add only the new selected-chain blocks (and their mergesets) instead of re-copying every block and
     // State snapshot of the whole chain (O(chain length) allocations per mined block). Returns false when the
     // preconditions do not hold so the caller can fall back to install_selected_chain().
+    bool extend_selected_chain_suffix(const Hash& expected_tip, const std::vector<Hash>& suffix) {
+        if (blocks.empty() || suffix.empty() || tip().hash() != expected_tip) return false;
+        for (const auto& h : suffix) {
+            if (!all_blocks.count(h) || !ghostdag.count(h)) return false;
+        }
+        try {
+            ensure_dag_state(suffix.back());
+        } catch (...) {
+            return false;
+        }
+        auto tip_state = dag_states.find(suffix.back());
+        if (tip_state == dag_states.end()) return false;
+        for (const auto& h : suffix) {
+            const Block& b = all_blocks.at(h);
+            const GhostdagData& gd = ghostdag.at(h);
+            by_hash[h] = b.height;
+            blocks[b.height] = b;
+            if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+            for (const auto& tx : b.txs) included.insert(tx.hash());
+            auto add_merged = [&](const Hash& mh) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                by_hash[mh] = it->second.height;
+                for (const auto& tx : it->second.txs) included.insert(tx.hash());
+            };
+            for (const auto& mh : gd.mergeset_blues)
+                if (mh != gd.selected_parent) add_merged(mh);
+            for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+        }
+        state = tip_state->second;
+        virtual_tip = suffix.back();
+        return true;
+    }
+
     bool extend_selected_chain(const std::vector<Hash>& new_path, size_t from) {
         if (blocks.empty() || from == 0 || from > new_path.size() || tip().hash() != new_path[from - 1]) return false;
         for (size_t k = from; k < new_path.size(); ++k) {
@@ -2416,24 +2461,9 @@ public:
         std::vector<Hash> prev_tips(dag_tips.begin(), dag_tips.end());
         uint64_t prev_fee = min_fee_for(block.height, gd.selected_parent);
         uint64_t prev_weight = block_weight(all_blocks.at(gd.selected_parent));
-        State next = execute_dag_block(block, gd, true);
-        // Wave count is recomputed from the selected-parent state plus this block's own txs.
-        auto sched_state = ensure_dag_state(gd.selected_parent);
-        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
-        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
-        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
-        // Mergeset execution can change the state the waves run on; recompute waves on the
-        // exact post-mergeset state using the shared mergeset helper.
-        {
-            State pre = ensure_dag_state(gd.selected_parent);
-            auto seen = past_tx_hashes(gd.selected_parent);
-            apply_mergeset_state(pre, seen, gd, block.height);
-            sched_state = std::move(pre);
-        }
-        auto exec = execute(sched_state, block.txs, cfg.chain_id, min_fee_for(block.height, gd.selected_parent),
-                            parsed.federation, pq_active, defi_active, block.height, stark_active,
-                            stark_pi_mldsa_ctx_active(block.height));
-        if (exec.waves != block.waves) throw Error("wave count mismatch");
+        uint32_t computed_waves = 0;
+        State next = execute_dag_block(block, gd, true, &computed_waves);
+        if (computed_waves != block.waves) throw Error("wave count mismatch");
         if (next.root() != block.state_root) throw Error("state root mismatch");
 
         all_blocks.note(hash, block.height);
@@ -2500,38 +2530,86 @@ public:
             install_selected_chain(new_virtual);
             return;
         }
-        auto old_path = selected_chain(old_virtual);
-        auto new_path = selected_chain(new_virtual);
-        size_t i = 0;
-        while (i < old_path.size() && i < new_path.size() && old_path[i] == new_path[i]) ++i;
-        if (i == 0) {
+        auto height_of = [&](const Hash& h) -> std::optional<uint64_t> {
+            if (auto kh = all_blocks.known_height(h)) return *kh;
+            if (auto it = all_blocks.find(h); it != all_blocks.end()) return it->second.height;
+            return std::nullopt;
+        };
+        auto parent_of = [&](const Hash& h) -> Hash {
+            auto gd = ghostdag.find(h);
+            return gd == ghostdag.end() ? Hash{} : gd->second.selected_parent;
+        };
+
+        auto old_h_opt = height_of(old_virtual);
+        auto new_h_opt = height_of(new_virtual);
+        if (!old_h_opt || !new_h_opt) {
             install_selected_chain(new_virtual);
             return;
         }
-        if (i == old_path.size()) {
+
+        // Height-aligned LCA walk along selected_parent: O(1) for extensions,
+        // O(reorg depth) for bounded reorgs, instead of walking to genesis twice.
+        Hash old_cur = old_virtual;
+        Hash new_cur = new_virtual;
+        uint64_t old_h = *old_h_opt;
+        uint64_t new_h = *new_h_opt;
+        std::vector<Hash> old_suffix;  // tip -> LCA (exclusive of LCA)
+        std::vector<Hash> new_suffix;  // tip -> LCA (exclusive of LCA)
+
+        while (new_h > old_h && new_cur != Hash{} && new_cur != old_virtual) {
+            new_suffix.push_back(new_cur);
+            Hash next = parent_of(new_cur);
+            auto nh = next == Hash{} ? std::nullopt : height_of(next);
+            if (!nh || *nh >= new_h) break;
+            new_cur = next;
+            new_h = *nh;
+        }
+        if (new_cur == old_virtual) {
             // Simple extension of the current selected chain: no disconnect.
-            if (!extend_selected_chain(new_path, i)) install_selected_chain(new_virtual);
+            std::reverse(new_suffix.begin(), new_suffix.end());
+            if (!extend_selected_chain_suffix(old_virtual, new_suffix)) install_selected_chain(new_virtual);
             return;
         }
-        const size_t disconnect_depth = old_path.size() - i;
-        if (disconnect_depth > kMaxReorgDepth) {
-            // The competing block is already stored in the DAG. Keep the current
-            // selected chain instead of throwing after the insert, which left
-            // virtual-tip selection and the installed chain disagreeing.
-            log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+        while (old_h > new_h && old_cur != Hash{} && old_cur != new_cur) {
+            old_suffix.push_back(old_cur);
+            if (old_suffix.size() > kMaxReorgDepth) {
+                log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+                return;
+            }
+            Hash next = parent_of(old_cur);
+            auto nh = next == Hash{} ? std::nullopt : height_of(next);
+            if (!nh || *nh >= old_h) break;
+            old_cur = next;
+            old_h = *nh;
+        }
+        while (old_cur != new_cur && old_cur != Hash{} && new_cur != Hash{}) {
+            old_suffix.push_back(old_cur);
+            new_suffix.push_back(new_cur);
+            if (old_suffix.size() > kMaxReorgDepth) {
+                log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+                return;
+            }
+            old_cur = parent_of(old_cur);
+            new_cur = parent_of(new_cur);
+        }
+        if (old_cur == Hash{} || old_cur != new_cur) {
+            install_selected_chain(new_virtual);
             return;
         }
+
+        const Hash lca = old_cur;
+        std::reverse(new_suffix.begin(), new_suffix.end());
         uint64_t common_height = 0;
-        if (auto cit = all_blocks.find(old_path[i - 1]); cit != all_blocks.end()) common_height = cit->second.height;
+        if (auto cit = all_blocks.find(lca); cit != all_blocks.end()) common_height = cit->second.height;
         std::vector<Transaction> disconnected;
-        for (size_t k = i; k < old_path.size(); ++k) {
-            if (auto bit = all_blocks.find(old_path[k]); bit != all_blocks.end()) {
+        for (auto it = old_suffix.rbegin(); it != old_suffix.rend(); ++it) {
+            if (auto bit = all_blocks.find(*it); bit != all_blocks.end()) {
                 for (const auto& tx : bit->second.txs) disconnected.push_back(tx);
             }
         }
         bool can_undo = true;
-        for (size_t k = old_path.size(); k > i; --k) {
-            if (!load_undo(old_path[k - 1])) {
+        for (const auto& h : old_suffix) {
+            if (!load_undo(h)) {
                 can_undo = false;
                 break;
             }
@@ -2544,14 +2622,52 @@ public:
             return;
         }
         try {
-            for (size_t k = old_path.size(); k > i; --k) {
-                auto undo = load_undo(old_path[k - 1]);
+            for (const auto& h : old_suffix) {
+                auto undo = load_undo(h);
                 apply_undo(state, *undo);
             }
-            for (size_t k = i; k < new_path.size(); ++k) {
-                state = ensure_dag_state(new_path[k]);
+            for (const auto& h : new_suffix) {
+                state = ensure_dag_state(h);
             }
-            install_selected_chain(new_virtual);
+            // Update the installed selected-chain window in place (O(reorg depth))
+            // instead of walking back to genesis with install_selected_chain.
+            for (uint64_t h = *old_h_opt; h > common_height; --h) blocks.erase(h);
+            for (auto it = snapshots.upper_bound(common_height); it != snapshots.end();) it = snapshots.erase(it);
+            auto new_past_txs = inclusive_past_txs_of(new_virtual);
+            auto drop_disconnected_txs = [&](const Hash& bh) {
+                auto bit = all_blocks.find(bh);
+                if (bit == all_blocks.end()) return;
+                for (const auto& tx : bit->second.txs) {
+                    Hash th = tx.hash();
+                    if (!new_past_txs->count(th)) included.erase(th);
+                }
+            };
+            for (const auto& h : old_suffix) {
+                drop_disconnected_txs(h);
+                if (auto gdit = ghostdag.find(h); gdit != ghostdag.end()) {
+                    for (const auto& mh : gdit->second.mergeset_blues)
+                        if (mh != gdit->second.selected_parent) drop_disconnected_txs(mh);
+                    for (const auto& mh : gdit->second.mergeset_reds) drop_disconnected_txs(mh);
+                }
+            }
+            for (const auto& h : new_suffix) {
+                const Block& b = all_blocks.at(h);
+                const GhostdagData& gd = ghostdag.at(h);
+                by_hash[h] = b.height;
+                blocks[b.height] = b;
+                if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+                for (const auto& tx : b.txs) included.insert(tx.hash());
+                auto add_merged = [&](const Hash& mh) {
+                    auto it = all_blocks.find(mh);
+                    if (it == all_blocks.end()) return;
+                    by_hash[mh] = it->second.height;
+                    for (const auto& tx : it->second.txs) included.insert(tx.hash());
+                };
+                for (const auto& mh : gd.mergeset_blues)
+                    if (mh != gd.selected_parent) add_merged(mh);
+                for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+            }
+            virtual_tip = new_virtual;
             if (state.root() != tip().state_root) throw Error("undo DAG reorg state root mismatch");
             ++undo_reorgs_count;
             resurrect(disconnected, common_height);

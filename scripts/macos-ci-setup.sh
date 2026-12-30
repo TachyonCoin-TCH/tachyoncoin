@@ -4,7 +4,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PREFIX="${TACHYON_MACOS_DEPS:-$ROOT/.macos-deps}"
+HOST_ARCH="$(uname -m)"
+TARGET_ARCH="${TACHYON_MACOS_ARCH:-$HOST_ARCH}"
+if [[ "$TARGET_ARCH" == "aarch64" ]]; then TARGET_ARCH="arm64"; fi
+if [[ "$TARGET_ARCH" == "amd64" ]]; then TARGET_ARCH="x86_64"; fi
+if [[ -n "${TACHYON_MACOS_DEPS:-}" ]]; then
+  PREFIX="$TACHYON_MACOS_DEPS"
+elif [[ "$TARGET_ARCH" == "x86_64" && ( "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "aarch64" ) ]]; then
+  PREFIX="$ROOT/.macos-deps-x86_64"
+else
+  PREFIX="$ROOT/.macos-deps"
+fi
+case "$PREFIX" in
+  /*) ;;
+  *) PREFIX="$ROOT/$PREFIX" ;;
+esac
 
 export HOMEBREW_NO_AUTO_UPDATE=1
 export HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -43,5 +57,15 @@ fi
 command -v cmake >/dev/null 2>&1 || { echo "cmake is required" >&2; exit 1; }
 echo "cmake: $(command -v cmake) ($(cmake --version | head -n 1))"
 
+if [[ "$TARGET_ARCH" == "x86_64" && ( "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "aarch64" ) ]]; then
+  if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+    echo "Installing Rosetta so x86_64 binaries can run on Apple Silicon."
+    softwareupdate --install-rosetta --agree-to-license
+  fi
+  arch -x86_64 /usr/bin/true
+  echo "Rosetta: ok"
+fi
+
+export TACHYON_MACOS_ARCH="$TARGET_ARCH"
 "$ROOT/scripts/macos-static-deps.sh" "$PREFIX"
 echo "TACHYON_MACOS_DEPS=$PREFIX"

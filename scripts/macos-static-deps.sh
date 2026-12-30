@@ -5,13 +5,23 @@ set -euo pipefail
 
 PREFIX="${1:-${TACHYON_MACOS_DEPS:-$PWD/.macos-deps}}"
 JOBS="${TACHYON_JOBS:-$(sysctl -n hw.logicalcpu)}"
-ARCH="$(uname -m)"
-if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
+HOST_ARCH="$(uname -m)"
+ARCH="${TACHYON_MACOS_ARCH:-$HOST_ARCH}"
+if [[ "$ARCH" == "aarch64" ]]; then ARCH="arm64"; fi
+if [[ "$ARCH" == "amd64" ]]; then ARCH="x86_64"; fi
+if [[ "$ARCH" == "arm64" ]]; then
   MIN_OS="${CMAKE_OSX_DEPLOYMENT_TARGET:-11.0}"
   OPENSSL_TARGET="darwin64-arm64-cc"
-else
+elif [[ "$ARCH" == "x86_64" ]]; then
   MIN_OS="${CMAKE_OSX_DEPLOYMENT_TARGET:-10.15}"
   OPENSSL_TARGET="darwin64-x86_64-cc"
+else
+  echo "Unsupported Mac architecture: $ARCH" >&2
+  exit 1
+fi
+CROSS=0
+if [[ "$HOST_ARCH" != "$ARCH" && ! ( "$HOST_ARCH" == "aarch64" && "$ARCH" == "arm64" ) ]]; then
+  CROSS=1
 fi
 
 if [[ -f "$PREFIX/lib/libcrypto.a" && -f "$PREFIX/lib/libsodium.a" && -f "$PREFIX/lib/libleveldb.a" && -f "$PREFIX/lib/libsecp256k1.a" ]]; then
@@ -41,6 +51,20 @@ fetch() {
 export MACOSX_DEPLOYMENT_TARGET="$MIN_OS"
 export CFLAGS="-O2 -mmacosx-version-min=${MIN_OS}"
 export CXXFLAGS="-O2 -mmacosx-version-min=${MIN_OS}"
+CMAKE_ARCH_ARGS=()
+SODIUM_HOST_ARGS=()
+if (( CROSS )); then
+  # Host compilers default to the machine CPU. Force the Intel slice and keep
+  # libsodium from running Apple Silicon probes against x86_64 objects.
+  export CFLAGS="$CFLAGS -arch ${ARCH}"
+  export CXXFLAGS="$CXXFLAGS -arch ${ARCH}"
+  export LDFLAGS="-arch ${ARCH}${LDFLAGS:+ $LDFLAGS}"
+  CMAKE_ARCH_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$ARCH")
+  if [[ "$ARCH" == "x86_64" ]]; then
+    SODIUM_HOST_ARGS+=(--host=x86_64-apple-darwin)
+  fi
+  echo "Cross-building static Mac dependencies for $ARCH on $HOST_ARCH"
+fi
 
 echo "Building static OpenSSL for $OPENSSL_TARGET minos $MIN_OS"
 fetch "https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz" \
@@ -60,7 +84,7 @@ fetch "https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
 tar -xzf "$WORKDIR/sodium.tgz" -C "$WORKDIR"
 (
   cd "$WORKDIR/libsodium-1.0.20"
-  ./configure --prefix="$PREFIX" --disable-shared --enable-static
+  ./configure --prefix="$PREFIX" --disable-shared --enable-static ${SODIUM_HOST_ARGS[@]+"${SODIUM_HOST_ARGS[@]}"}
   make -j"$JOBS"
   make install
 )
@@ -73,6 +97,7 @@ cmake -S "$WORKDIR/secp256k1-0.5.1" -B "$WORKDIR/secp-build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_OS" \
+  ${CMAKE_ARCH_ARGS[@]+"${CMAKE_ARCH_ARGS[@]}"} \
   -DBUILD_SHARED_LIBS=OFF \
   -DSECP256K1_BUILD_TESTS=OFF \
   -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF \
@@ -89,6 +114,7 @@ cmake -S "$WORKDIR/leveldb-1.23" -B "$WORKDIR/leveldb-build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_OS" \
+  ${CMAKE_ARCH_ARGS[@]+"${CMAKE_ARCH_ARGS[@]}"} \
   -DBUILD_SHARED_LIBS=OFF \
   -DLEVELDB_BUILD_TESTS=OFF \
   -DLEVELDB_BUILD_BENCHMARKS=OFF

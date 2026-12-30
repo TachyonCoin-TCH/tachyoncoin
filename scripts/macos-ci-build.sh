@@ -5,6 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 DEPS="${TACHYON_MACOS_DEPS:-$ROOT/.macos-deps}"
+case "$DEPS" in
+  /*) ;;
+  *) DEPS="$ROOT/$DEPS" ;;
+esac
 LOGDIR="$ROOT/dist"
 mkdir -p "$LOGDIR"
 LOG="$LOGDIR/macos-build.log"
@@ -36,6 +40,19 @@ export CMAKE_PREFIX_PATH="$DEPS${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 export OPENSSL_ROOT_DIR="$DEPS"
 export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
+HOST_ARCH="$(uname -m)"
+TARGET_ARCH="${TACHYON_MACOS_ARCH:-$HOST_ARCH}"
+if [[ "$TARGET_ARCH" == "aarch64" ]]; then TARGET_ARCH="arm64"; fi
+if [[ "$TARGET_ARCH" == "amd64" ]]; then TARGET_ARCH="x86_64"; fi
+CMAKE_ARCH_ARGS=()
+if [[ "$TARGET_ARCH" != "$HOST_ARCH" && ! ( "$HOST_ARCH" == "aarch64" && "$TARGET_ARCH" == "arm64" ) ]]; then
+  CMAKE_ARCH_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH")
+  if [[ "$TARGET_ARCH" == "x86_64" ]]; then
+    CMAKE_ARCH_ARGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET:-10.15}")
+  fi
+  echo "Cross-building for $TARGET_ARCH on $HOST_ARCH"
+fi
+
 # pipefail makes a cmake or inspect failure fail this script even though
 # the log is copied through tee.
 {
@@ -48,7 +65,8 @@ export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$DEPS" \
     -DOPENSSL_ROOT_DIR="$DEPS" \
-    -DOPENSSL_USE_STATIC_LIBS=TRUE
+    -DOPENSSL_USE_STATIC_LIBS=TRUE \
+    ${CMAKE_ARCH_ARGS[@]+"${CMAKE_ARCH_ARGS[@]}"}
   cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
     --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow \
       tachyoncoin_tests tachyoncoin-node

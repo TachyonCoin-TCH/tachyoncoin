@@ -13,15 +13,27 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-ARCH="$(uname -m)"
+MINER="$BUILD/tachyoncoin-pool-miner"
+WALLET="$BUILD/tachyoncoin-wallet"
+# Prefer the miner slice so an Apple Silicon host can pack an Intel tarball.
+ARCH=""
+if command -v lipo >/dev/null 2>&1 && [[ -f "$MINER" ]]; then
+  INFO="$(lipo -info "$MINER" || true)"
+  if [[ "$INFO" == *"x86_64"* && "$INFO" != *"arm64"* ]]; then
+    ARCH="x86_64"
+  elif [[ "$INFO" == *"arm64"* && "$INFO" != *"x86_64"* ]]; then
+    ARCH="arm64"
+  fi
+fi
+if [[ -z "$ARCH" ]]; then
+  ARCH="$(uname -m)"
+fi
 case "$ARCH" in
   arm64|aarch64) ARCH_TAG="arm64" ;;
   x86_64|amd64) ARCH_TAG="x86_64" ;;
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
-MINER="$BUILD/tachyoncoin-pool-miner"
-WALLET="$BUILD/tachyoncoin-wallet"
 POW=""
 for cand in "$BUILD/libtachyon_pow.dylib" "$BUILD/libtachyon_pow.so"; do
   if [[ -f "$cand" ]]; then POW="$cand"; break; fi

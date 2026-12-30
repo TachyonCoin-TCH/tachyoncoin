@@ -411,6 +411,11 @@ class Bridge:
         self.peer_height = None  # lower-median height of ready peers (None if unknown)
         self.local_height = None
         self.node_syncing = None  # node's own syncing flag when the RPC reports it
+        self.sync_phase = None
+        self.sync_progress_pct = None
+        self.sync_blocks_per_sec = None
+        self.sync_eta_seconds = None
+        self.sync_stalled = False
         self._sync_progress_at = time.time()
         self._sync_seen_height = None
         self._sync_stall_latched = False
@@ -574,12 +579,45 @@ class Bridge:
             return False
         return True
 
+    @staticmethod
+    def _format_eta(seconds: int | None) -> str:
+        if seconds is None or seconds < 0:
+            return ""
+        secs = int(seconds)
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, sec = divmod(rem, 60)
+        if days > 0:
+            return f"{days}d {hours}h"
+        if hours > 0:
+            return f"{hours}h {mins:02d}m"
+        if mins > 0:
+            return f"{mins}m {sec:02d}s"
+        return f"{sec}s"
+
     def _sync_text(self) -> str:
         with self._mu:
             local_h, peer_h = self.local_height, self.peer_height
+            pct = self.sync_progress_pct
+            rate = self.sync_blocks_per_sec
+            eta = self.sync_eta_seconds
+            stalled = self.sync_stalled
         if peer_h is None:
             return "SYNCING %s / ?" % f"{local_h or 0:,}"
-        return "SYNCING %s / %s" % (f"{local_h or 0:,}", f"{peer_h:,}")
+        base = "SYNCING %s / %s" % (f"{local_h or 0:,}", f"{peer_h:,}")
+        details = []
+        if pct is not None:
+            details.append(f"{pct:.1f}%")
+        if stalled:
+            details.append("STALLED")
+        elif rate is not None and rate > 0.0:
+            details.append(f"{rate:.1f} blk/s")
+            eta_str = self._format_eta(eta)
+            if eta_str:
+                details.append(f"ETA {eta_str}")
+        if details:
+            return f"{base} ({', '.join(details)})"
+        return base
 
     def _refresh_found(self, url: str) -> None:
         """Keep only found blocks that are still on the active chain; mark the others orphaned."""
@@ -901,6 +939,11 @@ class Bridge:
         snap["peers"] = self.peers
         with self._mu:
             snap["peer_height"] = self.peer_height
+            snap["sync_phase"] = self.sync_phase
+            snap["sync_progress_pct"] = self.sync_progress_pct
+            snap["sync_blocks_per_sec"] = self.sync_blocks_per_sec
+            snap["sync_eta_seconds"] = self.sync_eta_seconds
+            snap["sync_stalled"] = self.sync_stalled
             found_now = list(self.found)
         snap["local_height"] = snap.get("height")
         syncing = self._syncing()
@@ -1044,11 +1087,35 @@ class Bridge:
             peers = None
         peer_height = None
         node_syncing = None
+        sync_phase = None
+        sync_progress_pct = None
+        sync_blocks_per_sec = None
+        sync_eta_seconds = None
+        sync_stalled = False
         if isinstance(net, dict) and "peer_height" in net:
             raw_peer_h = net.get("peer_height")
             peer_height = None if raw_peer_h is None else as_int(raw_peer_h)
             if "syncing" in net:
                 node_syncing = bool(net.get("syncing"))
+            if isinstance(net.get("sync_phase"), str):
+                sync_phase = net.get("sync_phase")
+            if net.get("sync_progress_pct") is not None:
+                try:
+                    sync_progress_pct = float(net.get("sync_progress_pct"))
+                except (TypeError, ValueError):
+                    sync_progress_pct = None
+            if net.get("sync_blocks_per_sec") is not None:
+                try:
+                    sync_blocks_per_sec = float(net.get("sync_blocks_per_sec"))
+                except (TypeError, ValueError):
+                    sync_blocks_per_sec = None
+            if net.get("sync_eta_seconds") is not None:
+                try:
+                    sync_eta_seconds = int(net.get("sync_eta_seconds"))
+                except (TypeError, ValueError):
+                    sync_eta_seconds = None
+            if "sync_stalled" in net:
+                sync_stalled = bool(net.get("sync_stalled"))
         elif peers:
             try:
                 pinfo = rpc_call(url, "tachyoncoin_getPeerInfo", timeout=5.0)
@@ -1060,6 +1127,11 @@ class Bridge:
             self.peers = peers
             self.peer_height = peer_height
             self.node_syncing = node_syncing
+            self.sync_phase = sync_phase
+            self.sync_progress_pct = sync_progress_pct
+            self.sync_blocks_per_sec = sync_blocks_per_sec
+            self.sync_eta_seconds = sync_eta_seconds
+            self.sync_stalled = sync_stalled
             self.local_height = local_height
             self._note_sync_height_locked(local_height)
         try:

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -1242,7 +1243,13 @@ public:
         }
         if (!have) {
             if (height == 0) return snapshots.count(0) ? snapshots.find(0)->second : State{};
-            throw Error("missing snapshot");
+            if (height <= 2000 && snapshots.count(0)) {
+                start = 0;
+                st = snapshots.find(0)->second;
+                have = true;
+            } else {
+                throw Error("missing snapshot");
+            }
         }
         Hash start_hash{};
         if (auto raw_start = store.get_block(start)) {
@@ -3679,8 +3686,129 @@ public:
         return {res, bhash};
     }
 
+    struct SyncProgress {
+        std::string phase = "synced";
+        uint64_t height = 0;
+        std::optional<uint64_t> peer_height;
+        std::optional<double> progress_pct;
+        double blocks_per_sec = 0.0;
+        std::optional<int64_t> eta_seconds;
+        bool syncing = false;
+        bool stalled = false;
+        int64_t stalled_seconds = 0;
+    };
+
+    mutable std::deque<std::pair<int64_t, uint64_t>> sync_samples;
+    mutable uint64_t sync_last_height = 0;
+    mutable int64_t sync_last_advance_ms = 0;
+    int64_t sync_last_log_ms = 0;
+    int64_t sync_last_stall_log_ms = 0;
+
+    static int64_t steady_now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    static std::string format_eta(int64_t secs) {
+        if (secs < 0) secs = 0;
+        int64_t d = secs / 86400;
+        int64_t h = (secs % 86400) / 3600;
+        int64_t m = (secs % 3600) / 60;
+        int64_t s = secs % 60;
+        std::ostringstream os;
+        if (d > 0) os << d << "d" << h << "h";
+        else if (h > 0) os << h << "h" << std::setw(2) << std::setfill('0') << m << "m";
+        else if (m > 0) os << m << "m" << std::setw(2) << std::setfill('0') << s << "s";
+        else os << s << "s";
+        return os.str();
+    }
+
+    SyncProgress sync_progress() {
+        SyncProgress sp;
+        const int64_t now_mono = steady_now_ms();
+        sp.height = blocks.empty() ? 0 : tip().height;
+        sp.peer_height = ready_peer_height_estimate();
+        sp.syncing = syncing_with_peers();
+
+        if (sync_last_advance_ms == 0 || sp.height > sync_last_height) {
+            sync_last_height = sp.height;
+            sync_last_advance_ms = now_mono;
+        }
+        if (sync_samples.empty() || now_mono - sync_samples.back().first >= 500 || sp.height != sync_samples.back().second) {
+            sync_samples.emplace_back(now_mono, sp.height);
+        }
+        while (sync_samples.size() > 2 && now_mono - sync_samples.front().first > 30000) {
+            sync_samples.pop_front();
+        }
+        if (sync_samples.size() >= 2) {
+            int64_t dt_ms = sync_samples.back().first - sync_samples.front().first;
+            uint64_t dh = sync_samples.back().second > sync_samples.front().second
+                              ? sync_samples.back().second - sync_samples.front().second
+                              : 0;
+            if (dt_ms >= 1000 && now_mono - sync_last_advance_ms < 15000) {
+                sp.blocks_per_sec = static_cast<double>(dh) * 1000.0 / static_cast<double>(dt_ms);
+            }
+        }
+        if (!sp.syncing) {
+            sp.phase = "synced";
+        } else if (sp.height < cfg.consensus.randomx_activation_height) {
+            sp.phase = "pre-randomx";
+        } else {
+            sp.phase = "randomx";
+        }
+        if (sp.peer_height && *sp.peer_height > 0) {
+            double pct = 100.0 * static_cast<double>(sp.height) / static_cast<double>(*sp.peer_height);
+            sp.progress_pct = std::min(100.0, std::max(0.0, pct));
+            if (sp.syncing && *sp.peer_height > sp.height && sp.blocks_per_sec > 0.01) {
+                sp.eta_seconds = static_cast<int64_t>(
+                    static_cast<double>(*sp.peer_height - sp.height) / sp.blocks_per_sec);
+            }
+        }
+        if (sp.syncing && sync_last_advance_ms > 0) {
+            int64_t idle_ms = now_mono - sync_last_advance_ms;
+            if (idle_ms >= 30000) {
+                sp.stalled = true;
+                sp.stalled_seconds = idle_ms / 1000;
+            }
+        }
+        return sp;
+    }
+
+    void maybe_log_sync_progress() {
+        auto sp = sync_progress();
+        if (!sp.syncing) return;
+        const int64_t now_mono = steady_now_ms();
+        if (sync_last_log_ms == 0 || now_mono - sync_last_log_ms >= 15000) {
+            sync_last_log_ms = now_mono;
+            std::ostringstream os;
+            os << "sync: phase=" << sp.phase << " height=" << sp.height << "/";
+            if (sp.peer_height) os << *sp.peer_height;
+            else os << "?";
+            if (sp.progress_pct) os << " (" << std::fixed << std::setprecision(1) << *sp.progress_pct << "%)";
+            os << " rate=" << std::fixed << std::setprecision(2) << sp.blocks_per_sec << " blk/s";
+            if (sp.eta_seconds) os << " eta=" << format_eta(*sp.eta_seconds);
+            else os << " eta=?";
+            log_line("info", os.str());
+        }
+        if (sp.stalled && (sync_last_stall_log_ms == 0 || now_mono - sync_last_stall_log_ms >= 30000)) {
+            sync_last_stall_log_ms = now_mono;
+            std::ostringstream os;
+            os << "sync: stalled at height=" << sp.height << "/";
+            if (sp.peer_height) os << *sp.peer_height;
+            else os << "?";
+            os << " for " << sp.stalled_seconds << "s";
+            log_line("warn", os.str());
+        }
+    }
+
     void maybe_seal(uint64_t now) {
         if (!cfg.is_leader()) return;
+        // On mainnet without Bitcoin anchoring, sealing local mock-prover DA batches
+        // is unused and during IBD triggers repeated snapshot-replay errors once old
+        // snapshots are pruned. Also pause sealing while catching up with peers.
+        if (cfg.network == NetworkKind::Mainnet && (!cfg.bitcoin || !cfg.bitcoin->enable)) return;
+        if (syncing_with_peers()) return;
         uint64_t first = batches.empty() ? 1 : batches.back().header.last_height + 1;
         uint64_t tip_h = tip().height;
         if (tip_h < first) return;
@@ -5448,9 +5576,17 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             net["mempool"] = node.mempool.size();
             net["undo_reorgs_count"] = node.undo_reorgs_count;
             net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
-            if (auto peer_h = node.ready_peer_height_estimate()) net["peer_height"] = *peer_h;
+            auto sp = node.sync_progress();
+            if (sp.peer_height) net["peer_height"] = *sp.peer_height;
             else net["peer_height"] = nullptr;
-            net["syncing"] = node.syncing_with_peers();
+            net["syncing"] = sp.syncing;
+            net["sync_phase"] = sp.phase;
+            if (sp.progress_pct) net["sync_progress_pct"] = std::round(*sp.progress_pct * 100.0) / 100.0;
+            else net["sync_progress_pct"] = nullptr;
+            net["sync_blocks_per_sec"] = std::round(sp.blocks_per_sec * 100.0) / 100.0;
+            if (sp.eta_seconds) net["sync_eta_seconds"] = *sp.eta_seconds;
+            else net["sync_eta_seconds"] = nullptr;
+            net["sync_stalled"] = sp.stalled;
             result = net;
         } else if (method == "tachyoncoin_getP2pStats") {
             nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
@@ -5826,6 +5962,7 @@ void slot_loop(std::shared_ptr<Handle::Shared> shared) {
                 shared->node->maybe_prune(now_ms());
                 shared->node->produce(now_ms(), &lock);
                 shared->node->maybe_seal(now_ms());
+                shared->node->maybe_log_sync_progress();
             } catch (const std::exception& e) {
                 log_line("error", e.what());
             }

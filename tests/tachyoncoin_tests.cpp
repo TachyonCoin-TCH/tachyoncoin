@@ -10552,3 +10552,45 @@ TEST(SnapshotP2p, EndToEndSnapshotSyncMatchesGenesisNode) {
     std::filesystem::remove_all(dir_s);
     std::filesystem::remove_all(dir_g);
 }
+
+TEST(SnapshotP2p, BuiltinMainnetSnapshotPinned) {
+    auto mainnet = builtin_trusted_snapshots(NetworkKind::Mainnet);
+    ASSERT_EQ(mainnet.size(), 1u);
+    EXPECT_EQ(mainnet[0].network, NetworkKind::Mainnet);
+    EXPECT_EQ(mainnet[0].height, 180000u);
+    EXPECT_EQ(mainnet[0].sha256_hex, "b4ede450b454c61e8309e6f576f0cfce13ba5ec229e01f7bd39373f7514e5fb0");
+    EXPECT_EQ(mainnet[0].sha256_hex.size(), 64u);
+    EXPECT_TRUE(builtin_trusted_snapshots(NetworkKind::Testnet).empty());
+    EXPECT_TRUE(builtin_trusted_snapshots(NetworkKind::Regtest).empty());
+
+    // A mainnet node trusts the pinned snapshot without --snapshot-hash.
+    SnapshotTrustPolicy policy;
+    policy.network = NetworkKind::Mainnet;
+    EXPECT_TRUE(policy.has_any_trusted());
+    Hash pinned = parse_hash(mainnet[0].sha256_hex);
+    EXPECT_TRUE(policy.is_trusted(180000, pinned));
+    EXPECT_FALSE(policy.is_trusted(190000, pinned));
+    Hash other = sha256(std::vector<uint8_t>{'o', 't', 'h', 'e', 'r'});
+    EXPECT_FALSE(policy.is_trusted(180000, other));
+
+    // Regtest keeps the old behaviour: nothing trusted unless the user supplies a hash.
+    SnapshotTrustPolicy regtest;
+    regtest.network = NetworkKind::Regtest;
+    EXPECT_FALSE(regtest.has_any_trusted());
+}
+
+TEST(SnapshotV2, PruningKeepsPinnedSnapshot) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-pinned-prune";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (uint64_t h : {180000ULL, 190000ULL, 200000ULL, 210000ULL}) {
+        write_snapshot_file_atomic(snapshot_file_path(dir.string(), h), std::vector<uint8_t>{'x'});
+    }
+    prune_snapshot_files(dir.string(), kSnapshotsKept);
+    auto heights = list_snapshot_file_heights(dir.string());
+    ASSERT_EQ(heights.size(), 3u);
+    EXPECT_EQ(heights[0], 180000u);
+    EXPECT_EQ(heights[1], 200000u);
+    EXPECT_EQ(heights[2], 210000u);
+    std::filesystem::remove_all(dir);
+}

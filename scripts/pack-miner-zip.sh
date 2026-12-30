@@ -7,6 +7,10 @@
 # screen, and the miner-package launchers. New local wallets default to tchq1.
 # After packing, put the printed SHA-256 into miner-package/install.sh and the
 # Mine page, then redistribute the zip and install.sh.
+# The package ships ui/start-mining.sh, which starts new mainnet nodes with
+# --snapshot-sync (pinned snapshot at block 180,000) unless TACHYON_FULL_SYNC=1.
+# The public installer and Mine page are served from the separate website
+# deployment, so update https://tachyon-coin.com/install.sh there as well.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/dist/tachyoncoin-miner-mainnet.zip}"

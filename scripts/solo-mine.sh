@@ -18,4 +18,13 @@ fi
 
 echo "Starting a solo full node from $CONF"
 echo "RPC stays on loopback. Forward TCP 9733 if other nodes should reach you."
-exec ./build/tachyoncoin-node --config "$CONF" --mine
+# New nodes start from the pinned snapshot downloaded from peers, then validate
+# every block after it. Pass --full-sync (or set TACHYON_FULL_SYNC=1) to sync from genesis.
+SYNC_ARGS=(--snapshot-sync)
+if [[ "${1:-}" == "--full-sync" || "${TACHYON_FULL_SYNC:-0}" == "1" ]]; then
+  SYNC_ARGS=()
+  echo "Full sync: starting from genesis."
+else
+  echo "Snapshot sync is on for a new chain (use --full-sync to sync from genesis instead)."
+fi
+exec ./build/tachyoncoin-node --config "$CONF" --mine "${SYNC_ARGS[@]}"

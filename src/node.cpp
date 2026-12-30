@@ -1691,7 +1691,12 @@ public:
             Hash w = it == ghostdag.end() ? Hash{} : it->second.blue_work;
             // Tip work includes the tip's own work so a child always beats its parent.
             auto bit = all_blocks.find(t);
-            if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+            if (bit != all_blocks.end()) {
+                if (auto expect = checkpoint_hash(cfg.network, bit->second.height)) {
+                    if (t != *expect) continue;
+                }
+                w = add_work(w, block_work(bit->second.bits));
+            }
             if (!have || w > best_work || (w == best_work && t < best)) {
                 best = t;
                 best_work = w;
@@ -2428,8 +2433,10 @@ public:
         if (spit == all_blocks.end()) throw Error("block parent is not known");
         if (block.height != spit->second.height + 1)
             throw Error("block height does not follow tip");
-        if (auto expect = checkpoint_hash(cfg.network, block.height)) {
-            if (hash != *expect) throw Error("block does not match the checkpoint");
+        if (!dag_active(block.height)) {
+            if (auto expect = checkpoint_hash(cfg.network, block.height)) {
+                if (hash != *expect) throw Error("block does not match the checkpoint");
+            }
         }
         if (block.height >= cfg.consensus.fork1_height) {
             uint64_t ts = block.timestamp_ms;
@@ -2571,9 +2578,24 @@ public:
             new_cur = next;
             new_h = *nh;
         }
+        auto suffix_violates_checkpoint = [&](const std::vector<Hash>& suffix) {
+            for (const auto& h : suffix) {
+                auto h_opt = height_of(h);
+                if (!h_opt) continue;
+                if (auto expect = checkpoint_hash(cfg.network, *h_opt)) {
+                    if (h != *expect) return true;
+                }
+            }
+            return false;
+        };
+
         if (new_cur == old_virtual) {
             // Simple extension of the current selected chain: no disconnect.
             std::reverse(new_suffix.begin(), new_suffix.end());
+            if (suffix_violates_checkpoint(new_suffix)) {
+                log_line("warn", "refusing selected-chain extension that misses a checkpoint");
+                return;
+            }
             if (!extend_selected_chain_suffix(old_virtual, new_suffix)) install_selected_chain(new_virtual);
             return;
         }
@@ -2606,6 +2628,17 @@ public:
 
         const Hash lca = old_cur;
         std::reverse(new_suffix.begin(), new_suffix.end());
+        for (const auto& h : old_suffix) {
+            auto h_opt = height_of(h);
+            if (h_opt && checkpoint_hash(cfg.network, *h_opt)) {
+                log_line("warn", "refusing DAG reorg across a checkpoint");
+                return;
+            }
+        }
+        if (suffix_violates_checkpoint(new_suffix)) {
+            log_line("warn", "refusing DAG reorg to a selected chain that misses a checkpoint");
+            return;
+        }
         uint64_t common_height = 0;
         if (auto cit = all_blocks.find(lca); cit != all_blocks.end()) common_height = cit->second.height;
         std::vector<Transaction> disconnected;

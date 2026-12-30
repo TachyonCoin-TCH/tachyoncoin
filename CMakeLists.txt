@@ -1,4 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
+
+# Portable Mac binaries: Apple Silicon targets macOS 11, Intel targets 10.15.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    execute_process(COMMAND uname -m OUTPUT_VARIABLE _tachyon_host_arch OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(_tachyon_host_arch STREQUAL "arm64" OR _tachyon_host_arch STREQUAL "aarch64")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
+    else()
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version" FORCE)
+    endif()
+endif()
+
 project(tachyoncoin LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -55,15 +66,49 @@ if(TACHYON_FUZZ)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+if(APPLE AND DEFINED ENV{TACHYON_MACOS_DEPS} AND EXISTS "$ENV{TACHYON_MACOS_DEPS}")
+    list(PREPEND CMAKE_PREFIX_PATH "$ENV{TACHYON_MACOS_DEPS}")
+    set(OPENSSL_ROOT_DIR "$ENV{TACHYON_MACOS_DEPS}" CACHE PATH "Portable static OpenSSL" FORCE)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    list(PREPEND CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+    if(EXISTS "$ENV{TACHYON_MACOS_DEPS}/lib/pkgconfig")
+        set(ENV{PKG_CONFIG_PATH} "$ENV{TACHYON_MACOS_DEPS}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+    endif()
+endif()
+
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SODIUM REQUIRED libsodium)
 pkg_check_modules(SECP256K1 REQUIRED libsecp256k1)
-find_package(nlohmann_json 3.11 REQUIRED)
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+        URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
 find_package(CURL REQUIRED)
 find_library(LEVELDB_LIB leveldb REQUIRED)
 find_path(LEVELDB_INCLUDE leveldb/db.h REQUIRED)
-find_package(GTest REQUIRED)
+find_package(GTest QUIET)
+if(NOT GTest_FOUND)
+    include(FetchContent)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.tar.gz
+        URL_HASH SHA256=8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7
+    )
+    FetchContent_MakeAvailable(googletest)
+    if(NOT TARGET GTest::gtest AND TARGET gtest)
+        add_library(GTest::gtest ALIAS gtest)
+    endif()
+    if(NOT TARGET GTest::gtest_main AND TARGET gtest_main)
+        add_library(GTest::gtest_main ALIAS gtest_main)
+    endif()
+endif()
 
 add_library(tachyoncoin_mldsa44 STATIC
     third_party/mldsa44/fips202.c

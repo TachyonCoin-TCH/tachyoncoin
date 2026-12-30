@@ -34,7 +34,7 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -46,52 +46,28 @@ jobs:
           echo "runner arch: ${{ matrix.arch }}"
           test "$(uname -m)" = "${{ matrix.arch }}" -o "$(uname -m)" = "aarch64"
 
-      - name: Install missing Homebrew dependencies
-        timeout-minutes: 5
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_ANALYTICS: "1"
-          HOMEBREW_NO_ENV_HINTS: "1"
-          HOMEBREW_NO_INSTALL_FROM_API: "1"
+      - name: Install missing tools and static libraries
+        timeout-minutes: 20
         run: |
-          set -euo pipefail
-          echo "cmake: $(command -v cmake || true) $(cmake --version | head -n 1 || true)"
-          echo "pkg-config: $(command -v pkg-config || command -v pkgconf || true)"
-          missing=()
-          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
-          if ! command -v pkg-config >/dev/null 2>&1 && ! command -v pkgconf >/dev/null 2>&1; then
-            missing+=(pkg-config)
-          fi
-          if [[ ! -d "$(brew --prefix openssl@3 2>/dev/null || true)" ]]; then
-            missing+=(openssl@3)
-          fi
-          for formula in libsodium secp256k1 nlohmann-json leveldb googletest; do
-            if ! brew list --versions "$formula" >/dev/null 2>&1; then
-              missing+=("$formula")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "Installing missing bottles only: ${missing[*]}"
-            # Fail immediately if a bottle is unavailable. Do not compile formulae.
-            brew install --force-bottle "${missing[@]}"
-          else
-            echo "All required packages are already present."
-          fi
-          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          echo "HOMEBREW_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
-          echo "OPENSSL_ROOT_DIR=$OPENSSL_PREFIX" >> "$GITHUB_ENV"
-          echo "CMAKE_PREFIX_PATH=$OPENSSL_PREFIX:$(brew --prefix)" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$OPENSSL_PREFIX/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
+          chmod +x scripts/macos-ci-setup.sh scripts/macos-static-deps.sh
+          ./scripts/macos-ci-setup.sh | tee /tmp/macos-ci-setup.log
+          PREFIX="$(awk -F= '/^TACHYON_MACOS_DEPS=/{print $2}' /tmp/macos-ci-setup.log | tail -n 1)"
+          echo "TACHYON_MACOS_DEPS=$PREFIX" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$PREFIX" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Configure and build
         timeout-minutes: 12
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
-            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE
           cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
             --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
+          chmod +x scripts/macos-inspect-binaries.sh
+          ./scripts/macos-inspect-binaries.sh build
 
       - name: Wallet default is tchq1
         run: |

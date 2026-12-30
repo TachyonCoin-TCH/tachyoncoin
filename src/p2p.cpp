@@ -352,6 +352,7 @@ struct P2pNode::Impl {
         // session-thread-only state
         std::atomic<int64_t> cursor{-1};  // getblocks pagination cursor
         std::atomic<int64_t> cursor_ms{0};
+        std::atomic<int64_t> paused_cursor{-1};  // next getblocks height waiting for local height to catch up
         std::atomic<bool> awaiting_inv{false};  // true after we send getblocks, until the inv reply
         // True while this peer is answering our getblocks pages with blocks we still need.
         // Live tip gossip during that catch-up is expected to look like orphans.
@@ -496,6 +497,8 @@ struct P2pNode::Impl {
     static constexpr size_t kMaxBlockRequestsIbd = 16384;
     static constexpr uint64_t kLiveTipGossipWindow = 64;  // one getblocks page
     static constexpr uint64_t kIbdHeightTolerance = 2;
+    static constexpr uint64_t kMaxSyncAhead = 256;        // max blocks getblocks may run ahead of local height
+    static constexpr int64_t kSyncStallResetMs = 10000;   // rewind stalled IBD cursors after 10s without height advance
     struct OrphanEntry {
         std::vector<uint8_t> raw;
         Hash hash{};
@@ -524,7 +527,8 @@ struct P2pNode::Impl {
         int64_t asked_ms = 0;
         uint64_t peer = 0;
     };
-    std::map<Hash, BlockRequest> requested_blocks;  // hashes we asked for with getdata
+    std::map<Hash, BlockRequest> requested_blocks;
+    int64_t last_req_prune_ms = 0;  // hashes we asked for with getdata
     std::atomic<int64_t> last_solicited_block_ms{0};
 
     Impl() {
@@ -928,6 +932,7 @@ struct P2pNode::Impl {
         if (is_inbound) ++inbound; else ++outbound;
         ++sessions;
         auto cleanup = [this, p, is_inbound] {
+            clear_peer_block_requests(p->id);
             {
                 std::lock_guard lock(mu);
                 peers.erase(p->id);
@@ -960,10 +965,25 @@ struct P2pNode::Impl {
     void ask_blocks(const std::shared_ptr<Peer>& p, uint64_t from) {
         std::vector<uint8_t> ask;
         append_u64(ask, from);
+        p->paused_cursor = -1;
         p->cursor = static_cast<int64_t>(from);
         p->cursor_ms = mono_ms();
         p->awaiting_inv = true;
         send(p, "getblocks", ask);
+    }
+
+    void resume_paused_peers() {
+        if (hold_sync.load()) return;
+        const uint64_t limit = local_height() + kMaxSyncAhead;
+        for (const auto& p : ready_peers()) {
+            int64_t next = p->paused_cursor.load();
+            if (next < 0 || p->awaiting_inv.load()) continue;
+            if (static_cast<uint64_t>(next) <= limit) {
+                if (p->paused_cursor.compare_exchange_strong(next, -1)) {
+                    ask_blocks(p, static_cast<uint64_t>(next));
+                }
+            }
+        }
     }
 
     void send_hash_list(const std::shared_ptr<Peer>& p, const char* cmd, const std::vector<Hash>& hashes, size_t chunk) {
@@ -1081,9 +1101,11 @@ struct P2pNode::Impl {
         return cfg.block_bytes && cfg.block_bytes(h).has_value();
     }
 
-    void prune_block_requests_locked(int64_t now, bool ibd) {
+    void prune_block_requests_locked(int64_t now, bool ibd, bool force = false) {
         const int64_t ttl = ibd ? kBlockRequestIbdTtlMs : kBlockRequestTtlMs;
         const size_t cap = ibd ? kMaxBlockRequestsIbd : kMaxBlockRequests;
+        if (!force && requested_blocks.size() <= cap && now - last_req_prune_ms < 1000) return;
+        last_req_prune_ms = now;
         for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
             if (now - it->second.asked_ms > ttl) it = requested_blocks.erase(it);
             else ++it;
@@ -1095,27 +1117,36 @@ struct P2pNode::Impl {
             requested_blocks.erase(oldest);
         }
     }
+    void clear_peer_block_requests(uint64_t peer_id) {
+        std::lock_guard lock(omu);
+        for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
+            if (it->second.peer == peer_id) it = requested_blocks.erase(it);
+            else ++it;
+        }
+    }
+    void clear_stale_block_requests(int64_t now) {
+        std::lock_guard lock(omu);
+        for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
+            if (now - it->second.asked_ms >= kBlockRequestRetryMs) it = requested_blocks.erase(it);
+            else ++it;
+        }
+    }
     void note_block_requests(const std::vector<Hash>& hashes, uint64_t peer) {
         const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now, ibd);
         for (const auto& h : hashes) requested_blocks[h] = BlockRequest{now, peer};
         prune_block_requests_locked(now, ibd);
     }
     bool block_request_in_flight(const Hash& h) {
-        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now, ibd);
         auto it = requested_blocks.find(h);
         return it != requested_blocks.end() && now - it->second.asked_ms < kBlockRequestRetryMs;
     }
     bool take_block_request(const Hash& h) {
         if (h == Hash{}) return false;
-        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
-        prune_block_requests_locked(mono_ms(), ibd);
         return requested_blocks.erase(h) != 0;
     }
     bool node_in_ibd() {
@@ -1258,7 +1289,7 @@ struct P2pNode::Impl {
             if (pit->second.empty()) orphans_by_parent.erase(pit);
         }
         orphans.erase(it);
-        orphan_order.erase(std::remove(orphan_order.begin(), orphan_order.end(), hash), orphan_order.end());
+        while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
     }
 
     bool orphan_waiting_on_parent_ask_locked(const OrphanEntry& orphan) const {
@@ -1506,6 +1537,7 @@ struct P2pNode::Impl {
         } else if (v == BlockVerdict::Ok) {
             note_peer_height(p, payload);
             if (hash != Hash{}) resolve_orphans_for(hash);
+            resume_paused_peers();
             if (solicited) note_solicited_ibd_progress(p);
             else if (p->catching_up.load()) p->last_ibd_progress_ms = mono_ms();
         } else if (v == BlockVerdict::Invalid) {
@@ -2131,9 +2163,17 @@ struct P2pNode::Impl {
                 if (p->awaiting_inv.load() && (!needed.empty() || n < 64)) our_page = p->awaiting_inv.exchange(false);
                 if (our_page && p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
                     if (!needed.empty() && n != 1) note_ibd_progress(p);
-                    if (n >= 64) ask_blocks(p, static_cast<uint64_t>(p->cursor.load()) + 64);
-                    else if (n != 1) {
+                    if (n >= 64) {
+                        uint64_t next_from = static_cast<uint64_t>(p->cursor.load()) + 64;
+                        if (next_from <= local_height() + kMaxSyncAhead) {
+                            ask_blocks(p, next_from);
+                        } else {
+                            p->paused_cursor = static_cast<int64_t>(next_from);
+                            p->cursor_ms = mono_ms();
+                        }
+                    } else if (n != 1) {
                         p->cursor = -1;
+                        p->paused_cursor = -1;
                         if (needed.empty()) p->catching_up = false;
                     }
                 } else if (!needed.empty() && n != 1) {
@@ -2433,6 +2473,9 @@ struct P2pNode::Impl {
         Hash last_tip{};
         int64_t start = mono_ms();
         int64_t last_keep = start, last_local = start, last_all = start, last_save = start, last_getaddr = start;
+        uint64_t last_height_val = local_height();
+        int64_t last_height_ms = start;
+        int64_t last_stall_reset_ms = start;
         while (!stop.load()) {
             std::deque<std::pair<Hash, uint64_t>> items;
             std::deque<uint64_t> jobs;
@@ -2453,6 +2496,24 @@ struct P2pNode::Impl {
                 for (const auto& h : blocks_out)
                     for (const auto& p : ready_peers()) announce_tip_to_peer(p, h, announce_height);
                 int64_t now = mono_ms();
+                {
+                    uint64_t cur_h = local_height();
+                    if (cur_h > last_height_val) {
+                        last_height_val = cur_h;
+                        last_height_ms = now;
+                    }
+                    resume_paused_peers();
+                    if (!hold_sync.load() && behind_median_peers() &&
+                        now - last_height_ms >= kSyncStallResetMs &&
+                        now - last_stall_reset_ms >= kSyncStallResetMs) {
+                        last_stall_reset_ms = now;
+                        clear_stale_block_requests(now);
+                        uint64_t rewind_from = cur_h > 16 ? cur_h - 16 : 0;
+                        for (const auto& p : ready_peers()) {
+                            if (p->est_height.load() > cur_h) ask_blocks(p, rewind_from);
+                        }
+                    }
+                }
                 // New tip (mined here or accepted from a peer): announce it with a one-hash "inv".
                 // Old nodes answer with getdata, so blocks spread without waiting for reconnects.
                 if (cfg.tip_hash) {
@@ -2491,13 +2552,10 @@ struct P2pNode::Impl {
                             send(p, "ping", ping);
                         }
                         if (hold_sync.load()) continue;
-                        if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
-                        std::vector<uint8_t> ask;
-                        append_u64(ask, mine > 32 ? mine - 32 : 0);
-                        p->cursor = static_cast<int64_t>(mine > 32 ? mine - 32 : 0);
-                        p->cursor_ms = now;
-                        p->awaiting_inv = true;
-                        send(p, "getblocks", ask);
+                        if ((p->cursor.load() >= 0 || p->paused_cursor.load() >= 0) &&
+                            now - p->cursor_ms.load() < 30000 &&
+                            now - last_height_ms < kSyncStallResetMs) continue;  // pagination running
+                        ask_blocks(p, mine > 32 ? mine - 32 : 0);
                     }
                 }
                 // Rebroadcast: txs submitted here every 60 s, the whole mempool every 10 min, until mined

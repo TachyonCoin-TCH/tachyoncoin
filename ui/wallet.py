@@ -426,8 +426,13 @@ def _pq_lib_candidates() -> list[Path]:
             root / "build" / "libtachyon_pow.so",
             root / "build-ui" / "libtachyon_pow.so",
             root / "build-release" / "libtachyon_pow.so",
+            root / "build" / "libtachyon_pow.dylib",
+            root / "build-ui" / "libtachyon_pow.dylib",
+            root / "build-release" / "libtachyon_pow.dylib",
         ])
     out.append(Path("/usr/local/lib/libtachyon_pow.so"))
+    out.append(Path("/usr/local/lib/libtachyon_pow.dylib"))
+    out.append(Path("/opt/homebrew/lib/libtachyon_pow.dylib"))
     return out
 
 

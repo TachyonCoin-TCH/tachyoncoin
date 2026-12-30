@@ -8,6 +8,7 @@
 #include <fstream>
 #include "tachyoncoin/demo.hpp"
 #include "tachyoncoin/hashstats.hpp"
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/node.hpp"
 #include "tachyoncoin/p2p.hpp"
 #include "tachyoncoin/snapshot.hpp"
@@ -31,6 +32,12 @@
 #include <thread>
 
 using namespace tachyoncoin;
+
+namespace {
+struct IgnoreSigpipeOnce {
+    IgnoreSigpipeOnce() { tachyoncoin::ignore_sigpipe(); }
+} g_ignore_sigpipe;
+}  // namespace
 
 TEST(Network, MainnetParams) {
     auto mainnet = network_params(NetworkKind::Mainnet);

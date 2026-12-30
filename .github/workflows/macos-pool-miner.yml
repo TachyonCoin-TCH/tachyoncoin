@@ -1,0 +1,84 @@
+name: macOS pool miner
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-14 / macos-13 labels were retired. These are the current
+          # Apple Silicon and Intel macOS runners.
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show host
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu
+          echo "runner arch: ${{ matrix.arch }}"
+          test "$(uname -m)" = "${{ matrix.arch }}" -o "$(uname -m)" = "aarch64"
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install cmake pkg-config openssl@3 libsodium secp256k1 nlohmann-json curl leveldb googletest
+          echo "HOMEBREW_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3):$(brew --prefix)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
+          cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
+            --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
+
+      - name: Wallet default is tchq1
+        run: |
+          ADDR="$(./build/tachyoncoin-wallet keygen --quiet --out "$RUNNER_TEMP/wallet.json")"
+          echo "created $ADDR"
+          case "$ADDR" in
+            tchq1*) ;;
+            *) echo "expected tchq1, got $ADDR"; exit 1 ;;
+          esac
+
+      - name: Unit tests
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 120
+          python3 pool/test_tachyon_pool.py
+
+      - name: Live pool smoke test
+        run: |
+          chmod +x scripts/macos-pool-smoke.sh
+          TACHYON_SMOKE_SECONDS=150 TACHYON_THREADS=2 ./scripts/macos-pool-smoke.sh build
+
+      - name: Pack release artifacts
+        run: |
+          chmod +x scripts/pack-macos-miner.sh
+          mkdir -p dist
+          ./scripts/pack-macos-miner.sh build dist
+          ls -l dist
+          cat dist/*.sha256
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tachyoncoin-miner-macos-${{ matrix.arch }}
+          path: |
+            dist/tachyoncoin-miner-macos-${{ matrix.arch }}.tar.gz
+            dist/tachyoncoin-miner-macos-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error

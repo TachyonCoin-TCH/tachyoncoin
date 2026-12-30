@@ -1,4 +1,5 @@
 #include "tachyoncoin/common.hpp"
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/randomx.hpp"
 #include "tachyoncoin/types.hpp"
 
@@ -55,6 +56,7 @@ int connect_tcp(const std::string& host, uint16_t port) {
     for (auto* p = res; p != nullptr; p = p->ai_next) {
         fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
+        tachyoncoin::set_nosigpipe(fd);
         struct timeval tv {};
         tv.tv_sec = 5;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -90,6 +92,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    tachyoncoin::ignore_sigpipe();
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 

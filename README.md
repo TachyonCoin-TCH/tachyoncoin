@@ -185,6 +185,22 @@ The session protects against passive eavesdropping, including harvest-now-decryp
 
 The mock prover is an Ed25519 signature over the batch statement. It is the stand-in for a later SP1 or RISC Zero prover. Both would consume the same statement.
 
+## Pool mining on a Mac
+
+Pool mining uses `tachyoncoin-pool-miner` and does not download the chain. On a MacBook (Apple Silicon or Intel):
+
+```bash
+bash scripts/install-macos.sh
+```
+
+That installs Homebrew packages if needed, builds the miner, keeps any wallet already in `~/.tachyoncoin`, creates a `tchq1` wallet when none exists, and starts mining to `67.217.243.187:3333`. Pass an address to mine to a wallet you already have:
+
+```bash
+bash scripts/install-macos.sh tchq1YOURADDRESS
+```
+
+`TACHYON_NO_START=1 bash scripts/install-macos.sh` installs without starting. New wallets default to `tchq1`, same as Linux. Details are in [pool/README.md](pool/README.md#mine-to-the-pool-on-macos).
+
 ## Build
 
 Debian/Ubuntu packages:
@@ -199,6 +215,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
+
+On macOS, install the same libraries with Homebrew (`cmake pkg-config openssl@3 libsodium secp256k1 nlohmann-json curl leveldb googletest`) and build with `sysctl -n hw.logicalcpu` in place of `nproc`.
 
 Binaries land in `build/`: `tachyoncoin-node`, `tachyoncoin-wallet`, `tachyon-miner`, and `tachyoncoin-demo`.
 

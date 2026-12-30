@@ -85,6 +85,39 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 `--mode light` (default) uses about 256 MB. Payouts go to the `tchq1...`
 or legacy `tch1...` address you pass.
 
+## Mine to the pool on macOS
+
+Apple Silicon (`arm64`) and Intel (`x86_64`) Macs use the same pool miner.
+The official pool is `67.217.243.187:3333` (also `pool.tachyon-coin.com:3333`).
+
+```sh
+bash scripts/install-macos.sh
+```
+
+The installer uses the Xcode command line tools and Homebrew, builds or
+unpacks the miner, keeps an existing wallet in `~/.tachyoncoin`, creates a
+`tchq1` wallet when that directory has none, checks downloads with
+`shasum -a 256`, and starts:
+
+```sh
+~/tachyoncoin-pool-miner/tachyoncoin-pool-miner --pool 67.217.243.187:3333 --address tchq1... --threads 2 --mode light
+```
+
+From a source checkout you can also build just the miner:
+
+```sh
+brew install cmake pkg-config openssl@3 libsodium secp256k1 nlohmann-json curl leveldb googletest
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(sysctl -n hw.logicalcpu)" --target tachyoncoin-pool-miner tachyoncoin-wallet
+./build/tachyoncoin-wallet keygen --quiet --out ~/.tachyoncoin/miner-wallet.json
+./build/tachyoncoin-pool-miner --pool 67.217.243.187:3333 --address tchq1... --threads 2 --mode light
+```
+
+RandomX JIT on Apple Silicon uses `MAP_JIT` and `pthread_jit_write_protect_np`.
+If a future Mac build cannot enable the JIT, the interpreter still produces
+the same hashes and is slower. Huge pages are optional; mining falls back to
+normal pages when 2 MB superpages are not available.
+
 ## Pool wallet migration to ML-DSA-44
 
 The payout wallet can be an ML-DSA-44 key file (`scheme: ml-dsa-44`, `tchq1` address). `tachyoncoin-wallet transfer` already signs with that scheme. Nonce reconciliation still keys off the address in the active wallet file.

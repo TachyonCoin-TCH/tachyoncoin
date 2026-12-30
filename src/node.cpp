@@ -1,6 +1,7 @@
 #include "tachyoncoin/node.hpp"
 #include "tachyoncoin/fees.hpp"
 #include "tachyoncoin/hashstats.hpp"
+#include "tachyoncoin/netcompat.hpp"
 #include "tachyoncoin/p2p.hpp"
 #include "tachyoncoin/randomx.hpp"
 #include "tachyoncoin/snapshot.hpp"
@@ -5289,6 +5290,7 @@ void serve(int listen_fd, std::shared_ptr<Handle::Shared> shared) {
         if (ready <= 0) continue;
         int fd = accept(listen_fd, nullptr, nullptr);
         if (fd < 0) continue;
+        tachyoncoin::set_nosigpipe(fd);
         // M-3: time out slow or stalled clients.
         timeval io{kRpcIoTimeoutSecs, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof(io));
@@ -5610,6 +5612,7 @@ int bind_listen(const std::string& listen, std::string& bound) {
     if (h == "::1") {
         int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
         if (fd < 0) throw Error("socket");
+        tachyoncoin::set_nosigpipe(fd);
         int yes = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
@@ -5633,6 +5636,7 @@ int bind_listen(const std::string& listen, std::string& bound) {
         throw Error("listen host must be an IP address or localhost, not \"" + host + "\"");
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) throw Error("socket");
+    tachyoncoin::set_nosigpipe(fd);
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { ::close(fd); throw Error(std::string("bind ") + listen); }

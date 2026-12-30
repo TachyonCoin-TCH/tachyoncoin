@@ -13,6 +13,9 @@ jobs:
     name: ${{ matrix.arch }}
     strategy:
       fail-fast: false
+      # One Mac job at a time: GitHub hosted macOS capacity is limited and
+      # queued jobs are cancelled if no runner is acquired.
+      max-parallel: 1
       matrix:
         include:
           # macos-14 / macos-13 labels were retired. These are the current

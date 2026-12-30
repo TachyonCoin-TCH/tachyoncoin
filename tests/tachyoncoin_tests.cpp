@@ -9381,6 +9381,195 @@ TEST(SyncStatus, BehindNodeNeverReportsSynced) {
     auto dir_g = std::filesystem::temp_directory_path() / "tch-sync-status-g";
     std::filesystem::remove_all(dir_v);
     std::filesystem::remove_all(dir_g);
+
+TEST(SnapshotV2, RoundTripAndDeterministicEncoding) {
+    EXPECT_EQ(kSnapshotInterval, 10000u);
+    EXPECT_EQ(kSnapshotsKept, 2u);
+
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-roundtrip";
+    auto snap_path_a = std::filesystem::temp_directory_path() / "tch-snapv2-rt-a.tachsnap";
+    auto snap_path_b = std::filesystem::temp_directory_path() / "tch-snapv2-rt-b.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path_a);
+    std::filesystem::remove(snap_path_b);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    EXPECT_EQ(cfg.snapshot_interval, kSnapshotInterval);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    cfg.genesis.allocations.push_back({encode_address_for(cfg.network, alice.public_key), 100000});
+    genesis = build_genesis(cfg, seq);
+    cfg.genesis_block_hex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    auto node = start(cfg);
+    auto tx = Transaction::transfer(alice.public_key, bob.public_key, 500, node.min_fee(), 0, cfg.chain_id);
+    tx.sign(alice);
+    node.admit(tx);
+    for (int i = 0; i < 6; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    const Block tip = node.tip();
+    const Hash sha_a = node.export_snapshot(snap_path_a.string());
+    const Hash sha_b = node.export_snapshot(snap_path_b.string());
+    node.stop();
+
+    auto bytes_a = read_snapshot_file(snap_path_a.string());
+    auto bytes_b = read_snapshot_file(snap_path_b.string());
+    EXPECT_EQ(bytes_a, bytes_b);
+    EXPECT_EQ(sha_a, sha_b);
+    EXPECT_EQ(sha_a, ChainSnapshotV2::file_sha256(bytes_a));
+
+    auto parsed = ChainSnapshotV2::from_bytes(bytes_a);
+    EXPECT_EQ(parsed.version, kSnapshotFormatVersion);
+    EXPECT_EQ(parsed.network, cfg.network);
+    EXPECT_EQ(parsed.genesis_hash, genesis.hash());
+    EXPECT_EQ(parsed.height, tip.height);
+    EXPECT_EQ(parsed.block_hash, tip.hash());
+    EXPECT_EQ(parsed.state_root, tip.state_root);
+    EXPECT_EQ(parsed.state.root(), tip.state_root);
+    EXPECT_FALSE(parsed.tips.empty());
+    EXPECT_FALSE(parsed.recent_blocks.empty());
+    EXPECT_FALSE(parsed.past_tx_hashes.empty());
+
+    // Re-serializing produces identical deterministic bytes.
+    EXPECT_EQ(parsed.to_bytes(), bytes_a);
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path_a);
+    std::filesystem::remove(snap_path_b);
+}
+
+TEST(SnapshotV2, CorruptedHashRejected) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt";
+    auto dst = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt-dst";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 4; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    auto orig = read_snapshot_file(snap_path.string());
+    ASSERT_GT(orig.size(), 64u);
+
+    auto bad_body = orig;
+    bad_body[20] ^= 0xff;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_body), Error);
+
+    auto bad_hash = orig;
+    bad_hash[bad_hash.size() - 1] ^= 0x01;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_hash), Error);
+
+    write_snapshot_file_atomic(snap_path.string(), bad_hash);
+    auto dst_cfg = cfg;
+    dst_cfg.data_dir = dst.string();
+    EXPECT_THROW(import_snapshot(dst_cfg, snap_path.string()), Error);
+    EXPECT_FALSE(std::filesystem::exists(dst));
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, StateRootMismatchRejected) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-root";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-root.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 4; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    auto parsed = ChainSnapshotV2::from_bytes(read_snapshot_file(snap_path.string()));
+
+    // Case 1: state_root field disagrees with State::root().
+    auto bad_root = parsed;
+    bad_root.state_root[0] ^= 0xff;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_root.to_bytes()), Error);
+
+    // Case 2: state and state_root agree with each other, but disagree with tip header offset 100.
+    auto bad_state = parsed;
+    auto fake_acct = Keypair::generate();
+    bad_state.state.accounts[fake_acct.public_key].balance = 999999;
+    bad_state.state_root = bad_state.state.root();
+    EXPECT_NE(bad_state.state_root, parsed.state_root);
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_state.to_bytes()), Error);
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, ImportRefusesNonEmptyDataDir) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty-src";
+    auto dst = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty-dst";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 3; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    std::filesystem::create_directories(dst);
+    {
+        std::ofstream sentinel(dst / "keep.txt");
+        sentinel << "do-not-overwrite";
+    }
+    auto dst_cfg = cfg;
+    dst_cfg.data_dir = dst.string();
+    EXPECT_THROW(import_snapshot(dst_cfg, snap_path.string()), Error);
+    EXPECT_TRUE(std::filesystem::exists(dst / "keep.txt"));
+    EXPECT_FALSE(std::filesystem::exists(dst / "chain.leveldb"));
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, AutomaticSnapshotsAndRetentionOfTwo) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-auto";
+    std::filesystem::remove_all(dir);
+
     auto seq = Keypair::generate();
     auto prover = Keypair::generate();
     auto faucet = Keypair::generate();
@@ -9427,4 +9616,197 @@ TEST(SyncStatus, BehindNodeNeverReportsSynced) {
     liar.shutdown();
     std::filesystem::remove_all(dir_v);
     std::filesystem::remove_all(dir_g);
+
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+    cfg.snapshot_interval = 4;
+
+    auto node = start(cfg);
+    for (int i = 0; i < 13; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.stop();
+
+    auto snap_dir = (dir / "snapshots").string();
+    auto heights = list_snapshot_file_heights(snap_dir);
+    ASSERT_EQ(heights.size(), kSnapshotsKept);
+    EXPECT_EQ(heights[0], 8u);
+    EXPECT_EQ(heights[1], 12u);
+
+    auto raw12 = read_snapshot_file(snapshot_file_path(snap_dir, 12));
+    auto snap12 = ChainSnapshotV2::from_bytes(raw12);
+    EXPECT_EQ(snap12.height, 12u);
+
+    // Ensure node secrets/config are not present in snapshot bytes.
+    std::string raw_str(raw12.begin(), raw12.end());
+    EXPECT_EQ(raw_str.find(hex_encode(seq.secret)), std::string::npos);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SnapshotV2, LoadAndValidateSubsequentBlocksMatchesGenesisNode) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-snapv2-sync-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-snapv2-sync-b";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-sync.tachsnap";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+
+    auto cfg_a = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    cfg_a.genesis.allocations.push_back({encode_address_for(cfg_a.network, alice.public_key), 200000});
+    auto genesis = build_genesis(cfg_a, seq);
+    cfg_a.genesis_block_hex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg_a.snapshot_recent_window = 6;
+
+    auto node_a = start(cfg_a);
+    // Transfer at an early height that will fall BEFORE snapshot base_height.
+    Transaction tx1 = Transaction::transfer(alice.public_key, bob.public_key, 1000, node_a.min_fee(), 0, cfg_a.chain_id);
+    tx1.sign(alice);
+    node_a.admit(tx1);
+    node_a.testing_force_mine(1'700'000'005'000);
+
+    uint64_t t_ms = 1'700'000'010'000;
+    while (node_a.tip().height < 12) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+    const Block snap_tip = node_a.tip();
+    node_a.export_snapshot(snap_path.string());
+
+    // Import into empty dir_b.
+    auto cfg_b = cfg_a;
+    cfg_b.data_dir = dir_b.string();
+    auto imported = import_snapshot(cfg_b, snap_path.string());
+    EXPECT_EQ(imported.height, snap_tip.height);
+    EXPECT_EQ(imported.block_hash, snap_tip.hash());
+    EXPECT_EQ(imported.state_root, snap_tip.state_root);
+    EXPECT_GT(imported.base_height, 1u);
+
+    // Confirm blocks before base_height are not present in dir_b's LevelDB.
+    {
+        Store st_b((dir_b / "chain.leveldb").string());
+        EXPECT_TRUE(st_b.get_block(0).has_value());
+        EXPECT_FALSE(st_b.get_block(1).has_value());
+        EXPECT_TRUE(st_b.get_block(imported.base_height).has_value());
+        EXPECT_TRUE(st_b.get_block(imported.height).has_value());
+        EXPECT_TRUE(st_b.snapshot_meta().has_value());
+    }
+
+    auto node_b = start(cfg_b);
+    EXPECT_EQ(node_b.tip().hash(), node_a.tip().hash());
+    EXPECT_EQ(node_b.tip().state_root, node_a.tip().state_root);
+    EXPECT_EQ(node_b.tip_work(), node_a.tip_work());
+    EXPECT_EQ(node_b.account(bob.public_key).balance, 1000u);
+
+    // Duplicate transaction from before base_height must be rejected on node_b.
+    EXPECT_FALSE(node_b.testing_admit(tx1, 1, false).empty());
+
+    // Submit a new transaction on node_a and mine 5 subsequent blocks; feed each to node_b.
+    Transaction tx2 = Transaction::transfer(alice.public_key, bob.public_key, 2500, node_a.min_fee(), 1, cfg_a.chain_id);
+    tx2.sign(alice);
+    node_a.admit(tx2);
+
+    for (int i = 0; i < 5; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+        Block next_blk = node_a.tip();
+        EXPECT_EQ(node_b.testing_accept(next_blk), "extended");
+        EXPECT_EQ(node_b.tip().hash(), node_a.tip().hash());
+        EXPECT_EQ(node_b.tip().state_root, node_a.tip().state_root);
+        EXPECT_EQ(node_b.tip_work(), node_a.tip_work());
+    }
+    EXPECT_EQ(node_b.account(bob.public_key).balance, 3500u);
+    EXPECT_EQ(node_b.account(alice.public_key).balance, node_a.account(alice.public_key).balance);
+    EXPECT_EQ(node_b.supply(), node_a.supply());
+
+    const Hash final_hash = node_b.tip().hash();
+    const Hash final_root = node_b.tip().state_root;
+    node_a.stop();
+    node_b.stop();
+
+    // Restart node_b from its snapshot-imported datadir and confirm clean recovery.
+    auto node_b2 = start(cfg_b);
+    EXPECT_EQ(node_b2.tip().hash(), final_hash);
+    EXPECT_EQ(node_b2.tip().state_root, final_root);
+    EXPECT_FALSE(node_b2.testing_admit(tx1, 1, false).empty());
+    node_b2.stop();
+
+    // Corrupting the LevelDB snapshot on a snapshot-imported datadir must throw,
+    // never silently falling back to missing history.
+    {
+        Store st_b((dir_b / "chain.leveldb").string());
+        for (uint64_t h : st_b.snapshot_heights()) {
+            st_b.put_snapshot(h, std::vector<uint8_t>{'b', 'a', 'd'});
+        }
+    }
+    EXPECT_THROW(start(cfg_b), Error);
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, CliExportAndLoadSnapshot) {
+    std::string bin = std::string(TACHYONCOIN_SOURCE_DIR) + "/build/tachyoncoin-node";
+    if (!std::filesystem::exists(bin)) GTEST_SKIP() << "tachyoncoin-node binary is not built";
+
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-snapv2-cli-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-snapv2-cli-b";
+    auto cfg_a_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli-a.toml";
+    auto cfg_b_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli-b.toml";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli.tachsnap";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(cfg_a_path);
+    std::filesystem::remove(cfg_b_path);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    auto toml_a = dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1);
+    auto toml_b = dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1);
+    {
+        std::ofstream out(cfg_a_path);
+        out << toml_a;
+    }
+    {
+        std::ofstream out(cfg_b_path);
+        out << toml_b;
+    }
+
+    auto node_a = start(NodeConfig::from_toml(toml_a));
+    for (int i = 0; i < 4; ++i) node_a.testing_force_mine(1'700'000'000'000 + i * 1000);
+    const Hash tip_hash = node_a.tip().hash();
+    const Hash state_root = node_a.tip().state_root;
+    node_a.stop();
+
+    std::string export_cmd = bin + " --config " + cfg_a_path.string() + " --export-snapshot " + snap_path.string();
+    ASSERT_EQ(std::system(export_cmd.c_str()), 0);
+    ASSERT_TRUE(std::filesystem::exists(snap_path));
+
+    std::string load_cmd = bin + " --config " + cfg_b_path.string() + " --load-snapshot " + snap_path.string();
+    ASSERT_EQ(std::system(load_cmd.c_str()), 0);
+
+    auto node_b = start(NodeConfig::from_toml(toml_b));
+    EXPECT_EQ(node_b.tip().hash(), tip_hash);
+    EXPECT_EQ(node_b.tip().state_root, state_root);
+    node_b.stop();
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(cfg_a_path);
+    std::filesystem::remove(cfg_b_path);
+    std::filesystem::remove(snap_path);
 }

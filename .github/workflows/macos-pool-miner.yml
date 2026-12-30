@@ -9,6 +9,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  linux-probe:
+    name: linux-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Show host
+        run: |
+          echo "linux hosted runner probe"
+          uname -a
+
   macos:
     name: ${{ matrix.arch }}
     strategy:

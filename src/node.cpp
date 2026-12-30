@@ -2110,6 +2110,32 @@ public:
     }
 
     Hash ancestor_hash(Hash start, uint64_t height) const {
+        // Fast RAM walk via ghostdag + known_height avoids reading up to 2,112
+        // pruned block bodies from LevelDB on every RandomX block.
+        if (auto sh = all_blocks.known_height(start)) {
+            Hash cur = start;
+            uint64_t cur_h = *sh;
+            bool ram_ok = true;
+            while (cur_h > height) {
+                auto gd = ghostdag.find(cur);
+                if (gd == ghostdag.end() || gd->second.selected_parent == Hash{}) {
+                    ram_ok = false;
+                    break;
+                }
+                Hash next = gd->second.selected_parent;
+                auto nh = all_blocks.known_height(next);
+                if (!nh || *nh >= cur_h) {
+                    ram_ok = false;
+                    break;
+                }
+                cur = next;
+                cur_h = *nh;
+            }
+            if (ram_ok) {
+                if (cur_h != height) throw Error("chain does not contain height");
+                return cur;
+            }
+        }
         auto it = all_blocks.find(start);
         if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
         const Block* cursor = &it->second;
@@ -2599,9 +2625,11 @@ public:
             if (!extend_selected_chain_suffix(old_virtual, new_suffix)) install_selected_chain(new_virtual);
             return;
         }
+        const uint64_t hi_cp = highest_checkpoint(cfg.network);
+        const bool allow_deep_ibd_reorg = syncing_with_peers() && hi_cp > 0 && *old_h_opt < hi_cp;
         while (old_h > new_h && old_cur != Hash{} && old_cur != new_cur) {
             old_suffix.push_back(old_cur);
-            if (old_suffix.size() > kMaxReorgDepth) {
+            if (!allow_deep_ibd_reorg && old_suffix.size() > kMaxReorgDepth) {
                 log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
                 return;
             }
@@ -2614,7 +2642,7 @@ public:
         while (old_cur != new_cur && old_cur != Hash{} && new_cur != Hash{}) {
             old_suffix.push_back(old_cur);
             new_suffix.push_back(new_cur);
-            if (old_suffix.size() > kMaxReorgDepth) {
+            if (!allow_deep_ibd_reorg && old_suffix.size() > kMaxReorgDepth) {
                 log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
                 return;
             }
@@ -4516,6 +4544,10 @@ Block build_genesis(const NodeConfig& cfg, const Keypair& sequencer) {
 }
 
 struct Handle::Shared {
+    struct VerifiedPow {
+        Hash seed{};
+        uint32_t bits = 0;
+    };
     std::mutex mu;
     std::condition_variable cv;
     std::atomic<bool> stop{false};
@@ -4525,6 +4557,30 @@ struct Handle::Shared {
     std::unique_ptr<P2pNode> p2p;
     int listen_fd = -1;
     bool ignore_peer_txs = false;
+
+    std::mutex pow_cache_mu;
+    std::map<Hash, VerifiedPow> verified_pow;
+    std::deque<Hash> verified_pow_order;
+
+    void note_verified_pow(const Hash& hash, const Hash& seed, uint32_t bits) {
+        std::lock_guard lk(pow_cache_mu);
+        if (verified_pow.emplace(hash, VerifiedPow{seed, bits}).second) {
+            verified_pow_order.push_back(hash);
+            while (verified_pow_order.size() > 4096) {
+                verified_pow.erase(verified_pow_order.front());
+                verified_pow_order.pop_front();
+            }
+        }
+    }
+
+    bool take_verified_pow(const Hash& hash, const Hash& seed, uint32_t bits) {
+        std::lock_guard lk(pow_cache_mu);
+        auto it = verified_pow.find(hash);
+        if (it == verified_pow.end()) return false;
+        bool ok = (it->second.seed == seed && it->second.bits == bits);
+        verified_pow.erase(it);
+        return ok;
+    }
 };
 
 namespace {
@@ -6399,13 +6455,40 @@ Handle start(NodeConfig cfg) {
             if (it == shared->node->all_blocks.end()) return std::optional<std::vector<uint8_t>>{};
             return std::optional<std::vector<uint8_t>>{it->second.to_bytes()};
         };
+        pc.preverify_block = [shared](const std::vector<uint8_t>& raw) {
+            try {
+                Block block = Block::from_bytes(raw);
+                Hash hash = block.hash();
+                Hash seed{};
+                {
+                    std::lock_guard lock(shared->mu);
+                    auto& n = *shared->node;
+                    if (!n.randomx_active(block.height) || n.all_blocks.count(hash)) return;
+                    const uint64_t seed_h = randomx_seed_height(block.height, n.cfg.consensus.randomx_activation_height);
+                    if (n.all_blocks.count(block.parent)) {
+                        seed = n.randomx_seed_for(block.height, block.parent);
+                    } else if (n.virtual_tip != Hash{} && !n.blocks.empty() && seed_h <= n.tip().height &&
+                               block.height <= n.tip().height + 1024) {
+                        seed = n.ancestor_hash(n.virtual_tip, seed_h);
+                    } else {
+                        return;
+                    }
+                }
+                auto header = block.pow_preimage();
+                if (randomx_header_meets(seed, header.data(), header.size(), block.bits)) {
+                    shared->note_verified_pow(hash, seed, block.bits);
+                }
+            } catch (...) {
+            }
+        };
         pc.on_block = [shared](const std::vector<uint8_t>& raw) {
             try {
                 Block block = Block::from_bytes(raw);
+                Hash hash = block.hash();
                 detail::Node::PowJob pow;
                 {
                     std::lock_guard lock(shared->mu);
-                    if (shared->node->all_blocks.count(block.hash())) return BlockVerdict::Ok;
+                    if (shared->node->all_blocks.count(hash)) return BlockVerdict::Ok;
                     // Missing parents are an orphan, not a validation failure. Skip RandomX/SHA
                     // until the parents are present so an orphan flood cannot pin hashing threads.
                     if (!shared->node->parents_known(block)) return BlockVerdict::Orphan;
@@ -6413,7 +6496,9 @@ Handle start(NodeConfig cfg) {
                     // RandomX/SHA hash itself runs unlocked so RPC can still answer.
                     pow = shared->node->pow_job(block);
                 }
-                detail::Node::verify_pow_job(pow);
+                if (!pow.randomx || !shared->take_verified_pow(hash, pow.seed, pow.bits)) {
+                    detail::Node::verify_pow_job(pow);
+                }
                 std::lock_guard lock(shared->mu);
                 shared->node->accept_block(std::move(block), true, true);
                 shared->cv.notify_all();

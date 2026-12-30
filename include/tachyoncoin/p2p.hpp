@@ -108,6 +108,8 @@ struct P2pConfig {
     std::function<std::optional<std::vector<uint8_t>>(const Hash&)> block_bytes;
     std::function<bool(const Hash&)> have_block;  // optional; falls back to block_bytes when unset
     std::function<BlockVerdict(const std::vector<uint8_t>&)> on_block;
+    // Optional unlocked PoW pre-verification run on worker threads during IBD.
+    std::function<void(const std::vector<uint8_t>&)> preverify_block;
     // Validate and admit a raw tx a peer sent. Must set hash_out when the bytes parse.
     std::function<TxVerdict(const std::vector<uint8_t>& raw, uint64_t peer_id, Hash& hash_out)> on_tx;
     std::function<bool(const Hash&)> have_tx;

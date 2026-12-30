@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -434,6 +435,55 @@ struct P2pNode::Impl {
     P2pIdentity identity{};
     std::atomic<int> handshakes{0};
 
+    struct PowTask {
+        std::vector<uint8_t> raw;
+        std::shared_ptr<std::promise<void>> done;
+    };
+    std::mutex pow_mu;
+    std::condition_variable pow_cv;
+    std::deque<PowTask> pow_queue;
+
+    void pow_worker_loop() {
+        while (!stop.load()) {
+            PowTask task;
+            {
+                std::unique_lock lk(pow_mu);
+                pow_cv.wait(lk, [&] { return stop.load() || !pow_queue.empty(); });
+                if (stop.load()) break;
+                task = std::move(pow_queue.front());
+                pow_queue.pop_front();
+            }
+            try {
+                if (cfg.preverify_block) cfg.preverify_block(task.raw);
+            } catch (...) {
+            }
+            if (task.done) task.done->set_value();
+        }
+        std::deque<PowTask> leftover;
+        {
+            std::lock_guard lk(pow_mu);
+            leftover.swap(pow_queue);
+        }
+        for (auto& t : leftover) {
+            if (t.done) t.done->set_value();
+        }
+    }
+
+    std::future<void> submit_pow_preverify(const std::vector<uint8_t>& raw) {
+        auto prom = std::make_shared<std::promise<void>>();
+        auto fut = prom->get_future();
+        {
+            std::lock_guard lk(pow_mu);
+            if (stop.load() || pow_queue.size() >= 256) {
+                prom->set_value();
+                return fut;
+            }
+            pow_queue.push_back(PowTask{raw, prom});
+        }
+        pow_cv.notify_one();
+        return fut;
+    }
+
     std::mutex qmu;
     std::condition_variable qcv;
     std::deque<std::pair<Hash, uint64_t>> queue;
@@ -497,7 +547,7 @@ struct P2pNode::Impl {
     static constexpr size_t kMaxBlockRequestsIbd = 16384;
     static constexpr uint64_t kLiveTipGossipWindow = 64;  // one getblocks page
     static constexpr uint64_t kIbdHeightTolerance = 2;
-    static constexpr uint64_t kMaxSyncAhead = 256;        // max blocks getblocks may run ahead of local height
+    static constexpr uint64_t kMaxSyncAhead = 512;        // max blocks getblocks may run ahead of local height
     static constexpr int64_t kSyncStallResetMs = 10000;   // rewind stalled IBD cursors after 10s without height advance
     struct OrphanEntry {
         std::vector<uint8_t> raw;
@@ -2043,10 +2093,32 @@ struct P2pNode::Impl {
         p->local_version = version;
         if (!send(p, "version", version)) return;
         bool version_done = false;
+        struct PendingBlock {
+            std::vector<uint8_t> raw;
+            std::future<void> ready;
+        };
+        std::deque<PendingBlock> pending_blocks;
+        auto drain_pending = [&](bool all) {
+            while (!pending_blocks.empty()) {
+                if (!all && pending_blocks.front().ready.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                    break;
+                pending_blocks.front().ready.wait();
+                auto raw = std::move(pending_blocks.front().raw);
+                pending_blocks.pop_front();
+                handle_block_bytes(p, raw);
+            }
+        };
+        auto sock_readable = [&]() -> bool {
+            if (fd < 0) return false;
+            pollfd pfd{fd, POLLIN, 0};
+            return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+        };
         while (!stop.load()) {
+            if (!pending_blocks.empty() && !sock_readable()) drain_pending(true);
             std::string name;
             std::vector<uint8_t> payload;
             if (!read_frame(fd, name, payload, p)) break;
+            if (name != "block" && !pending_blocks.empty()) drain_pending(true);
             char cmd[13]{};
             std::memcpy(cmd, name.c_str(), std::min<size_t>(12, name.size()));
             (void)cmd;
@@ -2195,7 +2267,17 @@ struct P2pNode::Impl {
                     }
                 }
             } else if (name == "block" && cfg.on_block && !hold_sync.load()) {
-                handle_block_bytes(p, payload);
+                if (cfg.preverify_block && peer_ibd_sync(p)) {
+                    auto fut = submit_pow_preverify(payload);
+                    pending_blocks.push_back(PendingBlock{std::move(payload), std::move(fut)});
+                    drain_pending(false);
+                    if (pending_blocks.size() >= 32) {
+                        pending_blocks.front().ready.wait();
+                        drain_pending(false);
+                    }
+                } else {
+                    handle_block_bytes(p, payload);
+                }
             } else if (name == "getaddr") {
                 reply_addr(p);
             } else if (name == "addr" && payload.size() >= 4) {
@@ -2633,6 +2715,14 @@ void P2pNode::start() {
     impl_->track(std::thread([this] { impl_->accept_loop(); }));
     impl_->track(std::thread([this] { impl_->maintain(); }));
     impl_->track(std::thread([this] { impl_->relay_loop(); }));
+    if (impl_->cfg.preverify_block) {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n < 2) n = 2;
+        if (n > 8) n = 8;
+        for (unsigned i = 0; i < n; ++i) {
+            impl_->track(std::thread([this] { impl_->pow_worker_loop(); }));
+        }
+    }
 }
 
 void P2pNode::announce_tx(const Hash& hash, uint64_t from_peer) {
@@ -2718,6 +2808,7 @@ P2pStats P2pNode::stats() const {
 void P2pNode::stop() {
     if (!impl_ || impl_->stop.exchange(true)) return;
     impl_->qcv.notify_all();
+    impl_->pow_cv.notify_all();
     if (impl_->listen_fd >= 0) {
         ::shutdown(impl_->listen_fd, SHUT_RDWR);
         ::close(impl_->listen_fd);

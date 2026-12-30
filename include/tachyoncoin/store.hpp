@@ -43,6 +43,8 @@ public:
     void delete_snapshot(uint64_t height);
     void put_snapshot_tip(uint64_t height);
     std::optional<uint64_t> snapshot_tip() const;
+    void put_snapshot_meta(const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> snapshot_meta() const;
 
 private:
     struct Impl;

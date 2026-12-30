@@ -142,6 +142,7 @@ struct NodeConfig {
     std::optional<BridgeConfig> bridge;
     bool is_leader() const;
     bool testing_hold_block_sync = false;  // test-only: handshake without downloading blocks
+    std::map<uint64_t, Hash> testing_checkpoints;  // test-only: extra checkpoints by height
     static NodeConfig from_toml(const std::string& text);
 };
 

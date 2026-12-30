@@ -238,6 +238,7 @@ public:
     std::map<Hash, GhostdagData> ghostdag;
     mutable std::map<Hash, State> dag_states;
     std::set<Hash> dag_tips;
+    std::set<Hash> checkpoint_rejected;  // blocks whose selected chain misses a post-DAG checkpoint
     Hash virtual_tip{};
     Hash genesis_hash{};
     std::vector<MempoolTx> mempool;
@@ -770,6 +771,7 @@ public:
         ghostdag.clear();
         dag_states.clear();
         dag_tips.clear();
+        checkpoint_rejected.clear();
         virtual_tip = Hash{};
         included.clear();
         receipts.clear();
@@ -1542,6 +1544,14 @@ public:
         blocks[height] = std::move(block);
     }
 
+    std::optional<Hash> node_checkpoint_hash(uint64_t height) const {
+        if (!cfg.testing_checkpoints.empty()) {
+            auto it = cfg.testing_checkpoints.find(height);
+            if (it != cfg.testing_checkpoints.end()) return it->second;
+        }
+        return checkpoint_hash(cfg.network, height);
+    }
+
     bool dag_active(uint64_t height) const {
         return cfg.consensus.dag_activation_height != kDagNever && height >= cfg.consensus.dag_activation_height;
     }
@@ -1690,9 +1700,10 @@ public:
             auto it = ghostdag.find(t);
             Hash w = it == ghostdag.end() ? Hash{} : it->second.blue_work;
             // Tip work includes the tip's own work so a child always beats its parent.
+            if (checkpoint_rejected.count(t)) continue;
             auto bit = all_blocks.find(t);
             if (bit != all_blocks.end()) {
-                if (auto expect = checkpoint_hash(cfg.network, bit->second.height)) {
+                if (auto expect = node_checkpoint_hash(bit->second.height)) {
                     if (t != *expect) continue;
                 }
                 w = add_work(w, block_work(bit->second.bits));
@@ -2516,6 +2527,13 @@ public:
         if (wit != ghostdag.end()) parent_work = wit->second.blue_work;
         work[hash] = add_work(gd.blue_work, block_work(block.bits));
         (void)parent_work;
+        {
+            bool cp_bad = checkpoint_rejected.count(gd.selected_parent) != 0;
+            if (!cp_bad) {
+                if (auto expect = node_checkpoint_hash(block.height); expect && hash != *expect) cp_bad = true;
+            }
+            if (cp_bad) checkpoint_rejected.insert(hash);
+        }
         note_tip(hash, parents);
         note_block_indexes(hash, gd);
         if (persist_accept) persist_dag_meta(hash);
@@ -2608,7 +2626,7 @@ public:
             for (const auto& h : suffix) {
                 auto h_opt = height_of(h);
                 if (!h_opt) continue;
-                if (auto expect = checkpoint_hash(cfg.network, *h_opt)) {
+                if (auto expect = node_checkpoint_hash(*h_opt)) {
                     if (h != *expect) return true;
                 }
             }
@@ -2658,7 +2676,7 @@ public:
         std::reverse(new_suffix.begin(), new_suffix.end());
         for (const auto& h : old_suffix) {
             auto h_opt = height_of(h);
-            if (h_opt && checkpoint_hash(cfg.network, *h_opt)) {
+            if (h_opt && node_checkpoint_hash(*h_opt)) {
                 log_line("warn", "refusing DAG reorg across a checkpoint");
                 return;
             }

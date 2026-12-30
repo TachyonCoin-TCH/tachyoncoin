@@ -4606,6 +4606,93 @@ TEST(Phase4, BoundedMergesetAndGhostdagMatchFullReferenceAtScale) {
     EXPECT_LT(late_max_visited, 80u);
 }
 
+TEST(Phase4, PostDagCheckpointAllowsParallelSiblingAndBlocksForks) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-dag-cp-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-dag-cp-b";
+    auto dir_c = std::filesystem::temp_directory_path() / "tch-dag-cp-c";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text_a = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg_a = NodeConfig::from_toml(text_a);
+    auto genesis = build_genesis(cfg_a, seq);
+    std::string ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto make_cfg = [&](const std::filesystem::path& d) {
+        return NodeConfig::from_toml(dag_toml(d, seq, prover, faucet, fed, ghex, 1));
+    };
+
+    // Build shared prefix 1..4 on node A, then mine block 5a (the checkpoint) on A
+    // and a parallel sibling 5b (plus heavier fork 6b, 7b) on node B.
+    std::vector<Block> prefix;
+    Block block_5a, block_5b, block_6b, block_7b, block_6_merged;
+    {
+        auto node_a = start(make_cfg(dir_a));
+        auto node_b = start(make_cfg(dir_b));
+        for (int i = 1; i <= 4; ++i) {
+            node_a.testing_force_mine(1'700'000'000'000 + i * 1000);
+            Block b = node_a.tip();
+            prefix.push_back(b);
+            node_b.testing_accept(b);
+        }
+        node_a.testing_force_mine(1'700'000'005'000);
+        block_5a = node_a.tip();
+        node_b.testing_force_mine(1'700'000'005'500);
+        block_5b = node_b.tip();
+        ASSERT_NE(block_5a.hash(), block_5b.hash());
+        ASSERT_EQ(block_5a.height, 5u);
+        ASSERT_EQ(block_5b.height, 5u);
+
+        // Node A (un-checkpointed reference) accepts parallel sibling 5b and merges {5a, 5b} into block 6.
+        node_a.testing_accept(block_5b);
+        node_a.testing_force_mine(1'700'000'006'000);
+        block_6_merged = node_a.tip();
+        ASSERT_EQ(block_6_merged.height, 6u);
+
+        // Node B builds a heavier competing chain 5b -> 6b -> 7b that omits checkpoint 5a.
+        node_b.testing_force_mine(1'700'000'006'500);
+        block_6b = node_b.tip();
+        node_b.testing_force_mine(1'700'000'007'500);
+        block_7b = node_b.tip();
+    }
+
+    // Now start Node C with a checkpoint at height 5 = block_5a.hash().
+    auto cfg_c = make_cfg(dir_c);
+    cfg_c.testing_checkpoints[5] = block_5a.hash();
+    {
+        auto node_c = start(cfg_c);
+        for (const auto& b : prefix) node_c.testing_accept(b);
+        node_c.testing_accept(block_5a);
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 1. Parallel DAG sibling 5b at checkpoint height 5 MUST be accepted into the DAG
+        //    (not rejected) and must NOT replace 5a as tip.
+        EXPECT_NO_THROW(node_c.testing_accept(block_5b));
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 2. A heavier fork 5b -> 6b -> 7b that misses checkpoint 5a MUST be refused
+        //    from taking over the selected chain.
+        EXPECT_NO_THROW(node_c.testing_accept(block_6b));
+        EXPECT_NO_THROW(node_c.testing_accept(block_7b));
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 3. The canonical block 6 merging {5a, 5b} MUST connect cleanly and match
+        //    the un-checkpointed reference node's exact state root and tip hash.
+        EXPECT_NO_THROW(node_c.testing_accept(block_6_merged));
+        EXPECT_EQ(node_c.tip().hash(), block_6_merged.hash());
+        EXPECT_EQ(node_c.tip().state_root, block_6_merged.state_root);
+    }
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+}
+
 TEST(ColdStart, SnapshotRoundTripAndCorruptFallback) {
     auto dir = std::filesystem::temp_directory_path() / "tch-cold-snap";
     std::filesystem::remove_all(dir);

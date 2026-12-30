@@ -1,12 +1,11 @@
 name: macOS pool miner
 
 on:
-  push:
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: macos-pool-miner-${{ github.workflow }}-${{ github.ref }}
+  group: macos-pool-miner-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:

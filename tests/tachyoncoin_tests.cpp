@@ -4648,17 +4648,28 @@ TEST(Phase4, PostDagCheckpointAllowsParallelSiblingAndBlocksForks) {
         ASSERT_EQ(block_5a.height, 5u);
         ASSERT_EQ(block_5b.height, 5u);
 
-        // Node A (un-checkpointed reference) accepts parallel sibling 5b and merges {5a, 5b} into block 6.
-        node_a.testing_accept(block_5b);
-        node_a.testing_force_mine(1'700'000'006'000);
-        block_6_merged = node_a.tip();
-        ASSERT_EQ(block_6_merged.height, 6u);
+        // GHOSTDAG breaks equal-work ties by lower hash. Assign the lower-hash sibling
+        // as canonical checkpoint 5a so the un-checkpointed reference node's merged
+        // block 6 selects 5a (not 5b) as its selected parent, matching real checkpoints.
+        Handle* canon = &node_a;
+        Handle* fork = &node_b;
+        if (block_5b.hash() < block_5a.hash()) {
+            std::swap(canon, fork);
+            std::swap(block_5a, block_5b);
+        }
 
-        // Node B builds a heavier competing chain 5b -> 6b -> 7b that omits checkpoint 5a.
-        node_b.testing_force_mine(1'700'000'006'500);
-        block_6b = node_b.tip();
-        node_b.testing_force_mine(1'700'000'007'500);
-        block_7b = node_b.tip();
+        // Un-checkpointed reference node accepts parallel sibling 5b and merges {5a, 5b} into block 6.
+        canon->testing_accept(block_5b);
+        canon->testing_force_mine(1'700'000'006'000);
+        block_6_merged = canon->tip();
+        ASSERT_EQ(block_6_merged.height, 6u);
+        ASSERT_EQ(block_6_merged.parent, block_5a.hash());
+
+        // Competing node builds a heavier chain 5b -> 6b -> 7b that omits checkpoint 5a.
+        fork->testing_force_mine(1'700'000'006'500);
+        block_6b = fork->tip();
+        fork->testing_force_mine(1'700'000'007'500);
+        block_7b = fork->tip();
     }
 
     // Now start Node C with a checkpoint at height 5 = block_5a.hash().
@@ -4688,9 +4699,26 @@ TEST(Phase4, PostDagCheckpointAllowsParallelSiblingAndBlocksForks) {
         EXPECT_EQ(node_c.tip().state_root, block_6_merged.state_root);
     }
 
+    // 4. Regression check for all-ineligible DAG tips: if a node checkpoints 5b instead,
+    //    accepting block_6_merged (whose selected parent is 5a) leaves every DAG tip
+    //    checkpoint-rejected; the node must keep 5b as tip without clearing the selected chain.
+    auto dir_d = std::filesystem::temp_directory_path() / "tch-dag-cp-d";
+    std::filesystem::remove_all(dir_d);
+    auto cfg_d = make_cfg(dir_d);
+    cfg_d.testing_checkpoints[5] = block_5b.hash();
+    {
+        auto node_d = start(cfg_d);
+        for (const auto& b : prefix) node_d.testing_accept(b);
+        node_d.testing_accept(block_5b);
+        EXPECT_NO_THROW(node_d.testing_accept(block_5a));
+        EXPECT_NO_THROW(node_d.testing_accept(block_6_merged));
+        EXPECT_EQ(node_d.tip().hash(), block_5b.hash());
+    }
+
     std::filesystem::remove_all(dir_a);
     std::filesystem::remove_all(dir_b);
     std::filesystem::remove_all(dir_c);
+    std::filesystem::remove_all(dir_d);
 }
 
 TEST(ColdStart, SnapshotRoundTripAndCorruptFallback) {

@@ -53,9 +53,9 @@ struct ConsensusConfig {
     uint64_t stark_activation_height = kStarkActivationHeight;  // Phase 3: native STARK verifier, rollups, shielded pool
     uint64_t dag_activation_height = kDagActivationHeight;  // Phase 4: GHOSTDAG BlockDAG
     // Security v2 hardening (full-blue-set GHOSTDAG k-cluster, canonical DAG parent lists,
-    // 15-minute future timestamp cap). Mainnet activates at 35000 so historical blocks replay cleanly;
+    // 15-minute future timestamp cap). Mainnet activates at 38435 so historical blocks replay cleanly;
     // regtest/unit tests default to 1.
-    uint64_t security_v2_activation_height = 35000;
+    uint64_t security_v2_activation_height = kMainnetSecurityV2Height;
     // STARK public-input v2 + ML-DSA-44 ctx "TachyonCoin/tx/v6".
     // See kStarkPiMldsaCtxActivationHeight.
     uint64_t stark_pi_mldsa_ctx_activation_height = kStarkPiMldsaCtxActivationHeight;

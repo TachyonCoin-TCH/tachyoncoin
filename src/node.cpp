@@ -1862,9 +1862,7 @@ public:
     }
 
     bool security_v2_active(uint64_t height) const {
-        uint64_t h = cfg.consensus.security_v2_activation_height;
-        if (cfg.network == NetworkKind::Regtest && h == 35000) h = 1;
-        return height >= h;
+        return security_v2_enforced(cfg.network, height, cfg.consensus.security_v2_activation_height);
     }
 
     bool stark_pi_mldsa_ctx_active(uint64_t height) const {
@@ -4793,7 +4791,8 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
     cfg.consensus.stark_activation_height = getu("consensus", "stark_activation_height", kStarkActivationHeight);
     cfg.consensus.dag_activation_height = getu("consensus", "dag_activation_height", kDagActivationHeight);
-    const uint64_t default_sec_v2 = cfg.network == NetworkKind::Regtest ? 1 : 35000;
+    const uint64_t default_sec_v2 =
+        cfg.network == NetworkKind::Regtest ? 1 : (cfg.network == NetworkKind::Mainnet ? kMainnetSecurityV2Height : 35000);
     cfg.consensus.security_v2_activation_height = getu("consensus", "security_v2_activation_height", default_sec_v2);
     cfg.consensus.stark_pi_mldsa_ctx_activation_height =
         getu("consensus", "stark_pi_mldsa_ctx_activation_height", kStarkPiMldsaCtxActivationHeight);

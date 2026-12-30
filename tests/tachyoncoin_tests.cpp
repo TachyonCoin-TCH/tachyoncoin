@@ -9376,6 +9376,65 @@ TEST(Consensus, MainnetHistoricalUnsortedDagParentsReplay) {
     EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Testnet, 35000, true));
 }
 
+// Mainnet block 37303 (and 681 other historical blocks through 38434) were mined before
+// security_v2's full-blue-set GHOSTDAG k-cluster reached mainnet at height 38435.
+TEST(Consensus, MainnetSecurityV2ActivatesAt38435) {
+    Block b37303 = Block::from_bytes(read_mainnet_fixture("mainnet-37303.block"));
+    Block b38434 = Block::from_bytes(read_mainnet_fixture("mainnet-38434.block"));
+    Block b38435 = Block::from_bytes(read_mainnet_fixture("mainnet-38435.block"));
+    EXPECT_EQ(b37303.height, 37303u);
+    EXPECT_EQ(hex_encode(b37303.hash()), "543fe71295c6c018852b042e71997021fb70d9f82f7bd52c1704dd5a1a049c95");
+    EXPECT_EQ(b37303.parent_hashes.size(), 2u);
+
+    EXPECT_EQ(kMainnetSecurityV2Height, 38435u);
+    for (uint64_t h : {uint64_t{35000}, b37303.height, b38434.height}) {
+        EXPECT_FALSE(security_v2_enforced(NetworkKind::Mainnet, h, kMainnetSecurityV2Height));
+        EXPECT_FALSE(security_v2_enforced(NetworkKind::Mainnet, h, 35000));
+    }
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Mainnet, b38435.height, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Mainnet, 75765, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Regtest, 1, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Regtest, 1, 35000));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Testnet, 35000, 35000));
+
+    // Verify full_blue_k_cluster vs legacy k-cluster on a minimal DAG with k=1:
+    // G -> {A, B, C}; A -> D (merges B, blue); E merges {D, C}.
+    // Under legacy (mergeset-only, full_blue_k_cluster=false), C's anticone in {D} is {D} (size 1 <= k=1), so C is blue.
+    // Under full_blue_k_cluster=true, C's anticone in blue(D)={A, B, D} has size 3 > k=1, so C is red.
+    auto make_h = [](uint8_t v) { Hash h{}; h[0] = v; return h; };
+    Hash hG = make_h(1), hA = make_h(2), hB = make_h(3), hC = make_h(4), hD = make_h(5);
+    const uint32_t bits = 0x207fffff;
+    std::map<Hash, DagBlockRef> refs;
+    std::map<Hash, GhostdagData> gds;
+    auto add_blk = [&](Hash h, uint64_t height, std::vector<Hash> ps) {
+        DagBlockRef ref;
+        ref.hash = h; ref.height = height; ref.bits = bits; ref.parents = ps;
+        refs[h] = ref;
+    };
+    add_blk(hG, 0, {});
+    GhostdagData gG; gG.blue_score = 0; gG.is_blue = true; gds[hG] = gG;
+    DagView view;
+    view.block = [&](const Hash& h) -> std::optional<DagBlockRef> {
+        auto it = refs.find(h); return it == refs.end() ? std::nullopt : std::optional<DagBlockRef>(it->second);
+    };
+    view.ghostdag = [&](const Hash& h) -> std::optional<GhostdagData> {
+        auto it = gds.find(h); return it == gds.end() ? std::nullopt : std::optional<GhostdagData>(it->second);
+    };
+    for (Hash x : {hA, hB, hC}) {
+        add_blk(x, 1, {hG});
+        gds[x] = ghostdag_run(view, {hG}, 1, false);
+    }
+    add_blk(hD, 2, {hA, hB});
+    gds[hD] = ghostdag_run(view, {hA, hB}, 1, false);
+
+    auto gd_legacy = ghostdag_run(view, {hD, hC}, 1, false);
+    auto gd_full = ghostdag_run(view, {hD, hC}, 1, true);
+    EXPECT_EQ(gd_legacy.mergeset_blues.size(), 2u);
+    EXPECT_TRUE(gd_legacy.mergeset_reds.empty());
+    EXPECT_EQ(gd_full.mergeset_blues.size(), 1u);
+    EXPECT_EQ(gd_full.mergeset_reds.size(), 1u);
+}
+
 TEST(SyncStatus, BehindNodeNeverReportsSynced) {
     auto dir_v = std::filesystem::temp_directory_path() / "tch-sync-status-v";
     auto dir_g = std::filesystem::temp_directory_path() / "tch-sync-status-g";

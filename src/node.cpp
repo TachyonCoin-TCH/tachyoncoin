@@ -3810,6 +3810,12 @@ public:
         sp.height = blocks.empty() ? 0 : tip().height;
         sp.peer_height = ready_peer_height_estimate();
         sp.syncing = syncing_with_peers();
+        // mining_sync_should_pause() stops reporting catch-up once peer progress has been
+        // idle for mining_sync_stall_ms, which is right for mining but wrong for status:
+        // a node stuck far below its peers would be reported as synced. Status treats any
+        // node more than kMiningSyncTolerance blocks behind its ready peers as syncing.
+        const bool behind_peers = sp.peer_height && sp.height + kMiningSyncTolerance < *sp.peer_height;
+        if (behind_peers) sp.syncing = true;
 
         if (sync_last_advance_ms == 0 || sp.height > sync_last_height) {
             sync_last_height = sp.height;

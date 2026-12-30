@@ -6434,15 +6434,20 @@ TEST(P2pFix, StalledUnconnectablePeerDoesNotDeadlockMining) {
     EXPECT_TRUE(paused.value("syncing", false));
 
     victim.testing_set_mining_sync_stall_ms(200);
-    ASSERT_TRUE(wait_ms([&] {
+    // Mining may resume after the stall timer, but status must not claim synced
+    // while the node is still far below its peer's height.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    {
         auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-        return !net.value("syncing", true);
-    }, 5000)) << "stalled higher-claiming peer kept the node syncing";
+        EXPECT_TRUE(net.value("syncing", false)) << "behind node reported synced after the stall timer";
+        EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+    }
 
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
     EXPECT_EQ(victim.tip().height, 6u);
     auto after = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(after.value("syncing", true));
+    EXPECT_TRUE(after.value("syncing", false));
+    EXPECT_NE(after.value("sync_phase", std::string{}), "synced");
 
     // Pool mining submits through accept_block. That must not re-arm the stall
     // and freeze getBlockTemplate again while the liar is still connected.
@@ -6452,7 +6457,8 @@ TEST(P2pFix, StalledUnconnectablePeerDoesNotDeadlockMining) {
     EXPECT_EQ(victim.tip().height, 7u);
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
     auto still = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(still.value("syncing", true));
+    EXPECT_TRUE(still.value("syncing", false));
+    EXPECT_NE(still.value("sync_phase", std::string{}), "synced");
 
     victim.stop();
     liar.shutdown();
@@ -6636,10 +6642,12 @@ TEST(P2pFix, SpoofedPeerHeightDoesNotPermanentlyFreezeMining) {
     EXPECT_TRUE(paused.value("syncing", false));
 
     victim.testing_set_mining_sync_stall_ms(200);
-    ASSERT_TRUE(wait_ms([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    {
         auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-        return !net.value("syncing", true);
-    }, 5000)) << "spoofed peer height kept the node syncing";
+        EXPECT_TRUE(net.value("syncing", false)) << "behind node reported synced after the stall timer";
+        EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+    }
 
     nlohmann::json tpl;
     EXPECT_NO_THROW(tpl = l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
@@ -6647,7 +6655,8 @@ TEST(P2pFix, SpoofedPeerHeightDoesNotPermanentlyFreezeMining) {
     EXPECT_EQ(victim.tip().height, 5u);
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
     auto after = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(after.value("syncing", true));
+    EXPECT_TRUE(after.value("syncing", false));
+    EXPECT_NE(after.value("sync_phase", std::string{}), "synced");
 
     victim.stop();
     liar.shutdown();
@@ -9365,4 +9374,57 @@ TEST(Consensus, MainnetHistoricalUnsortedDagParentsReplay) {
     // Regtest and testnet keep enforcing it from security_v2 activation.
     EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Regtest, 2, true));
     EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Testnet, 35000, true));
+}
+
+TEST(SyncStatus, BehindNodeNeverReportsSynced) {
+    auto dir_v = std::filesystem::temp_directory_path() / "tch-sync-status-v";
+    auto dir_g = std::filesystem::temp_directory_path() / "tch-sync-status-g";
+    std::filesystem::remove_all(dir_v);
+    std::filesystem::remove_all(dir_g);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_g, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto vcfg = NodeConfig::from_toml(dag_toml(dir_v, seq, prover, faucet, fed, ghex, 1));
+    vcfg.p2p_enabled = true;
+    vcfg.p2p_listen = "127.0.0.1:0";
+    auto victim = start(vcfg);
+    l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 5}});
+    ASSERT_EQ(victim.tip().height, 5u);
+
+    FakeIbdSeed liar;
+    liar.load_chain(victim);
+    liar.advertised_height = 40;
+    liar.serve_chain = false;
+    liar.announce_tips = false;
+    liar.start();
+
+    victim.stop();
+    vcfg.connect_peers = {liar.bound};
+    victim = start(vcfg);
+    victim.testing_set_mining_sync_stall_ms(300);
+    ASSERT_TRUE(wait_ms([&] {
+        auto peers = l2_call(victim.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+        for (const auto& p : peers["peers"]) {
+            if (p.value("ready", false) && p.value("height", uint64_t{0}) >= 40) return true;
+        }
+        return false;
+    }, 10000)) << "victim never observed the higher-claiming peer";
+
+    // Stay stuck well past both the mining stall timer and the 30 s progress window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_LT(victim.tip().height + 2, net.value("peer_height", uint64_t{0}));
+    EXPECT_TRUE(net.value("syncing", false));
+    EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+
+    victim.stop();
+    liar.shutdown();
+    std::filesystem::remove_all(dir_v);
+    std::filesystem::remove_all(dir_g);
 }

@@ -20,6 +20,7 @@ build-asan/
 
 # Added for the public release
 build*/
+.macos-deps/
 node_modules/
 dist/
 *.o

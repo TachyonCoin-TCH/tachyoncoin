@@ -31,14 +31,8 @@ workflows:
       - name: Configure and build
         script: |
           set -euo pipefail
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
-            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
-            -DOPENSSL_USE_STATIC_LIBS=TRUE
-          cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
-            --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
-          chmod +x scripts/macos-inspect-binaries.sh
-          ./scripts/macos-inspect-binaries.sh build
+          chmod +x scripts/macos-ci-build.sh scripts/macos-inspect-binaries.sh
+          ./scripts/macos-ci-build.sh
       - name: Wallet default is tchq1
         script: |
           set -euo pipefail
@@ -72,3 +66,6 @@ workflows:
     artifacts:
       - dist/tachyoncoin-miner-macos-arm64.tar.gz
       - dist/tachyoncoin-miner-macos-arm64.tar.gz.sha256
+      - dist/macos-build.log
+      - dist/CMakeConfigureLog.yaml
+      - dist/CMakeError.log

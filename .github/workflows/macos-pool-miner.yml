@@ -60,14 +60,8 @@ jobs:
       - name: Configure and build
         timeout-minutes: 12
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
-            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
-            -DOPENSSL_USE_STATIC_LIBS=TRUE
-          cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
-            --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
-          chmod +x scripts/macos-inspect-binaries.sh
-          ./scripts/macos-inspect-binaries.sh build
+          chmod +x scripts/macos-ci-build.sh scripts/macos-inspect-binaries.sh
+          ./scripts/macos-ci-build.sh
 
       - name: Wallet default is tchq1
         run: |
@@ -97,6 +91,17 @@ jobs:
           ./scripts/pack-macos-miner.sh build dist
           ls -l dist
           cat dist/*.sha256
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tachyoncoin-macos-build-log-${{ matrix.arch }}
+          path: |
+            dist/macos-build.log
+            dist/CMakeConfigureLog.yaml
+            dist/CMakeError.log
+          if-no-files-found: warn
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

@@ -3789,6 +3789,7 @@ public:
     mutable std::deque<std::pair<int64_t, uint64_t>> sync_samples;
     mutable uint64_t sync_last_height = 0;
     mutable int64_t sync_last_advance_ms = 0;
+    mutable std::optional<uint64_t> sync_last_peer_height;
     int64_t sync_last_log_ms = 0;
     int64_t sync_last_stall_log_ms = 0;
 
@@ -3817,6 +3818,11 @@ public:
         const int64_t now_mono = steady_now_ms();
         sp.height = blocks.empty() ? 0 : tip().height;
         sp.peer_height = ready_peer_height_estimate();
+        // A node that rejects historical blocks drops its peers, so the peer height
+        // disappears exactly when the node is stuck. Keep the last height peers
+        // reported so status still shows that the node is behind.
+        if (sp.peer_height) sync_last_peer_height = sp.peer_height;
+        else if (sync_last_peer_height) sp.peer_height = sync_last_peer_height;
         sp.syncing = syncing_with_peers();
         // mining_sync_should_pause() stops reporting catch-up once peer progress has been
         // idle for mining_sync_stall_ms, which is right for mining but wrong for status:

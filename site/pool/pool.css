@@ -49,3 +49,23 @@
 .startstop p strong{color:var(--silver)}
 kbd{display:inline-block;padding:1px 7px;border:1px solid var(--line2);border-bottom-width:2px;border-radius:6px;background:var(--panel2);color:var(--silver);font:600 12.5px/1.5 "JetBrains Mono",monospace}
 @media (max-width:520px){.startstop{padding:14px 12px 2px}}
+
+.pending-card{border-color:rgba(215,222,234,.32)}
+.pending-card .val{color:#d7deea}
+.pending-detail{margin-top:16px}
+.pending-detail[hidden]{display:none!important}
+.pending-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 10px}
+.pending-head h3{margin:0;font-size:16px;color:var(--silver)}
+.pending-head .sub{font-size:12.5px;color:var(--muted)}
+.pending-table .countdown{color:var(--silver);font-weight:600}
+.conf-text{display:inline-block;min-width:78px}
+.conf-bar{display:inline-block;vertical-align:middle;width:90px;height:6px;margin-left:8px;border-radius:999px;background:rgba(215,222,234,.14);overflow:hidden}
+.conf-bar>span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#aab6c8,#f4f7fb);transition:width .9s linear}
+@media (max-width:520px){.conf-bar{width:56px;margin-left:6px}.conf-text{min-width:64px}}
+.pending-more{font-size:12.5px;color:var(--muted);margin-top:8px}
+.pending-more[hidden]{display:none!important}
+@media (max-width:640px){
+.pending-table th,.pending-table td{padding:9px 8px}
+.pending-table th:nth-child(5),.pending-table td:nth-child(5){display:none}
+.pending-table .conf-bar{display:none}
+}

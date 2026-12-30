@@ -57,6 +57,11 @@
       <div class="val" id="st-fee">—</div>
       <div class="sub">100% transparent PPLNS</div>
     </div>
+    <div class="stat-card pending-card">
+      <div class="lbl">Pending Rewards</div>
+      <div class="val" id="st-pending">—</div>
+      <div class="sub" id="st-pending-sub">Immature, waiting to mature</div>
+    </div>
     <div class="stat-card">
       <div class="lbl">Min Payout</div>
       <div class="val" id="st-payout">—</div>
@@ -128,11 +133,33 @@
         <div class="stat-card">
           <div class="lbl">Unpaid Balance</div>
           <div class="val" id="m-unpaid">0.0 TCH</div>
+          <div class="sub">Confirmed, not yet paid out</div>
+        </div>
+        <div class="stat-card pending-card">
+          <div class="lbl">Pending (Immature)</div>
+          <div class="val" id="m-pending">0.0 TCH</div>
+          <div class="sub" id="m-pending-sub">No blocks waiting to mature</div>
         </div>
         <div class="stat-card">
           <div class="lbl">Total Paid</div>
           <div class="val" id="m-paid">0.0 TCH</div>
         </div>
+      </div>
+      <div class="pending-detail" id="m-pending-detail" hidden>
+        <div class="pending-head">
+          <h3>Pending blocks</h3>
+          <span class="sub" id="m-pending-rule"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="pool-table pending-table">
+            <thead>
+              <tr><th>Height</th><th>Your Share</th><th>Confirmations</th><th>Time Left</th><th>Found</th></tr>
+            </thead>
+            <tbody id="m-pending-tbody"></tbody>
+          </table>
+        </div>
+        <div class="sub pending-more" id="m-pending-more" hidden></div>
+        <div class="note-box">Pending is your estimated PPLNS share (after the pool fee) of blocks found but not yet matured. A block matures after the required confirmations and the minimum age, then moves to your unpaid balance. Blocks that turn out to be orphaned are removed and never credited.</div>
       </div>
     </div>
   </section>

@@ -229,9 +229,9 @@ public:
     Store store;
     BlobStore da;
     State state;
-    std::map<uint64_t, Block> blocks;
+    SelectedChainCache blocks;
     std::map<Hash, uint64_t> by_hash;
-    std::map<Hash, Block> all_blocks;
+    BlockBodyCache all_blocks;
     std::map<Hash, Hash> work;
     std::map<Hash, GhostdagData> ghostdag;
     mutable std::map<Hash, State> dag_states;
@@ -319,6 +319,8 @@ public:
         // the fast dataset. Validation always stays on the light cache, and the
         // 2 GB dataset is allocated only when mining actually starts.
         randomx_set_mode(randomx_mode_from_name(cfg.consensus.randomx_mode));
+        all_blocks.bind(&store);
+        blocks.bind(&store);
         Block genesis = load_genesis();
         verify_genesis(genesis);
         bootstrap(std::move(genesis));
@@ -1020,8 +1022,8 @@ public:
         if (!blocks.empty()) keep.insert(tip().hash());
 
         for (auto it = dag_states.begin(); it != dag_states.end();) {
-            auto bit = all_blocks.find(it->first);
-            const bool recent = bit != all_blocks.end() && bit->second.height >= keep_from;
+            auto height = all_blocks.known_height(it->first);
+            const bool recent = height && *height >= keep_from;
             if (!recent && !keep.count(it->first)) it = dag_states.erase(it);
             else ++it;
         }
@@ -1030,18 +1032,58 @@ public:
             else ++it;
         }
         for (auto it = undos.begin(); it != undos.end();) {
-            auto bit = all_blocks.find(it->first);
-            const bool recent = bit != all_blocks.end() && bit->second.height >= keep_from;
+            auto height = all_blocks.known_height(it->first);
+            const bool recent = height && *height >= keep_from;
             if (!recent) it = undos.erase(it);
             else ++it;
         }
         retain_tip_indexes();
         for (auto it = fee_cursors.begin(); it != fee_cursors.end();) {
-            auto bit = all_blocks.find(it->first);
-            const bool recent = bit != all_blocks.end() && bit->second.height >= keep_from;
+            auto height = all_blocks.known_height(it->first);
+            const bool recent = height && *height >= keep_from;
             if (!recent && !keep.count(it->first) && it->first != genesis_hash) it = fee_cursors.erase(it);
             else ++it;
         }
+        prune_block_bodies(keep_from, keep);
+        prune_disk_undo(keep_from);
+    }
+
+    void prune_block_bodies(uint64_t keep_from, const std::set<Hash>& keep) {
+        std::vector<Hash> drop;
+        for (const auto& [hash, block] : all_blocks.ram()) {
+            if (block.height >= keep_from) continue;
+            if (keep.count(hash) || hash == genesis_hash) continue;
+            drop.push_back(hash);
+        }
+        for (const auto& hash : drop) all_blocks.drop_body(hash);
+        if (!blocks.empty()) {
+            const uint64_t tip_h = tip().height;
+            std::vector<uint64_t> drop_h;
+            for (const auto& [height, block] : blocks.ram()) {
+                (void)block;
+                if (height == 0 || height == tip_h || height >= keep_from) continue;
+                drop_h.push_back(height);
+            }
+            for (uint64_t height : drop_h) blocks.drop_body(height);
+        }
+    }
+
+    uint64_t undo_pruned_below = 0;
+
+    void prune_disk_undo(uint64_t keep_from) {
+        if (!persist_accept || keep_from <= undo_pruned_below) return;
+        // Undo records older than the live window are not needed for a reorg
+        // this node will accept. Missing undo falls back to snapshot replay.
+        for (uint64_t height = undo_pruned_below == 0 ? 1 : undo_pruned_below; height < keep_from; ++height) {
+            auto raw = store.get_block(height);
+            if (!raw) continue;
+            try {
+                Hash hash = Block::from_bytes(*raw).hash();
+                if (store.get_undo(hash)) store.delete_undo(hash);
+            } catch (...) {
+            }
+        }
+        undo_pruned_below = keep_from;
     }
 
     void trim_heap() {
@@ -1139,10 +1181,21 @@ public:
         if (blocks.empty()) throw Error("missing snapshot");
         if (height == tip().height) return state;
         if (height > tip().height) throw Error("missing snapshot");
+        if (auto raw = store.get_snapshot(height)) {
+            try {
+                ChainSnapshot snap = ChainSnapshot::from_bytes(*raw);
+                if (snap.height == height && snap.state.root() == snap.state_root) {
+                    snapshots[height] = snap.state;
+                    return snap.state;
+                }
+            } catch (...) {
+            }
+        }
         // Rebuild a selected-chain state by rolling the tip backward with undo logs.
         State st = state;
         Hash cursor = tip().hash();
         std::set<Hash> seen;
+        bool undo_ok = true;
         while (cursor != Hash{} && seen.insert(cursor).second) {
             auto bit = all_blocks.find(cursor);
             if (bit == all_blocks.end()) throw Error("missing block while rebuilding snapshot");
@@ -1152,13 +1205,77 @@ public:
             }
             if (bit->second.height < height) break;
             auto undo = load_undo(cursor);
-            if (!undo) throw Error("missing undo while rebuilding snapshot");
+            if (!undo) {
+                undo_ok = false;
+                break;
+            }
             apply_undo(st, *undo, false);
             auto gd = ghostdag.find(cursor);
             if (gd != ghostdag.end() && gd->second.selected_parent != Hash{}) cursor = gd->second.selected_parent;
             else cursor = bit->second.parent;
         }
+        if (!undo_ok) return replay_selected_state(height);
         throw Error("missing snapshot");
+    }
+
+    State replay_selected_state(uint64_t height) const {
+        // Used after old undo records have been pruned. Start from the newest
+        // usable disk snapshot at or below `height`, then re-execute forward.
+        uint64_t start = 0;
+        State st;
+        bool have = false;
+        auto heights = store.snapshot_heights();
+        std::sort(heights.begin(), heights.end());
+        for (auto it = heights.rbegin(); it != heights.rend(); ++it) {
+            if (*it > height) continue;
+            auto raw = store.get_snapshot(*it);
+            if (!raw) continue;
+            try {
+                ChainSnapshot snap = ChainSnapshot::from_bytes(*raw);
+                if (snap.height != *it || snap.state.root() != snap.state_root) continue;
+                st = snap.state;
+                start = snap.height;
+                have = true;
+                break;
+            } catch (...) {
+            }
+        }
+        if (!have) {
+            if (height == 0) return snapshots.count(0) ? snapshots.find(0)->second : State{};
+            throw Error("missing snapshot");
+        }
+        Hash start_hash{};
+        if (auto raw_start = store.get_block(start)) {
+            try {
+                start_hash = Block::from_bytes(*raw_start).hash();
+                dag_states[start_hash] = st;
+            } catch (...) {
+            }
+        }
+        for (uint64_t h = start + 1; h <= height; ++h) {
+            auto raw = store.get_block(h);
+            if (!raw) throw Error("missing block while rebuilding snapshot");
+            Block block = Block::from_bytes(*raw);
+            if (dag_active(block.height)) {
+                auto gd = ghostdag.find(block.hash());
+                if (gd == ghostdag.end()) throw Error("missing GHOSTDAG data while rebuilding snapshot");
+                st = execute_dag_block(block, gd->second, true);
+                dag_states[block.hash()] = st;
+            } else {
+                uint64_t fees = 0;
+                for (const auto& tx : block.txs) fees += tx.fee;
+                auto exec = execute(st, block.txs, cfg.chain_id, min_fee_for(block.height, block.parent), parsed.federation,
+                                    block.height >= cfg.consensus.pq_activation_height,
+                                    block.height >= cfg.consensus.defi_activation_height, block.height,
+                                    block.height >= cfg.consensus.stark_activation_height,
+                                    stark_pi_mldsa_ctx_active(block.height));
+                st = apply_coinbase(std::move(exec.state), block.miner, block.coinbase, fees, block.height,
+                                    cfg.consensus.emission());
+            }
+            if (st.root() != block.state_root) throw Error("replayed snapshot state root mismatch");
+        }
+        snapshots[height] = st;
+        return st;
     }
 
     bool load_ghostdag_record(const Hash& hash, const Block& block) {
@@ -1232,6 +1349,7 @@ public:
                 for (const auto& [hash, bytes] : store.dag_blocks()) {
                     if (all_blocks.count(hash)) continue;
                     Block side = Block::from_bytes(bytes);
+                    all_blocks.note(hash, side.height);
                     all_blocks[hash] = std::move(side);
                 }
                 for (uint64_t i = 1; i <= store_tip; ++i) {
@@ -1360,7 +1478,10 @@ public:
             if (blk.height == 0 || blk.height > snap_height) continue;
             check_block_body(blk, cfg.consensus.fork1_height, nullptr, cfg.consensus.dag_activation_height);
             Hash hash = blk.hash();
-            if (!all_blocks.count(hash)) all_blocks[hash] = blk;
+            if (!all_blocks.count(hash)) {
+                all_blocks.note(hash, blk.height);
+                all_blocks[hash] = blk;
+            }
             by_hash[hash] = blk.height;
             if (!ghostdag.count(hash) && !load_ghostdag_record(hash, all_blocks.at(hash))) {
                 ghostdag[hash] = compute_ghostdag(all_blocks.at(hash));
@@ -1409,6 +1530,7 @@ public:
             if (it != work.end()) parent_work = it->second;
         }
         work[hash] = add_work(parent_work, block_work(block.bits));
+        all_blocks.note(hash, height);
         all_blocks[hash] = block;
         blocks[height] = std::move(block);
     }
@@ -1484,12 +1606,16 @@ public:
     // and must not set the stall latch.
     bool mining_sync_should_pause(bool latch) {
         auto best = ready_peer_height_estimate();
-        if (!best) {  // 0 ready peers: isolated / test mining is allowed
+        if (!best) {  // 0 ready peers
             mining_behind_since_ms = 0;
             if (latch) {
                 mining_sync_stall_latched = false;
                 mining_stall_latched_at_ms = 0;
             }
+            // Mainnet with P2P on does not mine a private branch. Tests, regtest,
+            // and an explicit override still allow isolated mining.
+            if (latch && cfg.p2p_enabled && cfg.network == NetworkKind::Mainnet && !cfg.allow_isolated_mining)
+                return true;
             return false;
         }
         if (!(tip().height + kMiningSyncTolerance < *best)) {
@@ -1523,6 +1649,9 @@ public:
                 mining_sync_stall_latched = true;
                 mining_stall_latched_at_ms = now;
             }
+            // On mainnet, staying behind the peer median is treated as a split:
+            // keep mining paused instead of extending a minority branch.
+            if (latch && cfg.network == NetworkKind::Mainnet && !cfg.allow_isolated_mining) return true;
             return false;
         }
         return true;
@@ -2306,6 +2435,7 @@ public:
         if (exec.waves != block.waves) throw Error("wave count mismatch");
         if (next.root() != block.state_root) throw Error("state root mismatch");
 
+        all_blocks.note(hash, block.height);
         all_blocks[hash] = block;
         ghostdag[hash] = gd;
         dag_states[hash] = next;
@@ -2384,7 +2514,11 @@ public:
         }
         const size_t disconnect_depth = old_path.size() - i;
         if (disconnect_depth > kMaxReorgDepth) {
-            throw Error("DAG reorg deeper than the max allowed depth");
+            // The competing block is already stored in the DAG. Keep the current
+            // selected chain instead of throwing after the insert, which left
+            // virtual-tip selection and the installed chain disagreeing.
+            log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+            return;
         }
         uint64_t common_height = 0;
         if (auto cit = all_blocks.find(old_path[i - 1]); cit != all_blocks.end()) common_height = cit->second.height;
@@ -2471,9 +2605,10 @@ public:
         Hash w = add_work(parent_work, block_work(block.bits));
         // Bound memory: a side block that cannot outweigh the tip is only kept while the
         // off-chain set is small, so valid-PoW spam cannot grow memory without bound (C-2).
-        if (!(w > tip_work()) && all_blocks.size() > static_cast<size_t>(tip().height) + 1024)
+        if (!(w > tip_work()) && all_blocks.known_size() > static_cast<size_t>(tip().height) + 1024)
             return false;
         work[hash] = w;
+        all_blocks.note(hash, block.height);
         all_blocks[hash] = block;
         // Only switch to a heavier branch that also clears the minimum-chain-work floor (H-3/H-4).
         if (w > tip_work() && !(w < min_chain_work(cfg.network))) {
@@ -3921,6 +4056,17 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.p2p_encryption = get("root", "p2p_encryption", "prefer");
     if (cfg.p2p_encryption != "prefer" && cfg.p2p_encryption != "require" && cfg.p2p_encryption != "off")
         throw Error("p2p_encryption must be prefer, require, or off");
+    auto isolated = get("root", "allow_isolated_mining", "");
+    if (isolated.empty()) {
+        cfg.allow_isolated_mining = cfg.network != NetworkKind::Mainnet;
+        cfg.allow_isolated_mining_set = false;
+    } else {
+        cfg.allow_isolated_mining = isolated == "true" || isolated == "1";
+        cfg.allow_isolated_mining_set = true;
+    }
+    cfg.payment_confirmations = getu("root", "payment_confirmations", 6);
+    cfg.large_payment_confirmations = getu("root", "large_payment_confirmations", 16);
+    cfg.large_payment_threshold = getu("root", "large_payment_threshold", 10000 * kDecimals);
     auto csv = [](std::string raw) {
         std::vector<std::string> out;
         raw = trim(raw);
@@ -4203,9 +4349,23 @@ nlohmann::json tx_status_json(const detail::Node& node, const Hash& hash) {
         r["confirmations"] = conf;
         r["block_height"] = it->second.block_height;
         r["block_hash"] = hex_encode(it->second.block_hash);
-        r["label"] = conf >= node.cfg.finality_confirmations
+        uint64_t need = node.cfg.payment_confirmations;
+        uint64_t amount = 0;
+        if (auto bit = node.blocks.find(it->second.block_height); bit != node.blocks.end()) {
+            for (const auto& tx : bit->second.txs) {
+                if (tx.hash() == hash) {
+                    amount = tx.amount;
+                    break;
+                }
+            }
+        }
+        if (amount >= node.cfg.large_payment_threshold) need = node.cfg.large_payment_confirmations;
+        r["amount"] = std::to_string(amount);
+        r["required_confirmations"] = need;
+        r["label"] = conf >= need
                          ? "Confirmed (" + std::to_string(conf) + " confirmations)"
-                         : "In a block, " + std::to_string(conf) + (conf == 1 ? " confirmation" : " confirmations") + " (not final yet)";
+                         : "In a block, " + std::to_string(conf) + (conf == 1 ? " confirmation" : " confirmations") +
+                               " (wait for " + std::to_string(need) + ")";
         return r;
     }
     bool pooled = node.in_mempool(hash);
@@ -4424,6 +4584,10 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
                       {"sequencer", encode_address(node.parsed.sequencer)},
                       {"slot_ms", node.cfg.slot_ms},
                       {"finality_confirmations", node.cfg.finality_confirmations},
+                      {"payment_confirmations", node.cfg.payment_confirmations},
+                      {"large_payment_confirmations", node.cfg.large_payment_confirmations},
+                      {"large_payment_threshold", std::to_string(node.cfg.large_payment_threshold)},
+                      {"large_payment_threshold_tch", format_amount(node.cfg.large_payment_threshold)},
                       {"min_fee", std::to_string(node.current_min_fee())},
                       {"pq_activation_height", node.cfg.consensus.pq_activation_height},
                       {"pq_active", tip.height >= node.cfg.consensus.pq_activation_height},
@@ -4447,15 +4611,23 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
         } else if (method == "tachyoncoin_getsupply") {
             auto em = node.cfg.consensus.emission();
             uint64_t height = node.tip().height;
+            uint64_t current_reward = em.subsidy_at(height);
+            uint64_t next_reward = em.subsidy_at(height + 1);
+            if (node.dag_active(height)) {
+                uint64_t score = height;
+                if (auto gd = node.ghostdag.find(node.tip().hash()); gd != node.ghostdag.end()) score = gd->second.blue_score;
+                current_reward = dag_blue_subsidy(em, score, node.cfg.consensus.dag_activation_height, node.state.tch_minted, true);
+                next_reward = dag_blue_subsidy(em, score + 1, node.cfg.consensus.dag_activation_height, node.state.tch_minted, true);
+            }
             result = {{"circulating", std::to_string(node.state.tch_minted)},
                       {"circulating_tch", format_amount(node.state.tch_minted)},
                       {"burned", std::to_string(node.state.tch_burned)},
                       {"burned_tch", format_amount(node.state.tch_burned)},
                       {"max", std::to_string(em.max_supply)},
                       {"max_tch", format_amount(em.max_supply)},
-                      {"current_reward", std::to_string(em.subsidy_at(height))},
-                      {"current_reward_tch", format_amount(em.subsidy_at(height))},
-                      {"next_block_reward", std::to_string(em.subsidy_at(height + 1))},
+                      {"current_reward", std::to_string(current_reward)},
+                      {"current_reward_tch", format_amount(current_reward)},
+                      {"next_block_reward", std::to_string(next_reward)},
                       {"next_halving_height", em.next_halving_height(height)},
                       {"height", height},
                       {"halving_interval", em.halving_interval},
@@ -5709,7 +5881,14 @@ uint64_t Handle::display_btc_price_usd() const {
 std::tuple<uint64_t, uint64_t, uint64_t> Handle::supply() const {
     std::lock_guard lock(shared->mu);
     auto em = shared->node->cfg.consensus.emission();
-    return {shared->node->state.tch_minted, em.max_supply, em.subsidy_at(shared->node->tip().height)};
+    uint64_t reward = em.subsidy_at(shared->node->tip().height);
+    if (shared->node->dag_active(shared->node->tip().height)) {
+        uint64_t score = shared->node->tip().height;
+        if (auto gd = shared->node->ghostdag.find(shared->node->tip().hash()); gd != shared->node->ghostdag.end())
+            score = gd->second.blue_score;
+        reward = dag_blue_subsidy(em, score, shared->node->cfg.consensus.dag_activation_height, shared->node->state.tch_minted, true);
+    }
+    return {shared->node->state.tch_minted, em.max_supply, reward};
 }
 std::optional<BlockSummary> Handle::block_summary(uint64_t height) const {
     std::lock_guard lock(shared->mu);
@@ -5810,6 +5989,7 @@ Handle::MemoryStats Handle::memory_stats() const {
     std::lock_guard lock(shared->mu);
     const auto& n = *shared->node;
     out.all_blocks = n.all_blocks.size();
+    out.known_blocks = n.all_blocks.known_size();
     out.dag_states = n.dag_states.size();
     out.snapshots = n.snapshots.size();
     out.undos = n.undos.size();

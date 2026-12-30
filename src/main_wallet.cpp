@@ -173,8 +173,21 @@ int main(int argc, char** argv) {
                 tx.sign(key);
             }
             auto raw = tx.to_bytes();
-            std::cout << tachyoncoin::l2_call(rpc, "tachyoncoin_sendTransaction", {{"tx", tachyoncoin::hex_encode(raw.data(), raw.size())}}).dump(2)
-                      << "\n";
+            auto sent = tachyoncoin::l2_call(rpc, "tachyoncoin_sendTransaction", {{"tx", tachyoncoin::hex_encode(raw.data(), raw.size())}});
+            std::cout << sent.dump(2) << "\n";
+            uint64_t need = head.value("payment_confirmations", 6);
+            uint64_t large_need = head.value("large_payment_confirmations", 16);
+            uint64_t threshold = 10000ULL * tachyoncoin::kDecimals;
+            if (head.contains("large_payment_threshold")) {
+                try {
+                    threshold = std::stoull(head["large_payment_threshold"].get<std::string>());
+                } catch (...) {
+                }
+            }
+            if (amount >= threshold) need = large_need;
+            std::cerr << "Wait for " << need << " confirmations before treating this payment as settled";
+            if (amount >= threshold) std::cerr << " (large payment)";
+            std::cerr << ". Confirmations are not finality.\n";
             return 0;
         }
         if (cmd == "prove") {

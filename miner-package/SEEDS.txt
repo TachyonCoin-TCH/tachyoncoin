@@ -5,6 +5,8 @@
 67.217.243.187:9743
 #
 # Add more always-on public nodes below, one per line, as they are announced.
+# Put new seeds on a different hosting provider from 67.217.243.187.
+# Optional identity pins belong in the node config as p2p_pin = "host:port=hex".
 # Your node also learns other peers from the ones it connects to and remembers them in
 # ~/.tachyoncoin/peers.json, so it can reconnect even if one seed is offline.
 # If these seeds ever change, the new addresses will be posted on the Mine page of the TachyonCoin website.

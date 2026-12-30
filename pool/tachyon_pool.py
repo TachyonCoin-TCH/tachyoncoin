@@ -2166,12 +2166,17 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--fee-pct", type=float, default=1.0)
     p.add_argument("--min-payout", type=float, default=1.0)
-    p.add_argument("--confirmations", type=int, default=6)
+    p.add_argument(
+        "--confirmations",
+        type=int,
+        default=600,
+        help="Pool payout maturity in blocks. Separate from merchant payment confirmation guidance.",
+    )
     p.add_argument(
         "--min-confirm-age",
         type=float,
-        default=60.0,
-        help="Minimum seconds after a found block before confirmation/payout credit (DAG blocks are ~1s)",
+        default=1800.0,
+        help="Minimum seconds after a found block before confirmation/payout credit (DAG blocks are about 1s)",
     )
     p.add_argument("--pplns-window", type=int, default=1000)
     p.add_argument("--poll-interval", type=float, default=1.5)

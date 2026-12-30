@@ -9,10 +9,7 @@ An external review asked for the three cases to be separated.
 
 ## (a) Checkpoint acceptance
 
-Mainnet compiles in two block hashes:
-
-- height 0, the genesis hash in `kMainnetGenesisHashHex`;
-- height 5094, the entry in `kMainnetCheckpoints`.
+Mainnet compiles in the genesis hash and the entries in `kMainnetCheckpoints`, including block 5,094 and later pins listed in `docs/CHECKPOINTS.md`.
 
 `checkpoint_hash(network, height)` returns a hash only for those mainnet
 heights. Testnet and regtest have no compiled checkpoints.

@@ -48,7 +48,11 @@ inline constexpr size_t kMaxDefiDataBytes = 4096;
 inline constexpr uint64_t kMaxReorgDepth = 100;     // refuse reorgs deeper than this once synced (H-3/H-4)
 
 inline constexpr uint64_t kTargetSpacingSecs = 600;
-inline constexpr uint32_t kMainnetPowLimitBits = 0x1e0ffff0;
+// Genesis and blocks 1..2015 used the easier launch bits. The shipped mainnet
+// config sets the retarget ceiling to 0x1e00fff0 (503382000). Built-in defaults
+// match that ceiling so a node started without the template agrees with mainnet.
+inline constexpr uint32_t kMainnetGenesisBits = 0x1e0ffff0;
+inline constexpr uint32_t kMainnetPowLimitBits = 0x1e00fff0;
 inline constexpr uint32_t kRegtestPowLimitBits = 0x207fffff;
 inline constexpr size_t kHeaderLen = 184;
 inline constexpr size_t kNonceOffset = 180;

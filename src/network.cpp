@@ -15,8 +15,18 @@ std::optional<std::vector<uint8_t>> mainnet_genesis_bytes() { return hex_decode(
 struct Checkpoint { uint64_t height; const char* hash_hex; };
 // Hard-coded checkpoints (H-3/H-4). Extend this table as the chain grows:
 // add {height, "<block hash hex>"} for a confirmed block and rebuild.
+// Hashes below were read twice from the public gateway rpc.tachyon-coin.com
+// (the same source the explorer uses) on 2026-12-30. Do not add a hash that
+// has not been checked the same way. scripts/fetch-checkpoint.py prints a
+// candidate for the next release.
 static const Checkpoint kMainnetCheckpoints[] = {
     {5094, "9c9cc4c12fa12facbe799333f4fff04ec1df7fc71d80b5ea4304d4b03a000000"},
+    {14700, "9b4f33128632535fa1af3c7b93320004152f160ba083e4c781a58e961fc3121b"},
+    {35000, "0b118a598aa8f654b2892890408dd8052b7f020af0f368516c1e52d396ee81d7"},
+    {100000, "fcf2b87b862712d7f5fc11d6d0b0280a2e201bb33bff5c1d37c52964689e97fe"},
+    {160000, "1fa0204301ccf8d7617ed2c699a49c5504bb8d61478f03682b25d7e26dc34d77"},
+    {170000, "6172d188b77b397afba7edcb1deeecfddd5b14e73ec4eca6de844f0d0959c2a3"},
+    {179000, "8ccb3268c772f61265a66236d7cb0cdf77e14eb01865151e3112ecbc870f1cc6"},
 };
 std::optional<Hash> checkpoint_hash(NetworkKind kind, uint64_t height) {
     if (kind == NetworkKind::Mainnet && height == 0 && mainnet_genesis_ready()) return parse_hash(kMainnetGenesisHashHex);
@@ -38,9 +48,13 @@ Hash min_chain_work(NetworkKind kind) {
     if (kind != NetworkKind::Mainnet) return Hash{};
     uint64_t h = highest_checkpoint(kind);
     if (h == 0) return Hash{};
-    Hash per = block_work(kLaunchPowLimitBits);
+    // Floor stays tied to the original 5,094-block checkpoint and the easier
+    // genesis bits. Later checkpoints must not raise this floor: post-2016 and
+    // DAG work is not "launch bits times height".
+    (void)h;
+    Hash per = block_work(kMainnetGenesisBits);
     Hash total{};
-    for (uint64_t i = 0; i < h; ++i) total = add_work(total, per);
+    for (uint64_t i = 0; i < 5094; ++i) total = add_work(total, per);
     return total;
 }
 

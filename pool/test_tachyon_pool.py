@@ -1456,5 +1456,20 @@ class PoolHardeningTests(PoolTestCase):
         self.assertIn("tachyoncoin_submitBlock", self.rpc.methods())
 
 
+class DefaultMaturityTests(unittest.TestCase):
+    def test_pool_payout_maturity_defaults_are_separate_from_payment_guidance(self):
+        args = tachyon_pool.parse_args.__defaults__
+        parsed = None
+        import sys
+        old = sys.argv
+        try:
+            sys.argv = ["tachyon_pool.py"]
+            parsed = tachyon_pool.parse_args()
+        finally:
+            sys.argv = old
+        self.assertEqual(parsed.confirmations, 600)
+        self.assertEqual(parsed.min_confirm_age, 1800.0)
+
+
 if __name__ == "__main__":
     unittest.main()

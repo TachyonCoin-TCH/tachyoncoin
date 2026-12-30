@@ -31,9 +31,9 @@ struct NetworkParams {
     uint64_t target_spacing_secs;
 };
 
-// Easier than 0x1d00ffff so a few CPUs can mine the first 2016 blocks.
-// Retarget then moves the target toward a 10-minute spacing.
-inline constexpr uint32_t kLaunchPowLimitBits = 0x1e0ffff0;
+// Genesis bits stay 0x1e0ffff0. The mainnet retarget ceiling matches the
+// shipped config value 0x1e00fff0 so a node without that file uses the same limit.
+inline constexpr uint32_t kLaunchPowLimitBits = 0x1e00fff0;
 
 NetworkParams network_params(NetworkKind kind);
 NetworkKind network_from_name(std::string_view name);

@@ -14,16 +14,17 @@ You launch the node yourself. [Launch from your own computer](#launch-from-your-
 | Address prefix | `tchq1` for new ML-DSA-44 wallets; legacy Ed25519 wallets keep `tch1` |
 | Key version byte | `0x54` |
 | Data directory | `~/.tachyoncoin/mainnet` |
-| Proof-of-work limit | `0x1e0ffff0` |
-| Target spacing | 10 minutes |
-| Retarget | every 2016 blocks, clamped to 1/4–4× |
-| Subsidy | 50 TCH, halved every 300,000 blocks |
+| Proof-of-work limit | `0x1e00fff0` (built-in default matches the shipped config) |
+| Genesis bits | `0x1e0ffff0` |
+| Target spacing | 1 second after block 14,700 |
+| Difficulty | 144-block LWMA after block 14,700 |
+| Subsidy | 0.08333333 TCH per blue block in era 0 |
 | Cap | 30,000,000 TCH |
 | Genesis coinbase | zero. There is no premine |
-| Checkpoints | genesis only |
+| Checkpoints | genesis, 5,094, and the later pins in `src/network.cpp` |
 | Genesis hash | `4ac52e650ea41f2fbaf445d30bb58dfd1bff2a3bdc7938333861f1e442000000` |
 
-`0x1e0ffff0` is easier than `0x1d00ffff`. A new chain with a few CPUs cannot start at that older difficulty, because the first 2016 blocks would not appear. After 2016 blocks the retarget moves the target toward 10 minutes.
+A node started without `pow_limit_bits` now uses `0x1e00fff0`, the same ceiling as the shipped mainnet config. Genesis itself still carries bits `0x1e0ffff0`.
 
 Public testnet uses magic `54 43 48 54` (`TCHT`), P2P 19733, RPC 19732, prefixes `ttch1` / `ttchq1`, and `~/.tachyoncoin/testnet`. Regtest uses magic `54 43 48 52` (`TCHR`), P2P 29733, RPC 29732, and prefixes `rtch1` / `rtchq1`. Testnet and regtest genesis blocks are signed by the operator key when that node starts. They are not a shared checkpoint.
 
@@ -92,7 +93,7 @@ Copy the sequencer, prover, faucet, and federation `tch1` addresses into `config
 
 ## Seeds
 
-`dnsseed`, `seednode`, `addnode`, and `connect` are empty in the sample config. The node binary dials the built-in mainnet seeds `67.217.243.187:9733` first and `67.217.243.187:9743` second. Fill the config fields when you have extra hosts you control. `--addnode HOST:PORT` keeps retrying. `--connect HOST:PORT` dials once.
+`dnsseed`, `seednode`, `addnode`, and `connect` are empty in the sample config. The node binary dials the built-in mainnet seeds `67.217.243.187:9733` first and `67.217.243.187:9743` second. Both of those ports are on one server. Add seeds at independent hosting providers with `dnsseed`, `seednode`, `<datadir>/seeds.txt`, or `default_seed_nodes()`. Pin identities with `p2p_pin = "host:port=hex"`. `--addnode HOST:PORT` keeps retrying. `--connect HOST:PORT` dials once. Run a backup wallet gateway on a different provider from the public gateway.
 
 ## Start by hand
 

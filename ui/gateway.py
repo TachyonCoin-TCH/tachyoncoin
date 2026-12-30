@@ -1246,6 +1246,13 @@ class Index:
             entry = dict(item)
             entry["state"] = "confirmed"
             entry["confirmations"] = max(0, indexed - int(entry.get("height", 0)) + 1)
+            amount = 0
+            try:
+                amount = int(entry.get("amount", 0) or 0)
+            except (TypeError, ValueError):
+                amount = 0
+            # Defaults match the node: 6 confirmations, or 16 at 10,000 TCH.
+            entry["required_confirmations"] = 16 if amount >= 10000 * DECIMALS else 6
             out.append(entry)
         return {"address": address, "indexed_height": indexed, "count": len(items), "txs": out}
 
@@ -1596,9 +1603,9 @@ def build_public_stats(rpc: str) -> dict:
     reward = _as_float(supply.get("current_reward_tch"), 0.0)
     if reward <= 0 and supply.get("current_reward") not in (None, ""):
         reward = _as_float(supply.get("current_reward"), 0.0) / float(DECIMALS)
-    # getsupply reports the pre-DAG era subsidy (50 TCH). After BlockDAG activation
-    # each blue block pays that subsidy / 600 = 0.08333333 TCH.
-    if dag_active:
+    # Older nodes reported the pre-DAG era subsidy (50 TCH) after BlockDAG activation.
+    # Current nodes report the blue-block reward directly (0.08333333 TCH in era 0).
+    if dag_active and reward >= 1.0:
         reward = reward / float(DAG_EMISSION_SCALE)
     target_ms = mining.get("target_block_time_ms")
     if target_ms in (None, ""):

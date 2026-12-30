@@ -47,11 +47,11 @@ python3 pool/tachyon_pool.py \
   --db /var/lib/tachyoncoin/pool/pool.sqlite3 \
   --stratum-host 0.0.0.0 --stratum-port 3333 \
   --api-host 127.0.0.1 --api-port 8090 \
-  --fee-pct 1.0 --min-payout 1.0 --confirmations 6
+  --fee-pct 1.0 --min-payout 1.0 --confirmations 600 --min-confirm-age 1800
 ```
 
-Defaults: PPLNS with a 1% pool fee, minimum payout 1 TCH, payouts after 6
-confirmations and at least 60 seconds, share difficulty multiplier 4, and a
+Defaults: PPLNS with a 1% pool fee, minimum payout 1 TCH, payouts after 600
+confirmations and at least 1,800 seconds, share difficulty multiplier 4, and a
 minimum share difficulty of 16. Per-worker vardiff may rise above the live
 network difficulty so a fast rig is not stuck at the 16-hash floor; every
 accepted share is still checked against the network block target. The pool
@@ -78,7 +78,7 @@ The API listens on `127.0.0.1:8090` by default and only answers `GET`:
 ## Mine to the pool
 
 ```sh
-./build/tachyoncoin-pool-miner --pool HOST:3333 --address tchq1... --worker rig1 --threads 4 --mode light
+./build/tachyoncoin-pool-miner --pool HOST:3333 --backup-pool BACKUP:3333 --address tchq1... --worker rig1 --threads 4 --mode light
 ```
 
 `--mode fast` uses the RandomX dataset (about 2.5 GB RAM) and is faster;

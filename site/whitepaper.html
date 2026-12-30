@@ -16,6 +16,7 @@
 <p>Newly created command-line, miner-screen, and miner-package wallets default to ML-DSA-44. Those addresses start with <code>tchq1</code>. <code>tachyoncoin-wallet keygen --type tch1</code> (or <code>--ed25519</code>) still creates a legacy <code>tch1</code> wallet. The miner screen LEGACY KEY button does the same. Existing Ed25519 wallets keep loading, signing, and receiving.</p>
 <p>Holders migrate by creating a new ML-DSA-44 wallet and sending the balance to its <code>tchq1</code> address. TachyonCoin is not fully quantum-proof. Coins left on an old <code>tch1</code> address whose Ed25519 public key is already known remain exposed to a future quantum attack on that signature scheme until they are moved.</p>
 <p>ML-DSA-44 transactions are larger, about 4 KB, because the public key and signature count in full toward the 1,000,000-weight block limit. The consensus minimum fee remains an absolute floor. An uncongested chain currently accepts a fee of 4 base units. <code>tachyoncoin_estimatefee</code> can quote a recommended fee for that larger weight.</p>
+<p>Peer-to-peer encryption defaults to <code>prefer</code>: a node encrypts with peers that support the hybrid X25519+ML-KEM-768 handshake, and it still talks to older plaintext peers. <code>require</code> refuses a peer that will not encrypt. That transport does not protect against Sybil, eclipse, or unpinned man-in-the-middle attacks. The live public whitepaper is published separately from this repository and needs the same warning.</p>
 <p><a href="mine-index.html">Mine TCH</a></p>
 </main>
 </body>

@@ -5,11 +5,11 @@ Relay layer only. Nothing here changes block validity, proof of work, rewards, t
 
 ## Encrypted sessions (protocol v4)
 
-`p2p_encryption` defaults to `prefer`. A v4 node signs its encryption offer with a local Ed25519 identity stored in `<datadir>/p2p_identity`. If both peers offer encryption, the TCP dialer sends `ekex1` (X25519 public key and ML-KEM-768 public key) and the listener replies with `ekex2` (X25519 public key and ML-KEM-768 ciphertext). Both sides derive one key for each direction and confirm the transcript with `ekexf`. Later frames are a 4-byte length plus ChaCha20-Poly1305 ciphertext. A length above the cap is rejected before the ciphertext is allocated. Counters never reuse a nonce under the same key; keys ratchet after 2^20 messages or 1 GiB.
+`p2p_encryption` defaults to `prefer`, so encryption is on whenever the peer supports it. A v4 node signs its encryption offer with a local Ed25519 identity stored in `<datadir>/p2p_identity`. If both peers offer encryption, the TCP dialer sends `ekex1` (X25519 public key and ML-KEM-768 public key) and the listener replies with `ekex2` (X25519 public key and ML-KEM-768 ciphertext). Both sides derive one key for each direction and confirm the transcript with `ekexf`. Later frames are a 4-byte length plus ChaCha20-Poly1305 ciphertext. A length above the cap is rejected before the ciphertext is allocated. Counters never reuse a nonce under the same key; keys ratchet after 2^20 messages or 1 GiB.
 
 A v3 peer sends a 60-byte `version` with the genesis hash last. A v4 `version` inserts the signed offer before that genesis hash, so a v3 node still reads the same tail and the session stays plaintext. `require` refuses that fallback. Optional `p2p_pin` entries (`hex` identity, or `host:port=hex`) reject a seed whose identity does not match.
 
-This hides block and transaction bytes from a passive observer and detects ciphertext tampering. It does not authenticate an unpinned peer against an active man-in-the-middle, and it does not prevent Sybil or eclipse attacks.
+This hides block and transaction bytes from a passive observer and detects ciphertext tampering. The hybrid X25519+ML-KEM-768 transport does not protect against Sybil, eclipse, or unpinned man-in-the-middle attacks.
 
 ## What a node does
 - **Transaction relay.** A tx accepted into the mempool (from RPC, the gateway or a peer) is announced

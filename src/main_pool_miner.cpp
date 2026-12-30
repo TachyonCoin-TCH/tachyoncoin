@@ -84,7 +84,23 @@ bool send_all(int fd, const std::string& line) {
 void usage() {
     std::cout << "Usage: tachyoncoin-pool-miner --pool HOST:PORT --address tchq1... "
                  "[--worker NAME] [--threads N] [--mode light|fast] [--max-shares N]\n"
-                 "Legacy tch1 addresses still work.\n";
+                 "       [--pool HOST:PORT ...] [--backup-pool HOST:PORT ...]\n"
+                 "Legacy tch1 addresses still work. Repeat --pool or add --backup-pool for failover.\n"
+                 "The miner tries pools in order and returns to the first pool after a backup disconnects.\n";
+}
+
+bool parse_pool_endpoint(const std::string& pool_ep, std::string& host, uint16_t& port) {
+    auto colon = pool_ep.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= pool_ep.size()) return false;
+    host = pool_ep.substr(0, colon);
+    try {
+        unsigned long value = std::stoul(pool_ep.substr(colon + 1));
+        if (value == 0 || value > 65535) return false;
+        port = static_cast<uint16_t>(value);
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -93,7 +109,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    std::string pool_ep;
+    std::vector<std::string> pool_eps;
     std::string address;
     std::string worker = "default";
     unsigned threads = 1;
@@ -109,7 +125,7 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--pool") pool_ep = next();
+        if (a == "--pool" || a == "--backup-pool") pool_eps.push_back(next());
         else if (a == "--address") address = next();
         else if (a == "--worker") worker = next();
         else if (a == "--threads") threads = std::max<unsigned>(1, static_cast<unsigned>(std::stoul(next())));
@@ -121,7 +137,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (pool_ep.empty() || address.empty()) {
+    if (pool_eps.empty() || address.empty()) {
         usage();
         return 1;
     }
@@ -133,21 +149,32 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto colon = pool_ep.rfind(':');
-    if (colon == std::string::npos) {
-        std::cerr << "--pool must be HOST:PORT\n";
-        return 1;
+    std::vector<std::pair<std::string, uint16_t>> pools;
+    for (const auto& pool_ep : pool_eps) {
+        std::string host;
+        uint16_t port = 0;
+        if (!parse_pool_endpoint(pool_ep, host, port)) {
+            std::cerr << "--pool and --backup-pool must be HOST:PORT\n";
+            return 1;
+        }
+        pools.push_back({host, port});
     }
-    std::string host = pool_ep.substr(0, colon);
-    uint16_t port = static_cast<uint16_t>(std::stoul(pool_ep.substr(colon + 1)));
+    size_t pool_index = 0;
+    std::string host = pools[pool_index].first;
+    uint16_t port = pools[pool_index].second;
 
     tachyoncoin::randomx_set_mode(tachyoncoin::randomx_mode_from_name(mode));
     std::string login = address + "." + worker;
 
     std::cout << "[pool-miner] Zero-sync TachyonCoin pool miner starting\n"
               << "[pool-miner] Pool: " << host << ":" << port << " | Address: " << address
-              << " | Worker: " << worker << " | Threads: " << threads << " | RandomX mode: " << mode << "\n"
-              << std::flush;
+              << " | Worker: " << worker << " | Threads: " << threads << " | RandomX mode: " << mode << "\n";
+    if (pools.size() > 1) {
+        std::cout << "[pool-miner] Failover pools:";
+        for (size_t i = 1; i < pools.size(); ++i) std::cout << " " << pools[i].first << ":" << pools[i].second;
+        std::cout << "\n";
+    }
+    std::cout << std::flush;
 
     std::mutex job_mu;
     StratumJob current_job;
@@ -290,11 +317,14 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Stratum connection loop with auto-reconnect
+    // Stratum connection loop with auto-reconnect and ordered pool failover.
     while (!g_stop.load()) {
+        host = pools[pool_index].first;
+        port = pools[pool_index].second;
         int fd = connect_tcp(host, port);
         if (fd < 0) {
             std::cerr << "[pool-miner] Could not connect to " << host << ":" << port << ", retrying in 2s...\n";
+            if (pools.size() > 1) pool_index = (pool_index + 1) % pools.size();
             std::this_thread::sleep_for(std::chrono::seconds(2));
             continue;
         }
@@ -408,6 +438,12 @@ int main(int argc, char** argv) {
         job_gen.store(0, std::memory_order_release);
         if (!g_stop.load()) {
             std::cerr << "[pool-miner] Disconnected from pool, reconnecting in 2s...\n";
+            // After a live session drops, try the next pool once, then prefer the primary again
+            // on the following failure so a recovered primary is not abandoned.
+            if (pools.size() > 1) {
+                if (pool_index + 1 < pools.size()) ++pool_index;
+                else pool_index = 0;
+            }
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }

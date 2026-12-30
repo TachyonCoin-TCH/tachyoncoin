@@ -7,6 +7,7 @@
 #include "tachyoncoin/randomx.hpp"
 #include "tachyoncoin/stark.hpp"
 #include "tachyoncoin/state.hpp"
+#include "tachyoncoin/block_cache.hpp"
 #include "tachyoncoin/store.hpp"
 
 #include <atomic>
@@ -107,6 +108,14 @@ struct NodeConfig {
     std::string p2p_listen;
     bool p2p_enabled = false;
     std::string p2p_encryption = "prefer";  // prefer | require | off
+    // Mainnet pauses mining with zero ready peers unless this is set.
+    // Testnet and regtest default to allowing isolated mining.
+    bool allow_isolated_mining = false;
+    bool allow_isolated_mining_set = false;
+    // Payment confirmation guidance. Not a consensus rule.
+    uint64_t payment_confirmations = 6;
+    uint64_t large_payment_confirmations = 16;
+    uint64_t large_payment_threshold = 10000 * kDecimals;
     std::vector<std::string> p2p_pins;
     std::vector<std::string> addnode;
     std::vector<std::string> connect_peers;
@@ -204,6 +213,7 @@ public:
     uint64_t fallback_replay_reorgs_count() const;
     struct MemoryStats {
         size_t all_blocks = 0;
+        size_t known_blocks = 0;
         size_t dag_states = 0;
         size_t snapshots = 0;
         size_t undos = 0;

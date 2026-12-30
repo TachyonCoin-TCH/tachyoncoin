@@ -59,6 +59,7 @@ NodeConfig enc_leader(const Keypair& seq, const Keypair& prover, const std::stri
     c.p2p_enabled = true;
     c.p2p_listen = "127.0.0.1:0";
     c.p2p_encryption = enc;
+    c.allow_isolated_mining = true;
     c.mode = "leader";
     c.enable_faucet = false;
     c.consensus.pow_limit_bits = kRegtestPowLimitBits;

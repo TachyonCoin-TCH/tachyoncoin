@@ -34,7 +34,7 @@ using namespace tachyoncoin;
 
 TEST(Network, MainnetParams) {
     auto mainnet = network_params(NetworkKind::Mainnet);
-    EXPECT_EQ(mainnet.pow_limit_bits, 0x1e0ffff0u);
+    EXPECT_EQ(mainnet.pow_limit_bits, 0x1e00fff0u);
     EXPECT_EQ(mainnet.p2p_port, 9733);
     EXPECT_EQ(mainnet.rpc_port, 9732);
     EXPECT_EQ(mainnet.magic, (std::array<uint8_t, 4>{0x54, 0x43, 0x48, 0x4d}));
@@ -51,8 +51,17 @@ TEST(Network, MainnetParams) {
     EXPECT_FALSE(cfg.bitcoin.has_value());
     EXPECT_FALSE(cfg.bridge.has_value());
     EXPECT_TRUE(cfg.dns_seeds.empty());
-    EXPECT_EQ(cfg.consensus.pow_limit_bits, 0x1e0ffff0u);
+    EXPECT_EQ(cfg.consensus.pow_limit_bits, 0x1e00fff0u);
     EXPECT_FALSE(cfg.enable_faucet);
+    EXPECT_EQ(cfg.p2p_encryption, "prefer");
+    EXPECT_FALSE(cfg.allow_isolated_mining);
+    EXPECT_EQ(cfg.payment_confirmations, 6u);
+    EXPECT_EQ(cfg.large_payment_confirmations, 16u);
+    EXPECT_EQ(cfg.large_payment_threshold, 10000u * kDecimals);
+    EXPECT_EQ(checkpoint_hash(NetworkKind::Mainnet, 5094), parse_hash("9c9cc4c12fa12facbe799333f4fff04ec1df7fc71d80b5ea4304d4b03a000000"));
+    EXPECT_EQ(checkpoint_hash(NetworkKind::Mainnet, 14700), parse_hash("9b4f33128632535fa1af3c7b93320004152f160ba083e4c781a58e961fc3121b"));
+    EXPECT_EQ(checkpoint_hash(NetworkKind::Mainnet, 179000), parse_hash("8ccb3268c772f61265a66236d7cb0cdf77e14eb01865151e3112ecbc870f1cc6"));
+    EXPECT_EQ(highest_checkpoint(NetworkKind::Mainnet), 179000u);
 }
 
 TEST(Network, MainnetGenesisAndLocalPeers) {
@@ -62,7 +71,7 @@ TEST(Network, MainnetGenesisAndLocalPeers) {
     EXPECT_EQ(hex_encode(genesis.hash()), std::string(kMainnetGenesisHashHex));
     EXPECT_EQ(genesis.coinbase, 0u);
     EXPECT_EQ(genesis.coinbase_message, std::string(kMainnetGenesisMessage));
-    EXPECT_EQ(genesis.bits, kMainnetPowLimitBits);
+    EXPECT_EQ(genesis.bits, kMainnetGenesisBits);
     EXPECT_TRUE(genesis.meets_pow());
     EXPECT_EQ(genesis.state_root, State{}.root());
     genesis.verify_signature(genesis.miner);
@@ -81,6 +90,7 @@ TEST(Network, MainnetGenesisAndLocalPeers) {
     leader.listen = "127.0.0.1:0";
     leader.p2p_enabled = true;
     leader.p2p_listen = "127.0.0.1:0";
+    leader.allow_isolated_mining = true;
     leader.mode = "leader";
     leader.enable_faucet = false;
     leader.consensus.pow_limit_bits = kRegtestPowLimitBits;
@@ -584,6 +594,7 @@ tachyoncoin::NodeConfig fork_leader(const tachyoncoin::Keypair& seq, const tachy
     c.data_dir = dir;
     c.listen = "127.0.0.1:0";
     c.p2p_enabled = false;
+    c.allow_isolated_mining = true;
     c.mode = "leader";
     c.enable_faucet = false;
     c.consensus.pow_limit_bits = kRegtestPowLimitBits;
@@ -9033,4 +9044,90 @@ TEST(RulesV3Transition, GetStarkStatusAtActivationMinusOneReportsNextRule) {
 
     leader.stop();
     std::filesystem::remove_all(dir);
+}
+
+TEST(Resilience, MainnetIsolatedMiningPausesUnlessOverridden) {
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto dir = std::filesystem::temp_directory_path() / "tch-isolated-main";
+    std::filesystem::remove_all(dir);
+    auto cfg = fork_leader(seq, prover, dir.string(), 6048);
+    cfg.network = NetworkKind::Mainnet;
+    cfg.p2p_enabled = true;
+    cfg.p2p_listen = "127.0.0.1:0";
+    cfg.allow_isolated_mining = false;
+    auto node = start(cfg);
+    EXPECT_THROW(node.testing_force_mine(kMainnetGenesisTimeMs + 600000), std::exception);
+    node.stop();
+
+    auto ok_dir = std::filesystem::temp_directory_path() / "tch-isolated-main-ok";
+    std::filesystem::remove_all(ok_dir);
+    cfg.data_dir = ok_dir.string();
+    cfg.allow_isolated_mining = true;
+    auto open = start(cfg);
+    EXPECT_NO_THROW(open.testing_force_mine(kMainnetGenesisTimeMs + 600000));
+    EXPECT_EQ(open.tip().height, 1u);
+    open.stop();
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(ok_dir);
+}
+
+TEST(Resilience, PaymentConfirmationPolicyAndDiskReload) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-confirm-policy";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto cfg = fork_leader(seq, prover, dir.string(), 100000);
+    auto node = start(cfg);
+    auto head = l2_call(node.rpc_url(), "tachyoncoin_getChainHead", nlohmann::json::object());
+    EXPECT_EQ(head["payment_confirmations"], 6);
+    EXPECT_EQ(head["large_payment_confirmations"], 16);
+    EXPECT_EQ(head["large_payment_threshold_tch"], "10000.00000000");
+    for (int i = 0; i < 8; ++i) node.testing_force_mine(1'700'000'000'000 + i * 600000);
+    auto old = l2_call(node.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(old["height"], 1);
+    auto stats = node.memory_stats();
+    EXPECT_GE(stats.known_blocks, stats.all_blocks);
+    node.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Resilience, OldBlockBodiesReloadAfterMemoryPrune) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-body-prune";
+    std::filesystem::remove_all(dir);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+    auto node = start(cfg);
+    for (int i = 0; i < 220; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    auto stats = node.memory_stats();
+    EXPECT_LT(stats.all_blocks, stats.known_blocks);
+    auto old = l2_call(node.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(old["height"], 1);
+    EXPECT_EQ(node.tip().height, 220u);
+    node.stop();
+    auto restarted = start(cfg);
+    EXPECT_EQ(restarted.tip().height, 220u);
+    auto again = l2_call(restarted.rpc_url(), "tachyoncoin_getBlockByHeight", {{"height", 1}});
+    EXPECT_EQ(again["hash"], old["hash"]);
+    restarted.testing_force_mine(1'700'000'000'000 + 220 * 1000);
+    EXPECT_EQ(restarted.tip().height, 221u);
+    restarted.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Resilience, PoolMinerHelpListsBackupPools) {
+    std::string bin = std::string(TACHYONCOIN_SOURCE_DIR) + "/build/tachyoncoin-pool-miner";
+    if (!std::filesystem::exists(bin)) GTEST_SKIP() << "pool miner binary is not built";
+    std::string cmd = bin + " --help > /tmp/tch-pool-miner-help.txt";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+    std::ifstream in("/tmp/tch-pool-miner-help.txt");
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    EXPECT_NE(text.find("--backup-pool"), std::string::npos);
+    EXPECT_NE(text.find("--pool HOST:PORT"), std::string::npos);
 }

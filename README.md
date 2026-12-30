@@ -10,11 +10,11 @@ That builds `tachyoncoin-node` when it is missing, creates a wallet in `ui/data/
 
 The screen walks through a new key, a backup download, the network, and START MINING. Testnet is the default. `./ui/start-mining.sh mainnet` runs the real chain (see below). `./ui/start-mining.sh regtest` uses an easy local chain so a block shows up quickly. If no node is running, the screen says NODE OFFLINE, shows that command, and leaves START MINING off until the node answers.
 
-TachyonCoin is a proof-of-work chain with a fast sequencer in front of it. A user gets a signed preconfirmation in the next slot (about 400 ms). The leader then mines a double-SHA256 block that includes those transactions and pays the subsidy to the miner. Batches of those blocks are anchored with an 80-byte `OP_RETURN` whose magic is `TACH`.
+TachyonCoin is a CPU-mined proof-of-work chain. Mainnet uses RandomX and a 1-second GHOSTDAG BlockDAG. A blue block currently pays 0.08333333 TCH. New wallets default to ML-DSA-44 (`tchq1`). Bitcoin anchoring and the xSAT bridge stay off on mainnet.
 
-The native coin is **TCH**. 1 TCH = 100,000,000 base units. TCH is created only by the block subsidy. A confirmed bridge deposit credits a separate balance named **xSAT**, and a withdrawal burns xSAT. Fees are paid in TCH.
+The native coin is **TCH**. 1 TCH = 100,000,000 base units. TCH is created only by the block subsidy. Fees are paid in TCH.
 
-Bitcoin is the settlement chain for anchors and for the xSAT bridge. It is not a TachyonCoin product name, and this repository never spends mainnet coins. The demo and the integration test talk only to Bitcoin Core regtest.
+Payment guidance, pool failover, solo mining, checkpoints, and deep-split recovery are in `docs/CONFIRMATIONS.md`, `docs/SOLO_MINING.md`, `docs/CHECKPOINTS.md`, and `docs/DEEP_SPLIT.md`.
 
 ## Launch mainnet from your own computer
 
@@ -28,14 +28,14 @@ This builds the node, wallet and miner if they are missing (2 compile jobs; set 
 
 1. A client builds `{sender, receiver, amount, fee, nonce}`, hashes the canonical bytes with SHA-256, signs that hash, and submits the transaction to the leader over JSON-RPC (`tachyoncoin_sendTransaction`). New wallets default to NIST FIPS 204 ML-DSA-44 (`tchq1` addresses, `TACH.tx.v3`). Existing Ed25519 wallets keep signing `TACH.tx.v2` with `tch1` addresses.
 2. The leader checks the signature and the nonce, then executes the slot. Transactions declare the accounts they write. Non-overlapping lock sets run in one parallel wave; conflicting transactions run in later waves of the same slot. State is an account-based sparse Merkle tree. The leader returns a signed preconfirmation. That preconfirmation is soft.
-3. The same slot is sealed into a proof-of-work block. The header is double-SHA256. The miner who finds a nonce under the compact target receives the block subsidy plus the fees in that block. The post-state root is stored in LevelDB.
+3. The same slot is sealed into a proof-of-work block. Before block 14,700 the header was double-SHA256. From block 14,700 the proof of work is RandomX, and a blue BlockDAG block pays 0.08333333 TCH plus fees. The post-state root is stored in LevelDB.
 4. When enough blocks, transactions, or time have accumulated, the leader writes the batch blob to the local data-availability directory and signs a statement with the mock prover. The statement covers `prev_root`, `new_root`, `batch_hash`, and `da_commitment`.
-5. The leader publishes an 80-byte payload in a Bitcoin `OP_RETURN`. Finality moves from soft, to proven, to broadcast, to anchored (in a Bitcoin block), to finalized after N Bitcoin confirmations. N defaults to 6 and is 3 in the demo. If that Bitcoin transaction leaves the best chain, the node anchors the same batch again.
-6. A wallet fetches the Merkle branch for its account and checks it against the state root in the Bitcoin `OP_RETURN`. It does not trust the node's claim about the root.
+5. On mainnet, Bitcoin anchoring stays off. A payment is in a block once it is included. Ordinary payments use 6 confirmations. A payment of 10,000 TCH or more uses 16 confirmations. Those counts are guidance, not finality. See `docs/CONFIRMATIONS.md`.
+6. A wallet reads the transaction and its confirmation count from a node or the gateway. It does not treat a soft receipt as settlement.
 
 ## Issuance
 
-TCH follows a Bitcoin-style subsidy. The initial reward is exactly 50 TCH, because `30,000,000 / (2 × 300,000) = 50`. Every 300,000 blocks the reward is an integer right shift. At a 10-minute target, one era is about 5.70 years.
+TCH follows a capped subsidy. The era-0 reward is 50 TCH per 600 blue blocks, so each blue block pays 0.08333333 TCH. Every 300,000 pre-DAG-equivalent blocks the era reward halves. The 30,000,000 TCH cap is unchanged.
 
 | Constant | Value |
 | --- | --- |
@@ -98,7 +98,7 @@ RandomX keys rotate every 2048 blocks with a 64-block lag. The key is the ancest
 
 Every 2016 blocks the target is retargeted toward a 10-minute spacing. The timespan is clamped to between one quarter and four times the target timespan, then the target is clamped to the proof-of-work limit.
 
-`pow_limit_bits` defaults to `0x207fffff` (545259519), the easy regtest limit, so tests and the demo mine immediately. Mainnet uses `0x1e0ffff0`, easier than `0x1d00ffff`, so a few CPUs can mine the first 2016 blocks before retarget. The demo sets `halving_interval` to 10. Production stays 300,000 blocks, a 2016-block retarget, a 600-second spacing, a 50 TCH subsidy, and the 30,000,000 TCH cap. How to run a mainnet node is in `docs/MAINNET_DEPLOY.md`.
+`pow_limit_bits` defaults to `0x207fffff` (545259519) on regtest, so tests and the demo mine immediately. Mainnet genesis bits are `0x1e0ffff0`. The built-in mainnet retarget ceiling is `0x1e00fff0`, the same value as `config/tachyoncoin.mainnet.conf`. After block 14,700 the chain uses RandomX, a 1-second BlockDAG, and a blue-block reward of 0.08333333 TCH. How to run a mainnet node is in `docs/MAINNET_DEPLOY.md`.
 
 The leader mines only when `consensus.mine = true`, `tachyoncoin-node --mine`, or `tachyoncoin_generate` is used. `mine = false` never hashes a block on its own, even if the mempool has transactions. `consensus.mine = true` also mines an empty coinbase block every slot. `tachyon-miner` asks the leader to mine through `tachyoncoin_generate`. `tachyoncoin_getmininginfo` reports the tip bits, the next target, the chain work, the active PoW algorithm, and RandomX mode/seed. Genesis must carry the sequencer signature. Later blocks are valid on proof of work, the retarget, and the coinbase rules alone.
 
@@ -170,6 +170,8 @@ C++20, one static library, four binaries. Persistence is LevelDB. Crypto is Open
 Protocol v4 can encrypt a session after the existing `version` exchange. Two upgraded nodes run a hybrid handshake: X25519 plus ML-KEM-768 (FIPS 203), with both shared secrets combined by HKDF-SHA256 over a transcript hash, in the same spirit as TLS X25519MLKEM768. Application messages then use ChaCha20-Poly1305 with a separate key and counter for each direction. The genesis hash stays the last 32 bytes of `version`, so a v3 node still accepts a v4 advertisement and the two sides continue in plaintext.
 
 `p2p_encryption` is `prefer` (default), `require`, or `off`. `prefer` encrypts when the peer also offers encryption and otherwise stays compatible with older nodes. `require` drops a peer that will not encrypt. `off` speaks plaintext. This is a relay change. It does not change consensus.
+
+The hybrid X25519+ML-KEM-768 transport does not protect against Sybil, eclipse, or unpinned man-in-the-middle attacks. Pin seed identities with `p2p_pin` if you need that check.
 
 The session protects against passive eavesdropping, including harvest-now-decrypt-later of recorded traffic, and against an on-path attacker who can only tamper with ciphertext. Each node has an Ed25519 identity key used to sign its v4 `version` fields, and operators can pin those keys for seed nodes. `tachyoncoin_getPeerInfo` reports whether a peer is encrypted, the session id, and the peer identity. Without a pin, the handshake is not a substitute for a public-key directory: an active man-in-the-middle can still sit between two peers that do not authenticate each other. Encryption also does not stop Sybil identities or eclipse attacks. A `prefer` node that is shown a rewritten v3 `version` will still fall back to plaintext, which is required so old nodes can sync during rollout.
 

@@ -42,9 +42,9 @@ TCH follows a capped subsidy. The era-0 reward is 50 TCH per 600 blue blocks, so
 | Cap | 30,000,000 TCH (`3,000,000,000,000,000` base units) |
 | Initial subsidy | 50 TCH (`5,000,000,000` base units) |
 | Halving interval | 300,000 ten-minute-equivalent blocks (180,000,000 one-second blue blocks after block 14,700) |
-| Scheduled supply | 29,999,999.967 TCH (`2,999,999,996,700,000` base units) |
-| Unissued gap | 0.033 TCH (`3,300,000` base units) |
-| Eras with a non-zero reward | 33 (the subsidy shifts from `5,000,000,000` down to `1`) |
+| Scheduled supply | 29,999,977.22940000 TCH (`2,999,997,722,940,000` base units) |
+| Unissued gap | 22.77060000 TCH (`2,277,060,000` base units) |
+| Eras with a non-zero reward | 23 (the reward per 1-second blue block shifts from `8,333,333` down to `1` base units) |
 
 There is no premine. Genesis allocations default to zero, and the demo uses zero. A non-zero allocation is counted in `tch_minted` and toward the cap. The dev faucet spends TCH the miner has already earned. It does not mint.
 
@@ -54,43 +54,33 @@ The coinbase may include fees. Newly minted TCH is `coinbase − fees`. Fees are
 
 Halvings count in ten-minute-equivalent heights. Before block 14,700 each block was a 10-minute block, so the two are the same. Since block 14,700 (1-second GHOSTDAG BlockDAG), 600 blue blocks make one ten-minute-equivalent block, and each blue block pays the era reward ÷ 600 (about 0.0833 TCH in era 0). Red blocks pay nothing. The equivalent height is `14,700 + (blue score − 14,700) / 600`, and the real blue score where an era starts is `14,700 + (equivalent height − 14,700) × 600`. For example, era 1 starts at blue score 171,194,700, not at block 300,000.
 
-Cumulative supply in the table is the total after that era has produced 300,000 ten-minute-equivalent blocks. The year is the start of the era at one ten-minute-equivalent block every 10 minutes, which means 600 one-second blue blocks every 10 minutes after block 14,700 (`height × 10 / (60 × 24 × 365.25)`). If blocks arrive slower than one per second, every date moves later by the same factor.
+The table uses real block numbers. Era 0 includes the 14,700 blocks before the BlockDAG, at 50 TCH each. After that, each era has 180,000,000 one-second blue blocks, and each pays the era reward ÷ 600, rounded down to whole base units. That rounding is why the total ends slightly under 30,000,000 TCH, and why the reward reaches 0 after era 22. Cumulative supply is the total at the end of each era. Years assume one blue block per second after block 14,700; if blocks arrive slower, every date moves later by the same factor.
 
-| Era | First ten-minute-equivalent height | Reward per ten-minute-equivalent block (TCH) | Cumulative (TCH) | Approx. year |
+| Era | First block (real blue score) | Reward per block (TCH) | Cumulative (TCH) | Years after block 14,700 |
 | --- | --- | --- | --- | --- |
-| 0 | 0 | 50.00000000 | 15000000.00000000 | 0.00 |
-| 1 | 300000 | 25.00000000 | 22500000.00000000 | 5.70 |
-| 2 | 600000 | 12.50000000 | 26250000.00000000 | 11.41 |
-| 3 | 900000 | 6.25000000 | 28125000.00000000 | 17.11 |
-| 4 | 1200000 | 3.12500000 | 29062500.00000000 | 22.82 |
-| 5 | 1500000 | 1.56250000 | 29531250.00000000 | 28.52 |
-| 6 | 1800000 | 0.78125000 | 29765625.00000000 | 34.22 |
-| 7 | 2100000 | 0.39062500 | 29882812.50000000 | 39.93 |
-| 8 | 2400000 | 0.19531250 | 29941406.25000000 | 45.63 |
-| 9 | 2700000 | 0.09765625 | 29970703.12500000 | 51.33 |
-| 10 | 3000000 | 0.04882812 | 29985351.56100000 | 57.04 |
-| 11 | 3300000 | 0.02441406 | 29992675.77900000 | 62.74 |
-| 12 | 3600000 | 0.01220703 | 29996337.88800000 | 68.45 |
-| 13 | 3900000 | 0.00610351 | 29998168.94100000 | 74.15 |
-| 14 | 4200000 | 0.00305175 | 29999084.46600000 | 79.85 |
-| 15 | 4500000 | 0.00152587 | 29999542.22700000 | 85.56 |
-| 16 | 4800000 | 0.00076293 | 29999771.10600000 | 91.26 |
-| 17 | 5100000 | 0.00038146 | 29999885.54400000 | 96.97 |
-| 18 | 5400000 | 0.00019073 | 29999942.76300000 | 102.67 |
-| 19 | 5700000 | 0.00009536 | 29999971.37100000 | 108.37 |
-| 20 | 6000000 | 0.00004768 | 29999985.67500000 | 114.08 |
-| 21 | 6300000 | 0.00002384 | 29999992.82700000 | 119.78 |
-| 22 | 6600000 | 0.00001192 | 29999996.40300000 | 125.48 |
-| 23 | 6900000 | 0.00000596 | 29999998.19100000 | 131.19 |
-| 24 | 7200000 | 0.00000298 | 29999999.08500000 | 136.89 |
-| 25 | 7500000 | 0.00000149 | 29999999.53200000 | 142.60 |
-| 26 | 7800000 | 0.00000074 | 29999999.75400000 | 148.30 |
-| 27 | 8100000 | 0.00000037 | 29999999.86500000 | 154.00 |
-| 28 | 8400000 | 0.00000018 | 29999999.91900000 | 159.71 |
-| 29 | 8700000 | 0.00000009 | 29999999.94600000 | 165.41 |
-| 30 | 9000000 | 0.00000004 | 29999999.95800000 | 171.12 |
-| 31 | 9300000 | 0.00000002 | 29999999.96400000 | 176.82 |
-| 32 | 9600000 | 0.00000001 | 29999999.96700000 | 182.52 |
+| 0 | 0 | 0.08333333 | 14999999.42940000 | 0.00 |
+| 1 | 171194700 | 0.04166666 | 22499998.22940000 | 5.42 |
+| 2 | 351194700 | 0.02083333 | 26249997.62940000 | 11.13 |
+| 3 | 531194700 | 0.01041666 | 28124996.42940000 | 16.83 |
+| 4 | 711194700 | 0.00520833 | 29062495.82940000 | 22.54 |
+| 5 | 891194700 | 0.00260416 | 29531244.62940000 | 28.24 |
+| 6 | 1071194700 | 0.00130208 | 29765619.02940000 | 33.94 |
+| 7 | 1251194700 | 0.00065104 | 29882806.22940000 | 39.65 |
+| 8 | 1431194700 | 0.00032552 | 29941399.82940000 | 45.35 |
+| 9 | 1611194700 | 0.00016276 | 29970696.62940000 | 51.06 |
+| 10 | 1791194700 | 0.00008138 | 29985345.02940000 | 56.76 |
+| 11 | 1971194700 | 0.00004069 | 29992669.22940000 | 62.46 |
+| 12 | 2151194700 | 0.00002034 | 29996330.42940000 | 68.17 |
+| 13 | 2331194700 | 0.00001017 | 29998161.02940000 | 73.87 |
+| 14 | 2511194700 | 0.00000508 | 29999075.42940000 | 79.57 |
+| 15 | 2691194700 | 0.00000254 | 29999532.62940000 | 85.28 |
+| 16 | 2871194700 | 0.00000127 | 29999761.22940000 | 90.98 |
+| 17 | 3051194700 | 0.00000063 | 29999874.62940000 | 96.69 |
+| 18 | 3231194700 | 0.00000031 | 29999930.42940000 | 102.39 |
+| 19 | 3411194700 | 0.00000015 | 29999957.42940000 | 108.09 |
+| 20 | 3591194700 | 0.00000007 | 29999970.02940000 | 113.80 |
+| 21 | 3771194700 | 0.00000003 | 29999975.42940000 | 119.50 |
+| 22 | 3951194700 | 0.00000001 | 29999977.22940000 | 125.21 |
 
 ## Mining
 

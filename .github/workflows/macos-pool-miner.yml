@@ -30,7 +30,7 @@ jobs:
         include:
           # macos-14 / macos-13 labels were retired. These are the current
           # Apple Silicon and Intel macOS runners.
-          - os: macos-15
+          - os: macos-latest
             arch: arm64
           - os: macos-15-intel
             arch: x86_64

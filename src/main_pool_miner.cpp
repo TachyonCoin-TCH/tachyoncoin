@@ -166,43 +166,102 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> rpc_id{10};
     std::mutex queue_mu;
     std::condition_variable queue_cv;
-    std::deque<std::string> submit_q;
-    constexpr size_t kMaxQueuedSubmits = 256;
+    struct QueuedSubmit {
+        std::string line;
+        std::string job_id;
+        uint64_t height = 0;
+        bool block_candidate = false;
+    };
+    std::deque<QueuedSubmit> submit_q;
+    QueuedSubmit pending_submit;
+    bool have_pending_submit = false;
+    bool submit_inflight = false;
 
-    auto submit_share = [&](const std::string& job_id, uint32_t nonce) {
+    // The live pool keeps earlier jobs for the same tip, and rejects a job once
+    // its height is no longer the current work. It also handles one submit at a
+    // time per connection. A light-mode miner can find shares faster than that,
+    // and the unread backlog is rejected as stale after the next height.
+    auto job_still_accepted = [&](const std::string& job_id, uint64_t height) {
+        std::lock_guard lk(job_mu);
+        if (current_job.job_id.empty()) return false;
+        if (current_job.job_id == job_id) return true;
+        return height != 0 && current_job.height == height;
+    };
+
+    auto enqueue_submit_locked = [&](QueuedSubmit item) {
+        submit_q.push_back(std::move(item));
+        submit_inflight = true;
+        shares_submitted.fetch_add(1);
+    };
+
+    auto submit_share = [&](const std::string& job_id, uint64_t height, uint32_t nonce, bool block_candidate) {
+        if (!job_still_accepted(job_id, height)) return;
         uint64_t id = rpc_id.fetch_add(1);
         nlohmann::json req = {
             {"id", id},
             {"method", "mining.submit"},
             {"params", nlohmann::json::array({login, job_id, nonce})},
         };
-        std::string line = req.dump() + "\n";
+        QueuedSubmit item;
+        item.line = req.dump() + "\n";
+        item.job_id = job_id;
+        item.height = height;
+        item.block_candidate = block_candidate;
         {
             std::lock_guard lk(queue_mu);
-            if (submit_q.size() >= kMaxQueuedSubmits) {
-                submit_q.pop_front();
+            if (submit_inflight) {
+                if (!have_pending_submit || block_candidate || !pending_submit.block_candidate) {
+                    pending_submit = std::move(item);
+                    have_pending_submit = true;
+                }
+                return;
             }
-            submit_q.push_back(std::move(line));
+            enqueue_submit_locked(std::move(item));
         }
         queue_cv.notify_one();
-        shares_submitted.fetch_add(1);
+    };
+
+    auto finish_submit = [&]() {
+        QueuedSubmit next;
+        bool send_next = false;
+        {
+            std::lock_guard lk(queue_mu);
+            submit_inflight = false;
+            if (have_pending_submit) {
+                next = std::move(pending_submit);
+                have_pending_submit = false;
+                send_next = true;
+            }
+        }
+        if (send_next && job_still_accepted(next.job_id, next.height)) {
+            std::lock_guard lk(queue_mu);
+            if (!submit_inflight) {
+                enqueue_submit_locked(std::move(next));
+                queue_cv.notify_one();
+            }
+        }
     };
 
     std::thread submit_thread([&] {
         while (!g_stop.load()) {
-            std::string line;
+            QueuedSubmit item;
             {
                 std::unique_lock lk(queue_mu);
                 queue_cv.wait_for(lk, std::chrono::milliseconds(200), [&] {
                     return g_stop.load() || !submit_q.empty();
                 });
                 if (submit_q.empty()) continue;
-                line = std::move(submit_q.front());
+                item = std::move(submit_q.front());
                 submit_q.pop_front();
+            }
+            if (!job_still_accepted(item.job_id, item.height)) {
+                finish_submit();
+                continue;
             }
             std::lock_guard lk(sock_mu);
             int fd = active_fd.load();
-            if (fd < 0 || !send_all(fd, line)) {
+            if (fd < 0 || !send_all(fd, item.line)) {
+                finish_submit();
                 continue;
             }
         }
@@ -255,7 +314,8 @@ int main(int argc, char** argv) {
                 // network-valid nonce must still be submitted even if it misses share_target.
                 if (tachyoncoin::hash_meets_target(h, job.share_target) ||
                     tachyoncoin::hash_meets_target(h, job.network_target)) {
-                    submit_share(job.job_id, nonce);
+                    submit_share(job.job_id, job.height, nonce,
+                                 tachyoncoin::hash_meets_target(h, job.network_target));
                     if (max_shares > 0 && shares_submitted.load() >= max_shares) {
                         // Brief wait for response before stopping
                         std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -363,11 +423,18 @@ int main(int argc, char** argv) {
                                 auto nt = tachyoncoin::hex_decode(p[6].get<std::string>());
                                 if (nt.size() == 32) std::memcpy(j.network_target.data(), nt.data(), 32);
                                 j.height = p[7].get<uint64_t>();
+                                bool height_changed = false;
                                 {
                                     std::lock_guard lk(job_mu);
+                                    height_changed = current_job.height != 0 && current_job.height != j.height;
                                     j.generation = current_job.generation + 1;
                                     current_job = std::move(j);
                                     job_gen.store(current_job.generation, std::memory_order_release);
+                                }
+                                if (height_changed) {
+                                    std::lock_guard lk(queue_mu);
+                                    submit_q.clear();
+                                    have_pending_submit = false;
                                 }
                             }
                         }
@@ -384,6 +451,7 @@ int main(int argc, char** argv) {
                         } else if (id >= 10) {
                             if (msg.contains("result") && msg["result"].is_boolean() && msg["result"].get<bool>()) {
                                 auto acc = shares_accepted.fetch_add(1) + 1;
+                                finish_submit();
                                 if (max_shares > 0 && acc >= max_shares) {
                                     std::cout << "[pool-miner] Reached --max-shares=" << max_shares << ", exiting cleanly\n" << std::flush;
                                     g_stop.store(true);
@@ -391,6 +459,7 @@ int main(int argc, char** argv) {
                                 }
                             } else {
                                 shares_rejected.fetch_add(1);
+                                finish_submit();
                                 std::cerr << "[pool-miner] Share rejected: " << line << "\n";
                             }
                         }
@@ -408,6 +477,8 @@ int main(int argc, char** argv) {
         {
             std::lock_guard lk(queue_mu);
             submit_q.clear();
+            have_pending_submit = false;
+            submit_inflight = false;
         }
         job_gen.store(0, std::memory_order_release);
         if (!g_stop.load()) {

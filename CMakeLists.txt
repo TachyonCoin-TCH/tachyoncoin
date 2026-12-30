@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-# Portable Mac binaries: Apple Silicon targets macOS 11, Intel targets 10.15.
+# Portable Mac binaries: Both Apple Silicon and Intel target macOS 11; current Xcode libc++ rejects older targets.
 # CMAKE_OSX_ARCHITECTURES wins over the host CPU so an Apple Silicon machine
 # can produce an Intel miner.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
@@ -17,7 +17,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     if(_tachyon_target_arch STREQUAL "arm64" OR _tachyon_target_arch STREQUAL "aarch64")
         set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
     else()
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version" FORCE)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
     endif()
 endif()
 

@@ -2,6 +2,7 @@
 
 #include "tachyoncoin/network.hpp"
 #include "tachyoncoin/p2p_crypto.hpp"
+#include "tachyoncoin/snapshot_sync.hpp"
 #include "tachyoncoin/types.hpp"
 
 #include <algorithm>
@@ -51,6 +52,8 @@ struct PeerInfo {
     bool encrypted = false;
     std::string session_id;     // hex of the handshake transcript KDF output; empty if plaintext
     std::string peer_identity;  // hex Ed25519 identity advertised in a v4 version message
+    uint64_t earliest_height = 0;  // lowest block height this peer serves (0 = full archive)
+    std::vector<SnapshotAdEntry> snapshots;  // snapshots advertised by this peer
 };
 
 // Select up to max_select candidate IPv4 addresses while capping non-loopback
@@ -108,6 +111,8 @@ struct P2pConfig {
     std::function<std::optional<std::vector<uint8_t>>(const Hash&)> block_bytes;
     std::function<bool(const Hash&)> have_block;  // optional; falls back to block_bytes when unset
     std::function<BlockVerdict(const std::vector<uint8_t>&)> on_block;
+    // Optional unlocked PoW pre-verification run on worker threads during IBD.
+    std::function<void(const std::vector<uint8_t>&)> preverify_block;
     // Validate and admit a raw tx a peer sent. Must set hash_out when the bytes parse.
     std::function<TxVerdict(const std::vector<uint8_t>& raw, uint64_t peer_id, Hash& hash_out)> on_tx;
     std::function<bool(const Hash&)> have_tx;
@@ -122,6 +127,15 @@ struct P2pConfig {
     P2pEncryptionMode encryption = P2pEncryptionMode::Prefer;
     std::string identity_file;            // 32-byte seed; created if missing
     std::vector<std::string> identity_pins;  // hex identity, or host:port=hex
+    // Phase 3 snapshot sync & history backfill callbacks (optional; backward-compatible).
+    std::function<SnapshotAdvertisement()> snapshot_advertisement;
+    std::function<std::optional<SnapshotManifest>(const Hash&)> snapshot_manifest;
+    std::function<std::optional<std::vector<uint8_t>>(const Hash&, uint32_t)> snapshot_chunk;
+    std::function<void(uint64_t peer_id, const SnapshotAdvertisement&)> on_snapshot_ad;
+    std::function<void(uint64_t peer_id, const SnapshotManifest&)> on_snapshot_manifest;
+    std::function<void(uint64_t peer_id, const SnapshotChunkResponse&)> on_snapshot_chunk;
+    std::function<void(uint64_t peer_id)> on_peer_disconnected;
+    std::function<bool(const std::vector<uint8_t>& raw)> on_backfill_block;
 };
 
 class P2pNode {
@@ -142,6 +156,13 @@ public:
     void testing_rebroadcast_now();
     // Test-only: finish the handshake and advertise height, but do not download blocks.
     void testing_hold_block_sync(bool hold);
+    void broadcast_snapshot_advertisement();
+    bool send_get_snapshot_manifest(uint64_t peer_id, const Hash& file_sha256);
+    bool send_get_snapshot_chunk(uint64_t peer_id, const Hash& file_sha256, uint32_t chunk_index);
+    void penalize_peer(uint64_t peer_id, int points, const std::string& reason);
+    // Request a historical block by hash from a ready peer whose earliest_height <= target_height.
+    bool request_backfill_block(uint64_t target_height, const Hash& hash);
+    bool is_ibd_active() const;
 
 private:
     struct Impl;

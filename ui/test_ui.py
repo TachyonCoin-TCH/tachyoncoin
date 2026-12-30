@@ -356,6 +356,29 @@ def test_sync_guard_pauses_mining_while_behind_peers():
         bridge.close()
 
 
+def test_sync_text_includes_progress_rate_and_eta():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        bridge = Bridge(Path(td))
+        with bridge._mu:
+            bridge.local_height = 42100
+            bridge.peer_height = 181300
+            bridge.sync_progress_pct = 23.22
+            bridge.sync_blocks_per_sec = 34.1
+            bridge.sync_eta_seconds = 4082
+            bridge.sync_stalled = False
+        txt = bridge._sync_text()
+        assert "42,100 / 181,300" in txt, txt
+        assert "23.2%" in txt, txt
+        assert "34.1 blk/s" in txt, txt
+        assert "ETA 1h 08m" in txt, txt
+
+        with bridge._mu:
+            bridge.sync_stalled = True
+        stalled_txt = bridge._sync_text()
+        assert "STALLED" in stalled_txt, stalled_txt
+
+
 def test_sync_guard_ignores_single_outlier_peer_height():
     data = Path("/tmp/tachyon-ui-sync-outlier")
     data.mkdir(parents=True, exist_ok=True)
@@ -1138,6 +1161,7 @@ if __name__ == "__main__":
     test_pack_miner_zip_defaults_to_tchq1_and_accepts_both_address_types()
     test_sync_guard_pauses_mining_while_behind_peers()
     test_sync_guard_ignores_single_outlier_peer_height()
+    test_sync_text_includes_progress_rate_and_eta()
     test_sync_guard_stall_unconnectable_peer_does_not_deadlock()
     test_offline_rejects_mining_and_bad_address()
     test_block_header_and_scrub()

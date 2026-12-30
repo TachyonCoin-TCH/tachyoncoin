@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -15,11 +16,21 @@
 namespace tachyoncoin {
 namespace {
 
-constexpr size_t kMaxSeedCaches = 2;
+constexpr size_t kMaxSeedCaches = 8;
+
+struct CacheHolder {
+    randomx_cache* cache = nullptr;
+    explicit CacheHolder(randomx_cache* c) : cache(c) {}
+    ~CacheHolder() {
+        if (cache) randomx_release_cache(cache);
+    }
+    CacheHolder(const CacheHolder&) = delete;
+    CacheHolder& operator=(const CacheHolder&) = delete;
+};
 
 struct SeedSlot {
     Hash seed{};
-    randomx_cache* cache = nullptr;
+    std::shared_ptr<CacheHolder> cache;
     uint64_t used = 0;
     bool occupied = false;
 };
@@ -42,7 +53,7 @@ bool g_seed_set = false;
 
 randomx_dataset* g_dataset = nullptr;
 Hash g_dataset_seed{};
-randomx_cache* g_dataset_cache = nullptr;
+std::shared_ptr<CacheHolder> g_dataset_cache;
 std::atomic<bool> g_fast_ready{false};
 std::atomic<bool> g_fast_initing{false};
 std::atomic<bool> g_stop_init{false};
@@ -61,7 +72,7 @@ std::atomic<int> g_live_vms{0};
 struct TlsRandomX {
     randomx_vm* light_vm = nullptr;
     Hash light_seed{};
-    randomx_cache* light_cache = nullptr;
+    std::shared_ptr<CacheHolder> light_cache;
     randomx_vm* fast_vm = nullptr;
     Hash fast_seed{};
     randomx_dataset* fast_dataset = nullptr;
@@ -74,7 +85,7 @@ struct TlsRandomX {
             light_vm = nullptr;
             g_live_vms.fetch_sub(1, std::memory_order_relaxed);
         }
-        light_cache = nullptr;
+        light_cache.reset();
         light_seed = Hash{};
     }
 
@@ -109,10 +120,7 @@ randomx_vm* create_vm_counted(randomx_flags flags, randomx_cache* cache, randomx
 }
 
 void destroy_slot_locked(SeedSlot& slot) {
-    if (slot.cache) {
-        randomx_release_cache(slot.cache);
-        slot.cache = nullptr;
-    }
+    slot.cache.reset();
     slot.occupied = false;
     slot.seed = Hash{};
     slot.used = 0;
@@ -167,13 +175,14 @@ SeedSlot& ensure_slot_locked(const Hash& seed) {
         destroy_slot_locked(*victim);
     }
     if (!g_flags) g_flags = detect_flags();
-    victim->cache = randomx_alloc_cache(g_flags);
-    if (!victim->cache) {
+    randomx_cache* raw_cache = randomx_alloc_cache(g_flags);
+    if (!raw_cache) {
         g_flags = RANDOMX_FLAG_DEFAULT;
-        victim->cache = randomx_alloc_cache(g_flags);
+        raw_cache = randomx_alloc_cache(g_flags);
     }
-    if (!victim->cache) throw Error("RandomX cache allocation failed");
-    randomx_init_cache(victim->cache, seed.data(), seed.size());
+    if (!raw_cache) throw Error("RandomX cache allocation failed");
+    randomx_init_cache(raw_cache, seed.data(), seed.size());
+    victim->cache = std::make_shared<CacheHolder>(raw_cache);
     victim->seed = seed;
     victim->occupied = true;
     victim->used = ++g_clock;
@@ -182,22 +191,35 @@ SeedSlot& ensure_slot_locked(const Hash& seed) {
     return *victim;
 }
 
-randomx_vm* light_vm_locked(const Hash& seed) {
-    SeedSlot& slot = ensure_slot_locked(seed);
-    if (tls_rx.light_vm && tls_rx.light_cache == slot.cache && tls_rx.light_seed == seed) return tls_rx.light_vm;
+randomx_vm* light_vm_for(const Hash& seed, const std::shared_ptr<CacheHolder>& holder, randomx_flags vm_flags) {
+    if (tls_rx.light_vm && tls_rx.light_cache == holder && tls_rx.light_seed == seed) return tls_rx.light_vm;
     destroy_tls_light();
-    randomx_flags vm_flags = g_flags ? g_flags : detect_flags();
-    tls_rx.light_vm = create_vm_counted(vm_flags, slot.cache, nullptr);
-    if (!tls_rx.light_vm) tls_rx.light_vm = create_vm_counted(RANDOMX_FLAG_DEFAULT, slot.cache, nullptr);
+    tls_rx.light_vm = create_vm_counted(vm_flags, holder->cache, nullptr);
+    if (!tls_rx.light_vm) tls_rx.light_vm = create_vm_counted(RANDOMX_FLAG_DEFAULT, holder->cache, nullptr);
     if (!tls_rx.light_vm) throw Error("RandomX VM creation failed");
-    tls_rx.light_cache = slot.cache;
+    tls_rx.light_cache = holder;
     tls_rx.light_seed = seed;
     return tls_rx.light_vm;
 }
 
+randomx_vm* light_vm_locked(const Hash& seed) {
+    SeedSlot& slot = ensure_slot_locked(seed);
+    randomx_flags vm_flags = g_flags ? g_flags : detect_flags();
+    return light_vm_for(seed, slot.cache, vm_flags);
+}
+
 Hash light_hash(const Hash& seed, const uint8_t* data, size_t n) {
-    std::lock_guard lock(g_mu);
-    randomx_vm* vm = light_vm_locked(seed);
+    std::shared_ptr<CacheHolder> holder;
+    randomx_flags vm_flags = RANDOMX_FLAG_DEFAULT;
+    {
+        std::lock_guard lock(g_mu);
+        SeedSlot& slot = ensure_slot_locked(seed);
+        holder = slot.cache;
+        vm_flags = g_flags ? g_flags : detect_flags();
+    }
+    // randomx_cache is immutable after init; each thread hashes on its own VM
+    // with g_mu unlocked so verification scales across CPU cores.
+    randomx_vm* vm = light_vm_for(seed, holder, vm_flags);
     Hash out{};
     randomx_calculate_hash(vm, data, n, out.data());
     return out;
@@ -219,7 +241,7 @@ void join_init_thread() {
     g_fast_initing.store(false);
 }
 
-void start_dataset_init_locked(const Hash& seed, randomx_cache* cache) {
+void start_dataset_init_locked(const Hash& seed, std::shared_ptr<CacheHolder> cache) {
     if (g_mode != RandomXMode::Fast) return;
     if (g_fast_ready.load() && g_dataset && g_dataset_seed == seed) return;
     if (g_fast_initing.load() && g_init_target == seed) return;
@@ -249,7 +271,7 @@ void start_dataset_init_locked(const Hash& seed, randomx_cache* cache) {
 
     g_fast_initing.store(true);
     randomx_dataset* dataset = g_dataset;
-    randomx_cache* init_cache = cache;
+    std::shared_ptr<CacheHolder> init_cache = std::move(cache);
     Hash init_seed = seed;
     std::lock_guard init_lock(g_init_mu);
     g_init_thread = std::thread([dataset, init_cache, init_seed] {
@@ -265,7 +287,7 @@ void start_dataset_init_locked(const Hash& seed, randomx_cache* cache) {
         for (unsigned i = 0; i < threads; ++i) {
             unsigned long count = base + (i < rem ? 1 : 0);
             if (count == 0) continue;
-            pool.emplace_back(init_dataset_range, dataset, init_cache, start, count);
+            pool.emplace_back(init_dataset_range, dataset, init_cache->cache, start, count);
             start += count;
         }
         for (auto& t : pool) t.join();
@@ -411,7 +433,7 @@ bool randomx_dataset_allocated() {
 
 void randomx_prepare_fast(const Hash& seed) {
     std::lock_guard prepare(g_prepare_mu);
-    randomx_cache* cache = nullptr;
+    std::shared_ptr<CacheHolder> cache;
     {
         std::lock_guard lock(g_mu);
         if (g_mode != RandomXMode::Fast) return;

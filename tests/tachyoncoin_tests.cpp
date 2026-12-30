@@ -4518,6 +4518,209 @@ TEST(Phase4, MergesetFastPathMatchesFullWalk) {
     EXPECT_EQ(run_plain.mergeset_reds, run_cached.mergeset_reds);
 }
 
+TEST(Phase4, BoundedMergesetAndGhostdagMatchFullReferenceAtScale) {
+    // Build a 240-block multi-parent DAG with varying difficulty and k=4 so both
+    // blue and red mergeset blocks occur frequently, then assert 100% equivalence
+    // between bounded blue_work-ordered mergeset/GHOSTDAG and full genesis walks,
+    // and assert that per-block block lookups stay O(|mergeset|), not O(chain).
+    SynthDag dag;
+    const uint32_t k = 4;
+    Hash genesis = dag.add({}, 0x207fffff, 1000, k);
+    std::vector<Hash> history = {genesis};
+    std::vector<Hash> tips = {genesis};
+    uint32_t rng = 0x13579bdfu;
+    auto next_rand = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    const uint32_t bits_pool[3] = {0x207fffff, 0x205fffff, 0x203fffff};
+    size_t multi_parent_checked = 0;
+    size_t saw_reds = 0;
+    size_t late_max_visited = 0;
+
+    for (int step = 1; step <= 240; ++step) {
+        std::vector<Hash> parents;
+        if (tips.size() < 2 || (next_rand() % 2 == 0 && tips.size() < 8)) {
+            // Branch from a recent ancestor (1..6 blocks back) to create genuine parallel tips.
+            size_t back = 1 + (next_rand() % std::min<size_t>(6, history.size()));
+            parents.push_back(history[history.size() - back]);
+        } else {
+            // Merge 2..min(6, tips.size()) tips so anticones exceed k=4 and produce red blocks.
+            size_t max_take = std::min<size_t>(6, tips.size());
+            size_t take = 2 + (next_rand() % (max_take - 1));
+            std::set<size_t> idxs;
+            while (idxs.size() < take) idxs.insert(next_rand() % tips.size());
+            for (size_t idx : idxs) parents.push_back(tips[idx]);
+        }
+
+        auto base_view = dag.view();
+        if (parents.size() > 1) {
+            ++multi_parent_checked;
+            Hash sel = selected_parent_hash(base_view, parents);
+
+            size_t visited_blocks = 0;
+            DagView counted_view = base_view;
+            counted_view.block = [&](const Hash& h) {
+                ++visited_blocks;
+                return base_view.block(h);
+            };
+            auto fast = mergeset_blocks(counted_view, sel, parents);
+            auto full = mergeset_blocks_full(base_view, sel, parents);
+            std::sort(fast.begin(), fast.end());
+            std::sort(full.begin(), full.end());
+            ASSERT_EQ(fast, full) << "step=" << step;
+            if (step >= 200) late_max_visited = std::max(late_max_visited, visited_blocks);
+
+            // Also check ghostdag_run against a view with full inclusive_past.
+            DagView full_view = base_view;
+            full_view.inclusive_past = [&](const Hash& h) -> std::shared_ptr<const std::set<Hash>> {
+                return std::make_shared<std::set<Hash>>(dag_past(base_view, h, true));
+            };
+            auto gd_fast = ghostdag_run(base_view, parents, k, true);
+            auto gd_full = ghostdag_run(full_view, parents, k, true);
+            ASSERT_EQ(gd_fast.selected_parent, gd_full.selected_parent) << "step=" << step;
+            ASSERT_EQ(gd_fast.blue_score, gd_full.blue_score) << "step=" << step;
+            ASSERT_EQ(gd_fast.blue_work, gd_full.blue_work) << "step=" << step;
+            ASSERT_EQ(gd_fast.mergeset_blues, gd_full.mergeset_blues) << "step=" << step;
+            ASSERT_EQ(gd_fast.mergeset_reds, gd_full.mergeset_reds) << "step=" << step;
+            if (!gd_fast.mergeset_reds.empty()) ++saw_reds;
+        }
+
+        uint32_t bits = bits_pool[next_rand() % 3];
+        Hash h = dag.add(parents, bits, 1000 + static_cast<uint64_t>(step) * 1000, k);
+        history.push_back(h);
+        std::set<Hash> parent_set(parents.begin(), parents.end());
+        std::vector<Hash> next_tips;
+        for (const auto& t : tips) {
+            if (!parent_set.count(t)) next_tips.push_back(t);
+        }
+        next_tips.push_back(h);
+        tips = std::move(next_tips);
+    }
+
+    EXPECT_GT(multi_parent_checked, 50u);
+    EXPECT_GT(saw_reds, 0u);
+    // At depth 200+, bounded mergeset lookup must stay far below chain length (240).
+    EXPECT_LT(late_max_visited, 80u);
+}
+
+TEST(Phase4, PostDagCheckpointAllowsParallelSiblingAndBlocksForks) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-dag-cp-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-dag-cp-b";
+    auto dir_c = std::filesystem::temp_directory_path() / "tch-dag-cp-c";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text_a = dag_toml(dir_a, seq, prover, faucet, fed, "", 1);
+    auto cfg_a = NodeConfig::from_toml(text_a);
+    auto genesis = build_genesis(cfg_a, seq);
+    std::string ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto make_cfg = [&](const std::filesystem::path& d) {
+        return NodeConfig::from_toml(dag_toml(d, seq, prover, faucet, fed, ghex, 1));
+    };
+
+    // Build shared prefix 1..4 on node A, then mine block 5a (the checkpoint) on A
+    // and a parallel sibling 5b (plus heavier fork 6b, 7b) on node B.
+    std::vector<Block> prefix;
+    Block block_5a, block_5b, block_6b, block_7b, block_6_merged;
+    {
+        auto node_a = start(make_cfg(dir_a));
+        auto node_b = start(make_cfg(dir_b));
+        for (int i = 1; i <= 4; ++i) {
+            node_a.testing_force_mine(1'700'000'000'000 + i * 1000);
+            Block b = node_a.tip();
+            prefix.push_back(b);
+            node_b.testing_accept(b);
+        }
+        node_a.testing_force_mine(1'700'000'005'000);
+        block_5a = node_a.tip();
+        node_b.testing_force_mine(1'700'000'005'500);
+        block_5b = node_b.tip();
+        ASSERT_NE(block_5a.hash(), block_5b.hash());
+        ASSERT_EQ(block_5a.height, 5u);
+        ASSERT_EQ(block_5b.height, 5u);
+
+        // GHOSTDAG breaks equal-work ties by lower hash. Assign the lower-hash sibling
+        // as canonical checkpoint 5a so the un-checkpointed reference node's merged
+        // block 6 selects 5a (not 5b) as its selected parent, matching real checkpoints.
+        Handle* canon = &node_a;
+        Handle* fork = &node_b;
+        if (block_5b.hash() < block_5a.hash()) {
+            std::swap(canon, fork);
+            std::swap(block_5a, block_5b);
+        }
+
+        // Un-checkpointed reference node accepts parallel sibling 5b and merges {5a, 5b} into block 6.
+        canon->testing_accept(block_5b);
+        canon->testing_force_mine(1'700'000'006'000);
+        block_6_merged = canon->tip();
+        ASSERT_EQ(block_6_merged.height, 6u);
+        ASSERT_EQ(block_6_merged.parent, block_5a.hash());
+
+        // Competing node builds a heavier chain 5b -> 6b -> 7b that omits checkpoint 5a.
+        fork->testing_force_mine(1'700'000'006'500);
+        block_6b = fork->tip();
+        fork->testing_force_mine(1'700'000'007'500);
+        block_7b = fork->tip();
+    }
+
+    // Now start Node C with a checkpoint at height 5 = block_5a.hash().
+    auto cfg_c = make_cfg(dir_c);
+    cfg_c.testing_checkpoints[5] = block_5a.hash();
+    {
+        auto node_c = start(cfg_c);
+        for (const auto& b : prefix) node_c.testing_accept(b);
+        node_c.testing_accept(block_5a);
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 1. Parallel DAG sibling 5b at checkpoint height 5 MUST be accepted into the DAG
+        //    (not rejected) and must NOT replace 5a as tip.
+        EXPECT_NO_THROW(node_c.testing_accept(block_5b));
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 2. A heavier fork 5b -> 6b -> 7b that misses checkpoint 5a MUST be refused
+        //    from taking over the selected chain.
+        EXPECT_NO_THROW(node_c.testing_accept(block_6b));
+        EXPECT_NO_THROW(node_c.testing_accept(block_7b));
+        EXPECT_EQ(node_c.tip().hash(), block_5a.hash());
+
+        // 3. The canonical block 6 merging {5a, 5b} MUST connect cleanly and match
+        //    the un-checkpointed reference node's exact state root and tip hash.
+        EXPECT_NO_THROW(node_c.testing_accept(block_6_merged));
+        EXPECT_EQ(node_c.tip().hash(), block_6_merged.hash());
+        EXPECT_EQ(node_c.tip().state_root, block_6_merged.state_root);
+    }
+
+    // 4. Regression check for all-ineligible DAG tips: if a node checkpoints 5b instead,
+    //    accepting block_6_merged (whose selected parent is 5a) leaves every DAG tip
+    //    checkpoint-rejected; the node must keep 5b as tip without clearing the selected chain.
+    auto dir_d = std::filesystem::temp_directory_path() / "tch-dag-cp-d";
+    std::filesystem::remove_all(dir_d);
+    auto cfg_d = make_cfg(dir_d);
+    cfg_d.testing_checkpoints[5] = block_5b.hash();
+    {
+        auto node_d = start(cfg_d);
+        for (const auto& b : prefix) node_d.testing_accept(b);
+        node_d.testing_accept(block_5b);
+        EXPECT_NO_THROW(node_d.testing_accept(block_5a));
+        EXPECT_NO_THROW(node_d.testing_accept(block_6_merged));
+        EXPECT_EQ(node_d.tip().hash(), block_5b.hash());
+    }
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_c);
+    std::filesystem::remove_all(dir_d);
+}
+
 TEST(ColdStart, SnapshotRoundTripAndCorruptFallback) {
     auto dir = std::filesystem::temp_directory_path() / "tch-cold-snap";
     std::filesystem::remove_all(dir);
@@ -6259,15 +6462,20 @@ TEST(P2pFix, StalledUnconnectablePeerDoesNotDeadlockMining) {
     EXPECT_TRUE(paused.value("syncing", false));
 
     victim.testing_set_mining_sync_stall_ms(200);
-    ASSERT_TRUE(wait_ms([&] {
+    // Mining may resume after the stall timer, but status must not claim synced
+    // while the node is still far below its peer's height.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    {
         auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-        return !net.value("syncing", true);
-    }, 5000)) << "stalled higher-claiming peer kept the node syncing";
+        EXPECT_TRUE(net.value("syncing", false)) << "behind node reported synced after the stall timer";
+        EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+    }
 
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}}));
     EXPECT_EQ(victim.tip().height, 6u);
     auto after = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(after.value("syncing", true));
+    EXPECT_TRUE(after.value("syncing", false));
+    EXPECT_NE(after.value("sync_phase", std::string{}), "synced");
 
     // Pool mining submits through accept_block. That must not re-arm the stall
     // and freeze getBlockTemplate again while the liar is still connected.
@@ -6277,7 +6485,8 @@ TEST(P2pFix, StalledUnconnectablePeerDoesNotDeadlockMining) {
     EXPECT_EQ(victim.tip().height, 7u);
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
     auto still = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(still.value("syncing", true));
+    EXPECT_TRUE(still.value("syncing", false));
+    EXPECT_NE(still.value("sync_phase", std::string{}), "synced");
 
     victim.stop();
     liar.shutdown();
@@ -6461,10 +6670,12 @@ TEST(P2pFix, SpoofedPeerHeightDoesNotPermanentlyFreezeMining) {
     EXPECT_TRUE(paused.value("syncing", false));
 
     victim.testing_set_mining_sync_stall_ms(200);
-    ASSERT_TRUE(wait_ms([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    {
         auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-        return !net.value("syncing", true);
-    }, 5000)) << "spoofed peer height kept the node syncing";
+        EXPECT_TRUE(net.value("syncing", false)) << "behind node reported synced after the stall timer";
+        EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+    }
 
     nlohmann::json tpl;
     EXPECT_NO_THROW(tpl = l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
@@ -6472,7 +6683,8 @@ TEST(P2pFix, SpoofedPeerHeightDoesNotPermanentlyFreezeMining) {
     EXPECT_EQ(victim.tip().height, 5u);
     EXPECT_NO_THROW(l2_call(victim.rpc_url(), "tachyoncoin_getBlockTemplate", nlohmann::json::object()));
     auto after = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
-    EXPECT_FALSE(after.value("syncing", true));
+    EXPECT_TRUE(after.value("syncing", false));
+    EXPECT_NE(after.value("sync_phase", std::string{}), "synced");
 
     victim.stop();
     liar.shutdown();
@@ -9144,4 +9356,1199 @@ TEST(Resilience, PoolMinerHelpListsBackupPools) {
     std::string text((std::istreambuf_iterator<char>(in)), {});
     EXPECT_NE(text.find("--backup-pool"), std::string::npos);
     EXPECT_NE(text.find("--pool HOST:PORT"), std::string::npos);
+}
+
+namespace {
+std::vector<uint8_t> read_mainnet_fixture(const std::string& name) {
+    const std::string path = std::string(TACHYONCOIN_SOURCE_DIR) + "/tests/fixtures/" + name;
+    std::ifstream in(path, std::ios::binary);
+    EXPECT_TRUE(in.good()) << "missing fixture " << path;
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+bool parents_canonical(const Block& b) { return b.parent_hashes == normalize_parents(b.parent_hashes); }
+}  // namespace
+
+// Real mainnet blocks around the heights where a from-genesis sync used to stall.
+// Blocks 35303 and 38434 carry unsorted parent lists that the network accepted.
+TEST(Consensus, MainnetHistoricalUnsortedDagParentsReplay) {
+    Block before = Block::from_bytes(read_mainnet_fixture("mainnet-35302.block"));
+    Block first = Block::from_bytes(read_mainnet_fixture("mainnet-35303.block"));
+    Block last = Block::from_bytes(read_mainnet_fixture("mainnet-38434.block"));
+    Block next = Block::from_bytes(read_mainnet_fixture("mainnet-38435.block"));
+    EXPECT_EQ(before.height, 35302u);
+    EXPECT_EQ(first.height, 35303u);
+    EXPECT_EQ(last.height, 38434u);
+    EXPECT_EQ(next.height, 38435u);
+    EXPECT_EQ(hex_encode(first.hash()), "10c54c7f9a5ff888630a1d940c5221235b031a9e0e74d147e16e0fb43e6a6ac8");
+    EXPECT_EQ(hex_encode(last.hash()), "de0dbe476c30d159fb835824d20de9b2377cb98fce51e4a14e2f21c64e8bdbd6");
+
+    // The historical blocks really are unsorted, so the rule decides whether they replay.
+    EXPECT_EQ(first.parent_hashes.size(), 3u);
+    EXPECT_EQ(last.parent_hashes.size(), 2u);
+    EXPECT_FALSE(parents_canonical(first));
+    EXPECT_FALSE(parents_canonical(last));
+
+    EXPECT_EQ(kMainnetCanonicalDagParentsHeight, 38435u);
+    for (const Block* b : {&before, &first, &last}) {
+        EXPECT_FALSE(canonical_dag_parents_enforced(NetworkKind::Mainnet, b->height, true))
+            << "historical mainnet block " << b->height << " would be rejected";
+    }
+    // From the activation height on, the sorted and deduplicated rule still applies.
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 38435, true));
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 182000, true));
+    EXPECT_TRUE(parents_canonical(next));
+    // Before security_v2 the rule never applied, on any network.
+    EXPECT_FALSE(canonical_dag_parents_enforced(NetworkKind::Mainnet, 182000, false));
+    // Regtest and testnet keep enforcing it from security_v2 activation.
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Regtest, 2, true));
+    EXPECT_TRUE(canonical_dag_parents_enforced(NetworkKind::Testnet, 35000, true));
+}
+
+// Mainnet block 37303 (and 681 other historical blocks through 38434) were mined before
+// security_v2's full-blue-set GHOSTDAG k-cluster reached mainnet at height 38435.
+TEST(Consensus, MainnetSecurityV2ActivatesAt38435) {
+    Block b37303 = Block::from_bytes(read_mainnet_fixture("mainnet-37303.block"));
+    Block b38434 = Block::from_bytes(read_mainnet_fixture("mainnet-38434.block"));
+    Block b38435 = Block::from_bytes(read_mainnet_fixture("mainnet-38435.block"));
+    EXPECT_EQ(b37303.height, 37303u);
+    EXPECT_EQ(hex_encode(b37303.hash()), "543fe71295c6c018852b042e71997021fb70d9f82f7bd52c1704dd5a1a049c95");
+    EXPECT_EQ(b37303.parent_hashes.size(), 2u);
+
+    EXPECT_EQ(kMainnetSecurityV2Height, 38435u);
+    for (uint64_t h : {uint64_t{35000}, b37303.height, b38434.height}) {
+        EXPECT_FALSE(security_v2_enforced(NetworkKind::Mainnet, h, kMainnetSecurityV2Height));
+        EXPECT_FALSE(security_v2_enforced(NetworkKind::Mainnet, h, 35000));
+    }
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Mainnet, b38435.height, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Mainnet, 75765, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Regtest, 1, kMainnetSecurityV2Height));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Regtest, 1, 35000));
+    EXPECT_TRUE(security_v2_enforced(NetworkKind::Testnet, 35000, 35000));
+
+    // Verify full_blue_k_cluster vs legacy k-cluster on a minimal DAG with k=1:
+    // G -> {A, B, C}; A -> D (merges B, blue); E merges {D, C}.
+    // Under legacy (mergeset-only, full_blue_k_cluster=false), C's anticone in {D} is {D} (size 1 <= k=1), so C is blue.
+    // Under full_blue_k_cluster=true, C's anticone in blue(D)={A, B, D} has size 3 > k=1, so C is red.
+    auto make_h = [](uint8_t v) { Hash h{}; h[0] = v; return h; };
+    Hash hG = make_h(1), hA = make_h(2), hB = make_h(3), hC = make_h(4), hD = make_h(5);
+    const uint32_t bits = 0x207fffff;
+    std::map<Hash, DagBlockRef> refs;
+    std::map<Hash, GhostdagData> gds;
+    auto add_blk = [&](Hash h, uint64_t height, std::vector<Hash> ps) {
+        DagBlockRef ref;
+        ref.hash = h; ref.height = height; ref.bits = bits; ref.parents = ps;
+        refs[h] = ref;
+    };
+    add_blk(hG, 0, {});
+    GhostdagData gG; gG.blue_score = 0; gG.is_blue = true; gds[hG] = gG;
+    DagView view;
+    view.block = [&](const Hash& h) -> std::optional<DagBlockRef> {
+        auto it = refs.find(h); return it == refs.end() ? std::nullopt : std::optional<DagBlockRef>(it->second);
+    };
+    view.ghostdag = [&](const Hash& h) -> std::optional<GhostdagData> {
+        auto it = gds.find(h); return it == gds.end() ? std::nullopt : std::optional<GhostdagData>(it->second);
+    };
+    for (Hash x : {hA, hB, hC}) {
+        add_blk(x, 1, {hG});
+        gds[x] = ghostdag_run(view, {hG}, 1, false);
+    }
+    add_blk(hD, 2, {hA, hB});
+    gds[hD] = ghostdag_run(view, {hA, hB}, 1, false);
+
+    auto gd_legacy = ghostdag_run(view, {hD, hC}, 1, false);
+    auto gd_full = ghostdag_run(view, {hD, hC}, 1, true);
+    EXPECT_EQ(gd_legacy.mergeset_blues.size(), 2u);
+    EXPECT_TRUE(gd_legacy.mergeset_reds.empty());
+    EXPECT_EQ(gd_full.mergeset_blues.size(), 1u);
+    EXPECT_EQ(gd_full.mergeset_reds.size(), 1u);
+}
+
+TEST(SyncStatus, BehindNodeNeverReportsSynced) {
+    auto dir_v = std::filesystem::temp_directory_path() / "tch-sync-status-v";
+    auto dir_g = std::filesystem::temp_directory_path() / "tch-sync-status-g";
+    std::filesystem::remove_all(dir_v);
+    std::filesystem::remove_all(dir_g);
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto text = dag_toml(dir_g, seq, prover, faucet, fed, "", 1);
+    auto cfg = NodeConfig::from_toml(text);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto vcfg = NodeConfig::from_toml(dag_toml(dir_v, seq, prover, faucet, fed, ghex, 1));
+    vcfg.p2p_enabled = true;
+    vcfg.p2p_listen = "127.0.0.1:0";
+    auto victim = start(vcfg);
+    l2_call(victim.rpc_url(), "tachyoncoin_generate", {{"blocks", 5}});
+    ASSERT_EQ(victim.tip().height, 5u);
+
+    FakeIbdSeed liar;
+    liar.load_chain(victim);
+    liar.advertised_height = 40;
+    liar.serve_chain = false;
+    liar.announce_tips = false;
+    liar.start();
+
+    victim.stop();
+    vcfg.connect_peers = {liar.bound};
+    victim = start(vcfg);
+    victim.testing_set_mining_sync_stall_ms(300);
+    ASSERT_TRUE(wait_ms([&] {
+        auto peers = l2_call(victim.rpc_url(), "tachyoncoin_getPeerInfo", nlohmann::json::object());
+        for (const auto& p : peers["peers"]) {
+            if (p.value("ready", false) && p.value("height", uint64_t{0}) >= 40) return true;
+        }
+        return false;
+    }, 10000)) << "victim never observed the higher-claiming peer";
+
+    // Stay stuck well past both the mining stall timer and the 30 s progress window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    auto net = l2_call(victim.rpc_url(), "tachyoncoin_getNetworkInfo", nlohmann::json::object());
+    EXPECT_LT(victim.tip().height + 2, net.value("peer_height", uint64_t{0}));
+    EXPECT_TRUE(net.value("syncing", false));
+    EXPECT_NE(net.value("sync_phase", std::string{}), "synced");
+
+    victim.stop();
+    liar.shutdown();
+    std::filesystem::remove_all(dir_v);
+    std::filesystem::remove_all(dir_g);
+}
+
+TEST(SnapshotV2, RoundTripAndDeterministicEncoding) {
+    EXPECT_EQ(kSnapshotInterval, 10000u);
+    EXPECT_EQ(kSnapshotsKept, 2u);
+
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-roundtrip";
+    auto snap_path_a = std::filesystem::temp_directory_path() / "tch-snapv2-rt-a.tachsnap";
+    auto snap_path_b = std::filesystem::temp_directory_path() / "tch-snapv2-rt-b.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path_a);
+    std::filesystem::remove(snap_path_b);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    EXPECT_EQ(cfg.snapshot_interval, kSnapshotInterval);
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    cfg.genesis.allocations.push_back({encode_address_for(cfg.network, alice.public_key), 100000});
+    genesis = build_genesis(cfg, seq);
+    cfg.genesis_block_hex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    auto node = start(cfg);
+    auto tx = Transaction::transfer(alice.public_key, bob.public_key, 500, node.min_fee(), 0, cfg.chain_id);
+    tx.sign(alice);
+    node.admit(tx);
+    for (int i = 0; i < 6; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    const Block tip = node.tip();
+    const Hash sha_a = node.export_snapshot(snap_path_a.string());
+    const Hash sha_b = node.export_snapshot(snap_path_b.string());
+    node.stop();
+
+    auto bytes_a = read_snapshot_file(snap_path_a.string());
+    auto bytes_b = read_snapshot_file(snap_path_b.string());
+    EXPECT_EQ(bytes_a, bytes_b);
+    EXPECT_EQ(sha_a, sha_b);
+    EXPECT_EQ(sha_a, ChainSnapshotV2::file_sha256(bytes_a));
+
+    auto parsed = ChainSnapshotV2::from_bytes(bytes_a);
+    EXPECT_EQ(parsed.version, kSnapshotFormatVersion);
+    EXPECT_EQ(parsed.network, cfg.network);
+    EXPECT_EQ(parsed.genesis_hash, genesis.hash());
+    EXPECT_EQ(parsed.height, tip.height);
+    EXPECT_EQ(parsed.block_hash, tip.hash());
+    EXPECT_EQ(parsed.state_root, tip.state_root);
+    EXPECT_EQ(parsed.state.root(), tip.state_root);
+    EXPECT_FALSE(parsed.tips.empty());
+    EXPECT_FALSE(parsed.recent_blocks.empty());
+    EXPECT_FALSE(parsed.past_tx_hashes.empty());
+
+    // Re-serializing produces identical deterministic bytes.
+    EXPECT_EQ(parsed.to_bytes(), bytes_a);
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path_a);
+    std::filesystem::remove(snap_path_b);
+}
+
+TEST(SnapshotV2, CorruptedHashRejected) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt";
+    auto dst = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt-dst";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-corrupt.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 4; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    auto orig = read_snapshot_file(snap_path.string());
+    ASSERT_GT(orig.size(), 64u);
+
+    auto bad_body = orig;
+    bad_body[20] ^= 0xff;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_body), Error);
+
+    auto bad_hash = orig;
+    bad_hash[bad_hash.size() - 1] ^= 0x01;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_hash), Error);
+
+    write_snapshot_file_atomic(snap_path.string(), bad_hash);
+    auto dst_cfg = cfg;
+    dst_cfg.data_dir = dst.string();
+    EXPECT_THROW(import_snapshot(dst_cfg, snap_path.string()), Error);
+    EXPECT_FALSE(std::filesystem::exists(dst));
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, StateRootMismatchRejected) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-root";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-root.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 4; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    auto parsed = ChainSnapshotV2::from_bytes(read_snapshot_file(snap_path.string()));
+
+    // Case 1: state_root field disagrees with State::root().
+    auto bad_root = parsed;
+    bad_root.state_root[0] ^= 0xff;
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_root.to_bytes()), Error);
+
+    // Case 2: state and state_root agree with each other, but disagree with tip header offset 100.
+    auto bad_state = parsed;
+    auto fake_acct = Keypair::generate();
+    bad_state.state.accounts[fake_acct.public_key].balance = 999999;
+    bad_state.state_root = bad_state.state.root();
+    EXPECT_NE(bad_state.state_root, parsed.state_root);
+    EXPECT_THROW(ChainSnapshotV2::from_bytes(bad_state.to_bytes()), Error);
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, ImportRefusesNonEmptyDataDir) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty-src";
+    auto dst = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty-dst";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-nonempty.tachsnap";
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+
+    auto node = start(cfg);
+    for (int i = 0; i < 3; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.export_snapshot(snap_path.string());
+    node.stop();
+
+    std::filesystem::create_directories(dst);
+    {
+        std::ofstream sentinel(dst / "keep.txt");
+        sentinel << "do-not-overwrite";
+    }
+    auto dst_cfg = cfg;
+    dst_cfg.data_dir = dst.string();
+    EXPECT_THROW(import_snapshot(dst_cfg, snap_path.string()), Error);
+    EXPECT_TRUE(std::filesystem::exists(dst / "keep.txt"));
+    EXPECT_FALSE(std::filesystem::exists(dst / "chain.leveldb"));
+
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dst);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, AutomaticSnapshotsAndRetentionOfTwo) {
+    auto dir = std::filesystem::temp_directory_path() / "tch-snapv2-auto";
+    std::filesystem::remove_all(dir);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg = NodeConfig::from_toml(dag_toml(dir, seq, prover, faucet, fed, ghex, 1));
+    cfg.snapshot_interval = 4;
+
+    auto node = start(cfg);
+    for (int i = 0; i < 13; ++i) node.testing_force_mine(1'700'000'000'000 + i * 1000);
+    node.stop();
+
+    auto snap_dir = (dir / "snapshots").string();
+    auto heights = list_snapshot_file_heights(snap_dir);
+    ASSERT_EQ(heights.size(), kSnapshotsKept);
+    EXPECT_EQ(heights[0], 8u);
+    EXPECT_EQ(heights[1], 12u);
+
+    auto raw12 = read_snapshot_file(snapshot_file_path(snap_dir, 12));
+    auto snap12 = ChainSnapshotV2::from_bytes(raw12);
+    EXPECT_EQ(snap12.height, 12u);
+
+    // Ensure node secrets/config are not present in snapshot bytes.
+    std::string raw_str(raw12.begin(), raw12.end());
+    EXPECT_EQ(raw_str.find(hex_encode(seq.secret)), std::string::npos);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SnapshotV2, LoadAndValidateSubsequentBlocksMatchesGenesisNode) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-snapv2-sync-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-snapv2-sync-b";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-sync.tachsnap";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+
+    auto cfg_a = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    cfg_a.genesis.allocations.push_back({encode_address_for(cfg_a.network, alice.public_key), 200000});
+    auto genesis = build_genesis(cfg_a, seq);
+    cfg_a.genesis_block_hex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    cfg_a.snapshot_recent_window = 6;
+
+    auto node_a = start(cfg_a);
+    // Transfer at an early height that will fall BEFORE snapshot base_height.
+    Transaction tx1 = Transaction::transfer(alice.public_key, bob.public_key, 1000, node_a.min_fee(), 0, cfg_a.chain_id);
+    tx1.sign(alice);
+    node_a.admit(tx1);
+    node_a.testing_force_mine(1'700'000'005'000);
+
+    uint64_t t_ms = 1'700'000'010'000;
+    while (node_a.tip().height < 12) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+    const Block snap_tip = node_a.tip();
+    node_a.export_snapshot(snap_path.string());
+
+    // Import into empty dir_b.
+    auto cfg_b = cfg_a;
+    cfg_b.data_dir = dir_b.string();
+    auto imported = import_snapshot(cfg_b, snap_path.string());
+    EXPECT_EQ(imported.height, snap_tip.height);
+    EXPECT_EQ(imported.block_hash, snap_tip.hash());
+    EXPECT_EQ(imported.state_root, snap_tip.state_root);
+    EXPECT_GT(imported.base_height, 1u);
+
+    // Confirm blocks before base_height are not present in dir_b's LevelDB.
+    {
+        Store st_b((dir_b / "chain.leveldb").string());
+        EXPECT_TRUE(st_b.get_block(0).has_value());
+        EXPECT_FALSE(st_b.get_block(1).has_value());
+        EXPECT_TRUE(st_b.get_block(imported.base_height).has_value());
+        EXPECT_TRUE(st_b.get_block(imported.height).has_value());
+        EXPECT_TRUE(st_b.snapshot_meta().has_value());
+    }
+
+    auto node_b = start(cfg_b);
+    EXPECT_EQ(node_b.tip().hash(), node_a.tip().hash());
+    EXPECT_EQ(node_b.tip().state_root, node_a.tip().state_root);
+    EXPECT_EQ(node_b.tip_work(), node_a.tip_work());
+    EXPECT_EQ(node_b.account(bob.public_key).balance, 1000u);
+
+    // Duplicate transaction from before base_height must be rejected on node_b.
+    EXPECT_FALSE(node_b.testing_admit(tx1, 1, false).empty());
+
+    // Submit a new transaction on node_a and mine 5 subsequent blocks; feed each to node_b.
+    Transaction tx2 = Transaction::transfer(alice.public_key, bob.public_key, 2500, node_a.min_fee(), 1, cfg_a.chain_id);
+    tx2.sign(alice);
+    node_a.admit(tx2);
+
+    for (int i = 0; i < 5; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+        Block next_blk = node_a.tip();
+        EXPECT_EQ(node_b.testing_accept(next_blk), "extended");
+        EXPECT_EQ(node_b.tip().hash(), node_a.tip().hash());
+        EXPECT_EQ(node_b.tip().state_root, node_a.tip().state_root);
+        EXPECT_EQ(node_b.tip_work(), node_a.tip_work());
+    }
+    EXPECT_EQ(node_b.account(bob.public_key).balance, 3500u);
+    EXPECT_EQ(node_b.account(alice.public_key).balance, node_a.account(alice.public_key).balance);
+    EXPECT_EQ(node_b.supply(), node_a.supply());
+
+    const Hash final_hash = node_b.tip().hash();
+    const Hash final_root = node_b.tip().state_root;
+    node_a.stop();
+    node_b.stop();
+
+    // Restart node_b from its snapshot-imported datadir and confirm clean recovery.
+    auto node_b2 = start(cfg_b);
+    EXPECT_EQ(node_b2.tip().hash(), final_hash);
+    EXPECT_EQ(node_b2.tip().state_root, final_root);
+    EXPECT_FALSE(node_b2.testing_admit(tx1, 1, false).empty());
+    node_b2.stop();
+
+    // Corrupting the LevelDB snapshot on a snapshot-imported datadir must throw,
+    // never silently falling back to missing history.
+    {
+        Store st_b((dir_b / "chain.leveldb").string());
+        for (uint64_t h : st_b.snapshot_heights()) {
+            st_b.put_snapshot(h, std::vector<uint8_t>{'b', 'a', 'd'});
+        }
+    }
+    EXPECT_THROW(start(cfg_b), Error);
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(snap_path);
+}
+
+TEST(SnapshotV2, CliExportAndLoadSnapshot) {
+    std::string bin = std::string(TACHYONCOIN_SOURCE_DIR) + "/build/tachyoncoin-node";
+    if (!std::filesystem::exists(bin)) GTEST_SKIP() << "tachyoncoin-node binary is not built";
+
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-snapv2-cli-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-snapv2-cli-b";
+    auto cfg_a_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli-a.toml";
+    auto cfg_b_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli-b.toml";
+    auto snap_path = std::filesystem::temp_directory_path() / "tch-snapv2-cli.tachsnap";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(cfg_a_path);
+    std::filesystem::remove(cfg_b_path);
+    std::filesystem::remove(snap_path);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+    auto toml_a = dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1);
+    auto toml_b = dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1);
+    {
+        std::ofstream out(cfg_a_path);
+        out << toml_a;
+    }
+    {
+        std::ofstream out(cfg_b_path);
+        out << toml_b;
+    }
+
+    auto node_a = start(NodeConfig::from_toml(toml_a));
+    for (int i = 0; i < 4; ++i) node_a.testing_force_mine(1'700'000'000'000 + i * 1000);
+    const Hash tip_hash = node_a.tip().hash();
+    const Hash state_root = node_a.tip().state_root;
+    node_a.stop();
+
+    std::string export_cmd = bin + " --config " + cfg_a_path.string() + " --export-snapshot " + snap_path.string();
+    ASSERT_EQ(std::system(export_cmd.c_str()), 0);
+    ASSERT_TRUE(std::filesystem::exists(snap_path));
+
+    std::string load_cmd = bin + " --config " + cfg_b_path.string() + " --load-snapshot " + snap_path.string();
+    ASSERT_EQ(std::system(load_cmd.c_str()), 0);
+
+    auto node_b = start(NodeConfig::from_toml(toml_b));
+    EXPECT_EQ(node_b.tip().hash(), tip_hash);
+    EXPECT_EQ(node_b.tip().state_root, state_root);
+    node_b.stop();
+
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove(cfg_a_path);
+    std::filesystem::remove(cfg_b_path);
+    std::filesystem::remove(snap_path);
+}
+
+// =========================== Phase 3: P2P Snapshot Sync Tests ===========================
+
+TEST(SnapshotP2p, AdvertisementManifestChunkWireRoundTrip) {
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 10000;
+    SnapshotAdEntry e;
+    e.height = 20000;
+    e.file_size = 65536;
+    e.chunk_size = 4096;
+    e.file_sha256 = sha256(std::vector<uint8_t>{1, 2, 3, 4});
+    e.manifest_root = sha256(std::vector<uint8_t>{5, 6, 7, 8});
+    ad.snapshots.push_back(e);
+
+    auto ad_bytes = ad.to_bytes();
+    auto ad2 = SnapshotAdvertisement::from_bytes(ad_bytes);
+    EXPECT_EQ(ad2.version, kSnapshotSyncWireVersion);
+    EXPECT_EQ(ad2.earliest_height, 10000u);
+    ASSERT_EQ(ad2.snapshots.size(), 1u);
+    EXPECT_EQ(ad2.snapshots[0], e);
+
+    // Malformed advertisement (bad version / trailing bytes) must throw.
+    auto bad_ad = ad_bytes;
+    bad_ad[0] = 99;
+    EXPECT_THROW(SnapshotAdvertisement::from_bytes(bad_ad), Error);
+    auto trail_ad = ad_bytes;
+    trail_ad.push_back(0xAA);
+    EXPECT_THROW(SnapshotAdvertisement::from_bytes(trail_ad), Error);
+
+    // Manifest round-trip.
+    SnapshotManifest m;
+    m.file_sha256 = e.file_sha256;
+    m.height = 20000;
+    m.file_size = 1000;
+    m.chunk_size = 512;
+    m.chunk_hashes = {sha256(std::vector<uint8_t>(512, 1)), sha256(std::vector<uint8_t>(488, 2))};
+    auto m_bytes = m.to_bytes();
+    auto m2 = SnapshotManifest::from_bytes(m_bytes);
+    EXPECT_EQ(m2.file_sha256, m.file_sha256);
+    EXPECT_EQ(m2.height, m.height);
+    EXPECT_EQ(m2.file_size, m.file_size);
+    EXPECT_EQ(m2.chunk_size, m.chunk_size);
+    EXPECT_EQ(m2.chunk_hashes, m.chunk_hashes);
+    EXPECT_EQ(m2.manifest_root(), m.manifest_root());
+    EXPECT_EQ(m2.expected_chunk_size(0), 512u);
+    EXPECT_EQ(m2.expected_chunk_size(1), 488u);
+
+    // Chunk request / response round-trip.
+    SnapshotChunkRequest creq{e.file_sha256, 7};
+    auto creq2 = SnapshotChunkRequest::from_bytes(creq.to_bytes());
+    EXPECT_EQ(creq2.file_sha256, creq.file_sha256);
+    EXPECT_EQ(creq2.chunk_index, 7u);
+
+    SnapshotChunkResponse cresp{e.file_sha256, 7, std::vector<uint8_t>(300, 0x42)};
+    auto cresp2 = SnapshotChunkResponse::from_bytes(cresp.to_bytes());
+    EXPECT_EQ(cresp2.file_sha256, cresp.file_sha256);
+    EXPECT_EQ(cresp2.chunk_index, 7u);
+    EXPECT_EQ(cresp2.data, cresp.data);
+
+    // Live P2P snapadv round-trip between two P2pNodes on ephemeral ports.
+    auto np = network_params(NetworkKind::Regtest);
+    Hash gen = sha256(std::vector<uint8_t>{'s', 'n', 'a', 'p', 'a', 'd', 'v'});
+
+    P2pConfig srv_cfg;
+    srv_cfg.magic = np.magic;
+    srv_cfg.bind_host = "127.0.0.1";
+    srv_cfg.bind_port = 0;
+    srv_cfg.genesis = gen;
+    srv_cfg.encryption = P2pEncryptionMode::Off;
+    srv_cfg.height = [] { return uint64_t{20000}; };
+    srv_cfg.snapshot_advertisement = [ad] { return ad; };
+    P2pNode srv(std::move(srv_cfg));
+    srv.testing_hold_block_sync(true);
+    srv.start();
+
+    P2pConfig cli_cfg;
+    cli_cfg.magic = np.magic;
+    cli_cfg.bind_host = "127.0.0.1";
+    cli_cfg.bind_port = 0;
+    cli_cfg.genesis = gen;
+    cli_cfg.encryption = P2pEncryptionMode::Off;
+    cli_cfg.connect = {srv.bound()};
+    cli_cfg.height = [] { return uint64_t{0}; };
+    P2pNode cli(std::move(cli_cfg));
+    cli.testing_hold_block_sync(true);
+    cli.start();
+
+    bool saw_ad = false;
+    for (int i = 0; i < 80 && !saw_ad; ++i) {
+        for (const auto& pi : cli.peers()) {
+            if (pi.ready && pi.earliest_height == 10000u && pi.snapshots.size() == 1u && pi.snapshots[0] == e) {
+                saw_ad = true;
+                break;
+            }
+        }
+        if (!saw_ad) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    cli.stop();
+    srv.stop();
+    EXPECT_TRUE(saw_ad);
+}
+
+TEST(SnapshotP2p, ParallelChunkFetchFromMultiplePeers) {
+    // Build a deterministic 4 KiB payload split into 8 chunks of 512 bytes.
+    std::vector<uint8_t> payload(4096);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+
+    auto tmp_src = std::filesystem::temp_directory_path() / "tch-p3-parallel-src.tachsnap";
+    auto tmp_dst = std::filesystem::temp_directory_path() / "tch-p3-parallel-dst.tachsnap";
+    std::filesystem::remove(tmp_src);
+    std::filesystem::remove(tmp_dst);
+    {
+        std::ofstream out(tmp_src, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    auto manifest = build_snapshot_manifest_from_file(tmp_src.string(), 10000, 512);
+    ASSERT_EQ(manifest.chunk_hashes.size(), 8u);
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 0;
+    ad.snapshots.push_back(SnapshotAdEntry{manifest.height, manifest.file_size, manifest.chunk_size,
+                                           manifest.file_sha256, manifest.manifest_root()});
+
+    auto np = network_params(NetworkKind::Regtest);
+    Hash gen = sha256(std::vector<uint8_t>{'p', 'a', 'r', 'a', 'l', 'l', 'e', 'l'});
+
+    auto make_peer = [&]() {
+        P2pConfig cfg;
+        cfg.magic = np.magic;
+        cfg.bind_host = "127.0.0.1";
+        cfg.bind_port = 0;
+        cfg.genesis = gen;
+        cfg.encryption = P2pEncryptionMode::Off;
+        cfg.height = [] { return uint64_t{10000}; };
+        cfg.snapshot_advertisement = [ad] { return ad; };
+        cfg.snapshot_manifest = [manifest](const Hash& h) -> std::optional<SnapshotManifest> {
+            if (h == manifest.file_sha256) return manifest;
+            return std::nullopt;
+        };
+        cfg.snapshot_chunk = [manifest, payload](const Hash& h, uint32_t idx) -> std::optional<std::vector<uint8_t>> {
+            if (h != manifest.file_sha256 || idx >= manifest.chunk_hashes.size()) return std::nullopt;
+            size_t off = static_cast<size_t>(idx) * manifest.chunk_size;
+            size_t len = manifest.expected_chunk_size(idx);
+            // Small stagger so all 3 peers participate concurrently.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::vector<uint8_t>(payload.begin() + static_cast<std::ptrdiff_t>(off),
+                                        payload.begin() + static_cast<std::ptrdiff_t>(off + len));
+        };
+        auto node = std::make_unique<P2pNode>(std::move(cfg));
+        node->testing_hold_block_sync(true);
+        node->start();
+        return node;
+    };
+
+    auto p1 = make_peer();
+    auto p2 = make_peer();
+    auto p3 = make_peer();
+
+    std::unique_ptr<P2pNode> client;
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust.network = NetworkKind::Regtest;
+    dcfg.trust.user_hash = manifest.file_sha256;
+    dcfg.trust.user_height = 10000;
+    dcfg.output_path = tmp_dst.string();
+    dcfg.max_concurrent_requests = 6;
+    dcfg.max_in_flight_per_peer = 2;
+    dcfg.send_get_manifest = [&client](uint64_t pid, const Hash& h) {
+        return client && client->send_get_snapshot_manifest(pid, h);
+    };
+    dcfg.send_get_chunk = [&client](uint64_t pid, const Hash& h, uint32_t idx) {
+        return client && client->send_get_snapshot_chunk(pid, h, idx);
+    };
+    SnapshotDownloader dl(std::move(dcfg));
+
+    P2pConfig ccfg;
+    ccfg.magic = np.magic;
+    ccfg.bind_host = "127.0.0.1";
+    ccfg.bind_port = 0;
+    ccfg.genesis = gen;
+    ccfg.encryption = P2pEncryptionMode::Off;
+    ccfg.connect = {p1->bound(), p2->bound(), p3->bound()};
+    ccfg.height = [] { return uint64_t{0}; };
+    ccfg.on_snapshot_ad = [&dl](uint64_t pid, const SnapshotAdvertisement& a) {
+        dl.on_peer_advertisement(pid, a, static_cast<int64_t>(now_ms()));
+    };
+    ccfg.on_snapshot_manifest = [&dl](uint64_t pid, const SnapshotManifest& m) {
+        dl.on_manifest(pid, m, static_cast<int64_t>(now_ms()));
+    };
+    ccfg.on_snapshot_chunk = [&dl](uint64_t pid, const SnapshotChunkResponse& c) {
+        dl.on_chunk(pid, c, static_cast<int64_t>(now_ms()));
+    };
+    client = std::make_unique<P2pNode>(std::move(ccfg));
+    client->testing_hold_block_sync(true);
+    client->start();
+
+    for (int i = 0; i < 200 && dl.state() != SnapshotDownloadState::Completed && dl.state() != SnapshotDownloadState::Failed; ++i) {
+        dl.tick(static_cast<int64_t>(now_ms()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    auto st = dl.stats();
+    client->stop();
+    p1->stop();
+    p2->stop();
+    p3->stop();
+
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::Completed) << dl.error();
+    EXPECT_EQ(st.completed_chunks, 8u);
+    EXPECT_EQ(st.rejected_chunks, 0u);
+    EXPECT_GE(st.chunks_by_peer.size(), 2u);
+
+    std::ifstream in(tmp_dst, std::ios::binary);
+    std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), {});
+    EXPECT_EQ(got, payload);
+
+    std::filesystem::remove(tmp_src);
+    std::filesystem::remove(tmp_dst);
+}
+
+TEST(SnapshotP2p, CorruptedChunkRejectedPenalizedAndRefetched) {
+    std::vector<uint8_t> payload(2048);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 19 + 5) & 0xff);
+
+    auto tmp_src = std::filesystem::temp_directory_path() / "tch-p3-corrupt-src.tachsnap";
+    std::filesystem::remove(tmp_src);
+    {
+        std::ofstream out(tmp_src, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    auto manifest = build_snapshot_manifest_from_file(tmp_src.string(), 10000, 512);
+    SnapshotAdvertisement ad;
+    ad.earliest_height = 0;
+    ad.snapshots.push_back(SnapshotAdEntry{manifest.height, manifest.file_size, manifest.chunk_size,
+                                           manifest.file_sha256, manifest.manifest_root()});
+
+    // Pure-logic + penalty verification with 1 corrupt peer (id=1) and 1 honest peer (id=2).
+    std::map<uint64_t, int> penalties;
+    std::vector<std::tuple<uint64_t, Hash, uint32_t>> reqs;
+    std::vector<std::pair<uint64_t, Hash>> man_reqs;
+
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust.network = NetworkKind::Regtest;
+    dcfg.trust.user_hash = manifest.file_sha256;
+    dcfg.max_concurrent_requests = 4;
+    dcfg.max_in_flight_per_peer = 2;
+    dcfg.send_get_manifest = [&](uint64_t pid, const Hash& h) {
+        man_reqs.emplace_back(pid, h);
+        return true;
+    };
+    dcfg.send_get_chunk = [&](uint64_t pid, const Hash& h, uint32_t idx) {
+        reqs.emplace_back(pid, h, idx);
+        return true;
+    };
+    dcfg.on_bad_peer = [&](uint64_t pid, int pts, const std::string&) { penalties[pid] += pts; };
+    SnapshotDownloader dl(std::move(dcfg));
+
+    int64_t t = 1000;
+    dl.on_peer_advertisement(1, ad, t);
+    dl.on_peer_advertisement(2, ad, t);
+    ASSERT_FALSE(man_reqs.empty());
+    dl.on_manifest(man_reqs.front().first, manifest, t);
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::FetchingChunks);
+
+    // Pump requests: peer 1 always returns corrupted data, peer 2 returns valid chunks.
+    for (int round = 0; round < 10 && dl.state() == SnapshotDownloadState::FetchingChunks; ++round) {
+        auto batch = std::move(reqs);
+        reqs.clear();
+        for (const auto& [pid, h, idx] : batch) {
+            size_t off = static_cast<size_t>(idx) * manifest.chunk_size;
+            size_t len = manifest.expected_chunk_size(idx);
+            std::vector<uint8_t> data(payload.begin() + static_cast<std::ptrdiff_t>(off),
+                                      payload.begin() + static_cast<std::ptrdiff_t>(off + len));
+            if (pid == 1) data[0] ^= 0xff;  // corrupt!
+            dl.on_chunk(pid, SnapshotChunkResponse{h, idx, std::move(data)}, t + round * 10);
+        }
+    }
+
+    ASSERT_EQ(dl.state(), SnapshotDownloadState::Completed) << dl.error();
+    auto st = dl.stats();
+    EXPECT_GE(st.rejected_chunks, 1u);
+    EXPECT_EQ(st.blacklisted_peers.count(1u), 1u);
+    EXPECT_EQ(st.blacklisted_peers.count(2u), 0u);
+    EXPECT_GE(penalties[1], 50);
+    EXPECT_EQ(penalties[2], 0);
+    EXPECT_EQ(dl.completed_bytes(), payload);
+
+    std::filesystem::remove(tmp_src);
+}
+
+TEST(SnapshotP2p, UntrustedAndMismatchedSnapshotHashRefused) {
+    Hash advertised_hash = sha256(std::vector<uint8_t>{'a', 'd', 'v'});
+    Hash other_hash = sha256(std::vector<uint8_t>{'o', 't', 'h', 'e', 'r'});
+
+    // 1. Empty trust policy (no user hash, empty built-in table) refuses snapshot sync immediately.
+    {
+        SnapshotDownloaderConfig dcfg;
+        dcfg.trust.network = NetworkKind::Regtest;
+        SnapshotDownloader dl(std::move(dcfg));
+        EXPECT_EQ(dl.state(), SnapshotDownloadState::Failed);
+    }
+
+    // 2. Mismatched user_hash or user_height must never trigger manifest/chunk fetch.
+    {
+        bool asked = false;
+        SnapshotDownloaderConfig dcfg;
+        dcfg.trust.network = NetworkKind::Regtest;
+        dcfg.trust.user_hash = other_hash;
+        dcfg.send_get_manifest = [&](uint64_t, const Hash&) {
+            asked = true;
+            return true;
+        };
+        SnapshotDownloader dl(std::move(dcfg));
+        SnapshotAdvertisement ad;
+        ad.snapshots.push_back(SnapshotAdEntry{10000, 4096, 512, advertised_hash, advertised_hash});
+        dl.on_peer_advertisement(1, ad, 1000);
+        dl.tick(2000);
+        EXPECT_FALSE(asked);
+        EXPECT_EQ(dl.state(), SnapshotDownloadState::WaitingForPeers);
+    }
+    {
+        SnapshotTrustPolicy policy;
+        policy.network = NetworkKind::Regtest;
+        policy.user_hash = advertised_hash;
+        policy.user_height = 20000;
+        EXPECT_FALSE(policy.is_trusted(10000, advertised_hash));
+        EXPECT_TRUE(policy.is_trusted(20000, advertised_hash));
+        EXPECT_FALSE(policy.is_trusted(20000, other_hash));
+    }
+}
+
+TEST(SnapshotP2p, PreSnapshotBlockRequestsRoutedOnlyToArchivePeers) {
+    auto dir_archive = std::filesystem::temp_directory_path() / "tch-p3-route-archive";
+    auto dir_snap = std::filesystem::temp_directory_path() / "tch-p3-route-snap";
+    auto dir_fresh = std::filesystem::temp_directory_path() / "tch-p3-route-fresh";
+    auto snap_file = std::filesystem::temp_directory_path() / "tch-p3-route.tachsnap";
+    std::filesystem::remove_all(dir_archive);
+    std::filesystem::remove_all(dir_snap);
+    std::filesystem::remove_all(dir_fresh);
+    std::filesystem::remove(snap_file);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_archive, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_arch = NodeConfig::from_toml(dag_toml(dir_archive, seq, prover, faucet, fed, ghex, 1));
+    cfg_arch.p2p_enabled = true;
+    cfg_arch.p2p_listen = "127.0.0.1:0";
+    cfg_arch.p2p_encryption = "off";
+    cfg_arch.snapshot_recent_window = 4;
+
+    auto node_arch = start(cfg_arch);
+    for (int i = 0; i < 10; ++i) node_arch.testing_force_mine(1'700'000'000'000 + i * 1000);
+    ASSERT_EQ(node_arch.tip().height, 10u);
+    node_arch.export_snapshot(snap_file.string());
+
+    auto cfg_snap = NodeConfig::from_toml(dag_toml(dir_snap, seq, prover, faucet, fed, ghex, 1));
+    cfg_snap.p2p_enabled = true;
+    cfg_snap.p2p_listen = "127.0.0.1:0";
+    cfg_snap.p2p_encryption = "off";
+    auto imp = import_snapshot(cfg_snap, snap_file.string());
+    ASSERT_GT(imp.base_height, 1u);
+
+    auto node_snap = start(cfg_snap);
+    EXPECT_EQ(node_snap.earliest_available_height(), imp.base_height);
+    EXPECT_EQ(node_arch.earliest_available_height(), 0u);
+
+    // Connect a fresh genesis node to BOTH the snapshot-imported node and the archive node.
+    auto cfg_fresh = NodeConfig::from_toml(dag_toml(dir_fresh, seq, prover, faucet, fed, ghex, 1));
+    cfg_fresh.p2p_enabled = true;
+    cfg_fresh.p2p_listen = "127.0.0.1:0";
+    cfg_fresh.p2p_encryption = "off";
+    cfg_fresh.connect_peers = {node_snap.p2p_bound(), node_arch.p2p_bound()};
+    auto node_fresh = start(cfg_fresh);
+
+    // Verify node_fresh learns earliest_height of both peers and syncs all blocks 1..10 from the archive peer.
+    bool synced = false;
+    bool saw_snap_floor = false;
+    bool saw_arch_zero = false;
+    for (int i = 0; i < 200; ++i) {
+        for (const auto& pi : node_fresh.p2p_peers()) {
+            if (!pi.ready) continue;
+            if (pi.earliest_height == imp.base_height) saw_snap_floor = true;
+            if (pi.earliest_height == 0) saw_arch_zero = true;
+        }
+        if (node_fresh.tip().height == 10u && saw_snap_floor && saw_arch_zero) {
+            synced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(saw_snap_floor);
+    EXPECT_TRUE(saw_arch_zero);
+    EXPECT_TRUE(synced);
+    EXPECT_EQ(node_fresh.tip().hash(), node_arch.tip().hash());
+
+    // Also verify a raw P2pNode at height 0 connected ONLY to node_snap never sends getblocks(0)
+    // and receives 0 blocks from node_snap.
+    auto np = network_params(NetworkKind::Regtest);
+    std::atomic<int> blocks_from_snap{0};
+    P2pConfig probe_cfg;
+    probe_cfg.magic = np.magic;
+    probe_cfg.bind_host = "127.0.0.1";
+    probe_cfg.bind_port = 0;
+    probe_cfg.genesis = genesis.hash();
+    probe_cfg.encryption = P2pEncryptionMode::Off;
+    probe_cfg.connect = {node_snap.p2p_bound()};
+    probe_cfg.height = [] { return uint64_t{0}; };
+    probe_cfg.block_bytes = [](const Hash&) { return std::optional<std::vector<uint8_t>>{}; };
+    probe_cfg.on_block = [&](const std::vector<uint8_t>&) {
+        ++blocks_from_snap;
+        return BlockVerdict::Ok;
+    };
+    P2pNode probe(std::move(probe_cfg));
+    probe.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    probe.stop();
+    EXPECT_EQ(blocks_from_snap.load(), 0);
+
+    node_fresh.stop();
+    node_snap.stop();
+    node_arch.stop();
+    std::filesystem::remove_all(dir_archive);
+    std::filesystem::remove_all(dir_snap);
+    std::filesystem::remove_all(dir_fresh);
+    std::filesystem::remove(snap_file);
+}
+
+TEST(SnapshotP2p, OptionalBackgroundBackfillBehindFlag) {
+    auto dir_arch = std::filesystem::temp_directory_path() / "tch-p3-bf-arch";
+    auto dir_nobf = std::filesystem::temp_directory_path() / "tch-p3-bf-off";
+    auto dir_bf = std::filesystem::temp_directory_path() / "tch-p3-bf-on";
+    auto snap_file = std::filesystem::temp_directory_path() / "tch-p3-bf.tachsnap";
+    std::filesystem::remove_all(dir_arch);
+    std::filesystem::remove_all(dir_nobf);
+    std::filesystem::remove_all(dir_bf);
+    std::filesystem::remove(snap_file);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_arch, seq, prover, faucet, fed, "", 1));
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_arch = NodeConfig::from_toml(dag_toml(dir_arch, seq, prover, faucet, fed, ghex, 1));
+    cfg_arch.p2p_enabled = true;
+    cfg_arch.p2p_listen = "127.0.0.1:0";
+    cfg_arch.p2p_encryption = "off";
+    cfg_arch.snapshot_recent_window = 4;
+
+    auto node_arch = start(cfg_arch);
+    uint64_t t_ms = 1'700'000'000'000;
+    for (int i = 0; i < 10; ++i) {
+        t_ms += 1000;
+        node_arch.testing_force_mine(t_ms);
+    }
+    node_arch.export_snapshot(snap_file.string());
+
+    // Node 1: backfill_history = false (default).
+    auto cfg_nobf = NodeConfig::from_toml(dag_toml(dir_nobf, seq, prover, faucet, fed, ghex, 1));
+    cfg_nobf.p2p_enabled = true;
+    cfg_nobf.p2p_listen = "127.0.0.1:0";
+    cfg_nobf.p2p_encryption = "off";
+    cfg_nobf.connect_peers = {node_arch.p2p_bound()};
+    cfg_nobf.backfill_history = false;
+    auto imp1 = import_snapshot(cfg_nobf, snap_file.string());
+    ASSERT_GT(imp1.base_height, 1u);
+    auto node_nobf = start(cfg_nobf);
+
+    // Node 2: backfill_history = true.
+    auto cfg_bf = NodeConfig::from_toml(dag_toml(dir_bf, seq, prover, faucet, fed, ghex, 1));
+    cfg_bf.p2p_enabled = true;
+    cfg_bf.p2p_listen = "127.0.0.1:0";
+    cfg_bf.p2p_encryption = "off";
+    cfg_bf.connect_peers = {node_arch.p2p_bound()};
+    cfg_bf.backfill_history = true;
+    cfg_bf.backfill_interval_ms = 30;
+    auto imp2 = import_snapshot(cfg_bf, snap_file.string());
+    ASSERT_EQ(imp2.base_height, imp1.base_height);
+    auto node_bf = start(cfg_bf);
+
+    // Mine 2 more tip blocks while backfill runs to ensure tip sync is undisturbed.
+    t_ms += 1000;
+    node_arch.testing_force_mine(t_ms);
+    t_ms += 1000;
+    node_arch.testing_force_mine(t_ms);
+
+    bool bf_done = false;
+    for (int i = 0; i < 200; ++i) {
+        if (node_bf.earliest_available_height() == 0 && node_bf.tip().height == 12u && node_nobf.tip().height == 12u) {
+            bf_done = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(bf_done);
+    EXPECT_EQ(node_bf.earliest_available_height(), 0u);
+    EXPECT_EQ(node_nobf.earliest_available_height(), imp1.base_height);
+    EXPECT_EQ(node_bf.tip().hash(), node_arch.tip().hash());
+
+    node_bf.stop();
+    node_nobf.stop();
+    node_arch.stop();
+
+    // Verify blocks 1..base_height-1 were persisted in node_bf's Store (and NOT in node_nobf's).
+    {
+        Store st_bf((dir_bf / "chain.leveldb").string());
+        for (uint64_t h = 0; h <= 12; ++h) {
+            EXPECT_TRUE(st_bf.get_block(h).has_value()) << "missing backfilled block at height " << h;
+        }
+        Store st_nobf((dir_nobf / "chain.leveldb").string());
+        EXPECT_FALSE(st_nobf.get_block(1).has_value());
+    }
+
+    std::filesystem::remove_all(dir_arch);
+    std::filesystem::remove_all(dir_nobf);
+    std::filesystem::remove_all(dir_bf);
+    std::filesystem::remove(snap_file);
+}
+
+TEST(SnapshotP2p, EndToEndSnapshotSyncMatchesGenesisNode) {
+    auto dir_a = std::filesystem::temp_directory_path() / "tch-p3-e2e-a";
+    auto dir_b = std::filesystem::temp_directory_path() / "tch-p3-e2e-b";
+    auto dir_s = std::filesystem::temp_directory_path() / "tch-p3-e2e-snap";
+    auto dir_g = std::filesystem::temp_directory_path() / "tch-p3-e2e-gen";
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_s);
+    std::filesystem::remove_all(dir_g);
+
+    auto seq = Keypair::generate();
+    auto prover = Keypair::generate();
+    auto faucet = Keypair::generate();
+    auto fed = Keypair::generate();
+    auto alice = Keypair::generate();
+    auto bob = Keypair::generate();
+    auto cfg_base = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, "", 1));
+    cfg_base.genesis.allocations.push_back({encode_address_for(cfg_base.network, alice.public_key), 200000});
+    auto genesis = build_genesis(cfg_base, seq);
+    auto ghex = hex_encode(genesis.to_bytes().data(), genesis.to_bytes().size());
+
+    auto cfg_a = NodeConfig::from_toml(dag_toml(dir_a, seq, prover, faucet, fed, ghex, 1));
+    cfg_a.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_a.p2p_enabled = true;
+    cfg_a.p2p_listen = "127.0.0.1:0";
+    cfg_a.p2p_encryption = "off";
+    cfg_a.snapshot_interval = 10;
+    cfg_a.snapshot_recent_window = 4;
+    cfg_a.snapshot_chunk_size = 512;
+
+    auto node_a = start(cfg_a);
+
+    uint64_t t_ms = 1'700'000'000'000;
+    for (int i = 0; i < 10; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+    ASSERT_EQ(node_a.tip().height, 10u);
+
+    auto snap_path_a = dir_a / "snapshots" / "snapshot-10.tachsnap";
+    ASSERT_TRUE(std::filesystem::exists(snap_path_a));
+    auto snap_manifest = build_snapshot_manifest_from_file(snap_path_a.string(), 10, 512);
+    ASSERT_GT(snap_manifest.chunk_hashes.size(), 2u);
+    const std::string trusted_hex = hex_encode(snap_manifest.file_sha256);
+
+    // Start second peer B that also holds the same snapshot so Node S can fetch in parallel.
+    auto cfg_b = NodeConfig::from_toml(dag_toml(dir_b, seq, prover, faucet, fed, ghex, 1));
+    cfg_b.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_b.p2p_enabled = true;
+    cfg_b.p2p_listen = "127.0.0.1:0";
+    cfg_b.p2p_encryption = "off";
+    cfg_b.snapshot_interval = 10;
+    cfg_b.snapshot_recent_window = 4;
+    cfg_b.snapshot_chunk_size = 512;
+    cfg_b.connect_peers = {node_a.p2p_bound()};
+    auto node_b = start(cfg_b);
+    for (int i = 0; i < 100 && node_b.tip().height < 10u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_EQ(node_b.tip().height, 10u);
+    std::filesystem::create_directories(dir_b / "snapshots");
+    std::filesystem::copy_file(snap_path_a, dir_b / "snapshots" / "snapshot-10.tachsnap",
+                               std::filesystem::copy_options::overwrite_existing);
+    node_b.refresh_snapshot_catalog();
+
+    // Start fresh Node S with snapshot_sync = true and the trusted hash.
+    auto cfg_s = NodeConfig::from_toml(dag_toml(dir_s, seq, prover, faucet, fed, ghex, 1));
+    cfg_s.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_s.p2p_enabled = true;
+    cfg_s.p2p_listen = "127.0.0.1:0";
+    cfg_s.p2p_encryption = "off";
+    cfg_s.snapshot_sync = true;
+    cfg_s.snapshot_hash = trusted_hex;
+    cfg_s.snapshot_height = 10;
+    cfg_s.snapshot_sync_timeout_ms = 10000;
+    cfg_s.connect_peers = {node_a.p2p_bound(), node_b.p2p_bound()};
+
+    auto node_s = start(cfg_s);
+    // Node S must immediately be at height 10 from the P2P snapshot with earliest_available_height > 0.
+    EXPECT_EQ(node_s.tip().height, 10u);
+    EXPECT_EQ(node_s.tip().hash(), node_a.tip().hash());
+    EXPECT_EQ(node_s.tip().state_root, node_a.tip().state_root);
+    EXPECT_GT(node_s.earliest_available_height(), 1u);
+
+    // Start fresh Node G syncing from genesis for comparison.
+    auto cfg_g = NodeConfig::from_toml(dag_toml(dir_g, seq, prover, faucet, fed, ghex, 1));
+    cfg_g.genesis.allocations = cfg_base.genesis.allocations;
+    cfg_g.p2p_enabled = true;
+    cfg_g.p2p_listen = "127.0.0.1:0";
+    cfg_g.p2p_encryption = "off";
+    cfg_g.connect_peers = {node_a.p2p_bound()};
+    auto node_g = start(cfg_g);
+
+    // Submit a new tx and mine 4 more blocks on Node A; both Node S and Node G must follow identically.
+    auto tx2 = Transaction::transfer(alice.public_key, bob.public_key, 4200, node_a.min_fee(), 0, cfg_a.chain_id);
+    tx2.sign(alice);
+    node_a.admit(tx2);
+    for (int i = 0; i < 4; ++i) {
+        t_ms += 1000;
+        node_a.testing_force_mine(t_ms);
+    }
+
+    bool both_caught_up = false;
+    for (int i = 0; i < 200; ++i) {
+        if (node_s.tip().height == 14u && node_g.tip().height == 14u) {
+            both_caught_up = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(both_caught_up);
+    EXPECT_EQ(node_s.tip().hash(), node_g.tip().hash());
+    EXPECT_EQ(node_s.tip().state_root, node_g.tip().state_root);
+    EXPECT_EQ(node_s.tip_work(), node_g.tip_work());
+    EXPECT_EQ(node_s.account(bob.public_key).balance, 4200u);
+    EXPECT_EQ(node_s.account(bob.public_key).balance, node_g.account(bob.public_key).balance);
+    EXPECT_EQ(node_s.account(alice.public_key).balance, node_g.account(alice.public_key).balance);
+
+    node_g.stop();
+    node_s.stop();
+    node_b.stop();
+    node_a.stop();
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+    std::filesystem::remove_all(dir_s);
+    std::filesystem::remove_all(dir_g);
 }

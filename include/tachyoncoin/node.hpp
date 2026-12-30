@@ -8,6 +8,9 @@
 #include "tachyoncoin/stark.hpp"
 #include "tachyoncoin/state.hpp"
 #include "tachyoncoin/block_cache.hpp"
+#include "tachyoncoin/snapshot.hpp"
+#include "tachyoncoin/p2p.hpp"
+#include "tachyoncoin/snapshot_sync.hpp"
 #include "tachyoncoin/store.hpp"
 
 #include <atomic>
@@ -50,9 +53,9 @@ struct ConsensusConfig {
     uint64_t stark_activation_height = kStarkActivationHeight;  // Phase 3: native STARK verifier, rollups, shielded pool
     uint64_t dag_activation_height = kDagActivationHeight;  // Phase 4: GHOSTDAG BlockDAG
     // Security v2 hardening (full-blue-set GHOSTDAG k-cluster, canonical DAG parent lists,
-    // 15-minute future timestamp cap). Mainnet activates at 35000 so historical blocks replay cleanly;
+    // 15-minute future timestamp cap). Mainnet activates at 38435 so historical blocks replay cleanly;
     // regtest/unit tests default to 1.
-    uint64_t security_v2_activation_height = 35000;
+    uint64_t security_v2_activation_height = kMainnetSecurityV2Height;
     // STARK public-input v2 + ML-DSA-44 ctx "TachyonCoin/tx/v6".
     // See kStarkPiMldsaCtxActivationHeight.
     uint64_t stark_pi_mldsa_ctx_activation_height = kStarkPiMldsaCtxActivationHeight;
@@ -141,7 +144,17 @@ struct NodeConfig {
     std::optional<BitcoinConfig> bitcoin;
     std::optional<BridgeConfig> bridge;
     bool is_leader() const;
+    uint64_t snapshot_interval = kSnapshotInterval;  // 0 disables automatic v2 file snapshots
+    uint64_t snapshot_recent_window = kSnapshotRecentWindow;
+    bool snapshot_sync = false;          // fetch trusted snapshot over P2P into an empty data_dir
+    std::string snapshot_hash;           // user-supplied trusted snapshot SHA-256 hex
+    std::optional<uint64_t> snapshot_height;  // optional height constraint for --snapshot-hash
+    bool backfill_history = false;       // optional background backfill of pre-snapshot blocks
+    uint32_t snapshot_chunk_size = kSnapshotChunkSize;
+    uint64_t snapshot_sync_timeout_ms = 30000;
+    uint64_t backfill_interval_ms = 250;
     bool testing_hold_block_sync = false;  // test-only: handshake without downloading blocks
+    std::map<uint64_t, Hash> testing_checkpoints;  // test-only: extra checkpoints by height
     static NodeConfig from_toml(const std::string& text);
 };
 
@@ -211,6 +224,10 @@ public:
     void testing_set_mining_sync_stall_ms(int64_t ms);
     uint64_t undo_reorgs_count() const;
     uint64_t fallback_replay_reorgs_count() const;
+    Hash export_snapshot(const std::string& output_path) const;
+    uint64_t earliest_available_height() const;
+    std::vector<PeerInfo> p2p_peers() const;
+    void refresh_snapshot_catalog();
     struct MemoryStats {
         size_t all_blocks = 0;
         size_t known_blocks = 0;
@@ -228,6 +245,26 @@ public:
     std::vector<std::thread> threads;
     std::atomic<bool> stopped{false};
 };
+
+struct SnapshotExportResult {
+    uint64_t height = 0;
+    Hash block_hash{};
+    Hash state_root{};
+    Hash file_sha256{};
+    size_t bytes = 0;
+};
+
+struct SnapshotImportResult {
+    uint64_t height = 0;
+    Hash block_hash{};
+    Hash state_root{};
+    Hash file_sha256{};
+    uint64_t base_height = 0;
+    size_t bytes = 0;
+};
+
+SnapshotExportResult export_snapshot(NodeConfig cfg, const std::string& output_path);
+SnapshotImportResult import_snapshot(NodeConfig cfg, const std::string& source);
 
 Handle start(NodeConfig cfg);
 

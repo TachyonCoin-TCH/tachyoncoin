@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -334,6 +335,10 @@ struct P2pNode::Impl {
         std::atomic<uint16_t> listen_port{0};
         std::atomic<uint64_t> txs{0}, blocks{0};
         std::atomic<uint64_t> est_height{0};  // v1 peers: best guess of their height (version + what they fetched)
+        std::atomic<uint64_t> earliest_height{0};  // lowest block height this peer serves (0 = archive)
+        std::atomic<bool> has_snapadv{false};
+        std::mutex smu;
+        std::vector<SnapshotAdEntry> advertised_snapshots;
         std::atomic<bool> encrypted{false};
         std::string session_id;
         std::string peer_identity;
@@ -352,6 +357,7 @@ struct P2pNode::Impl {
         // session-thread-only state
         std::atomic<int64_t> cursor{-1};  // getblocks pagination cursor
         std::atomic<int64_t> cursor_ms{0};
+        std::atomic<int64_t> paused_cursor{-1};  // next getblocks height waiting for local height to catch up
         std::atomic<bool> awaiting_inv{false};  // true after we send getblocks, until the inv reply
         // True while this peer is answering our getblocks pages with blocks we still need.
         // Live tip gossip during that catch-up is expected to look like orphans.
@@ -433,6 +439,55 @@ struct P2pNode::Impl {
     P2pIdentity identity{};
     std::atomic<int> handshakes{0};
 
+    struct PowTask {
+        std::vector<uint8_t> raw;
+        std::shared_ptr<std::promise<void>> done;
+    };
+    std::mutex pow_mu;
+    std::condition_variable pow_cv;
+    std::deque<PowTask> pow_queue;
+
+    void pow_worker_loop() {
+        while (!stop.load()) {
+            PowTask task;
+            {
+                std::unique_lock lk(pow_mu);
+                pow_cv.wait(lk, [&] { return stop.load() || !pow_queue.empty(); });
+                if (stop.load()) break;
+                task = std::move(pow_queue.front());
+                pow_queue.pop_front();
+            }
+            try {
+                if (cfg.preverify_block) cfg.preverify_block(task.raw);
+            } catch (...) {
+            }
+            if (task.done) task.done->set_value();
+        }
+        std::deque<PowTask> leftover;
+        {
+            std::lock_guard lk(pow_mu);
+            leftover.swap(pow_queue);
+        }
+        for (auto& t : leftover) {
+            if (t.done) t.done->set_value();
+        }
+    }
+
+    std::future<void> submit_pow_preverify(const std::vector<uint8_t>& raw) {
+        auto prom = std::make_shared<std::promise<void>>();
+        auto fut = prom->get_future();
+        {
+            std::lock_guard lk(pow_mu);
+            if (stop.load() || pow_queue.size() >= 256) {
+                prom->set_value();
+                return fut;
+            }
+            pow_queue.push_back(PowTask{raw, prom});
+        }
+        pow_cv.notify_one();
+        return fut;
+    }
+
     std::mutex qmu;
     std::condition_variable qcv;
     std::deque<std::pair<Hash, uint64_t>> queue;
@@ -480,6 +535,7 @@ struct P2pNode::Impl {
     static constexpr size_t kMaxOrphansIbd = 4096;
     static constexpr size_t kMaxOrphanBytesIbd = 128 * 1024 * 1024;
     static constexpr int kMaxParentFetchDepth = 96;  // one getblocks page plus overlap from a second peer
+    static constexpr int kMaxParentFetchDepthIbd = 2048;  // allow deep historical side-DAG merges during IBD
     static constexpr size_t kMaxParentAsks = 1024;
     static constexpr size_t kMaxParentAsksIbd = 4096;
     static constexpr int64_t kParentAskTimeoutMs = 8000;
@@ -496,6 +552,8 @@ struct P2pNode::Impl {
     static constexpr size_t kMaxBlockRequestsIbd = 16384;
     static constexpr uint64_t kLiveTipGossipWindow = 64;  // one getblocks page
     static constexpr uint64_t kIbdHeightTolerance = 2;
+    static constexpr uint64_t kMaxSyncAhead = 512;        // max blocks getblocks may run ahead of local height
+    static constexpr int64_t kSyncStallResetMs = 10000;   // rewind stalled IBD cursors after 10s without height advance
     struct OrphanEntry {
         std::vector<uint8_t> raw;
         Hash hash{};
@@ -524,7 +582,8 @@ struct P2pNode::Impl {
         int64_t asked_ms = 0;
         uint64_t peer = 0;
     };
-    std::map<Hash, BlockRequest> requested_blocks;  // hashes we asked for with getdata
+    std::map<Hash, BlockRequest> requested_blocks;
+    int64_t last_req_prune_ms = 0;  // hashes we asked for with getdata
     std::atomic<int64_t> last_solicited_block_ms{0};
 
     Impl() {
@@ -928,6 +987,8 @@ struct P2pNode::Impl {
         if (is_inbound) ++inbound; else ++outbound;
         ++sessions;
         auto cleanup = [this, p, is_inbound] {
+            clear_peer_block_requests(p->id);
+            if (cfg.on_peer_disconnected) cfg.on_peer_disconnected(p->id);
             {
                 std::lock_guard lock(mu);
                 peers.erase(p->id);
@@ -957,13 +1018,45 @@ struct P2pNode::Impl {
         }
     }
 
+    bool peer_serves_height(const std::shared_ptr<Peer>& p, uint64_t height) const {
+        if (!p) return false;
+        uint64_t floor_h = p->earliest_height.load();
+        return floor_h == 0 || height == 0 || height >= floor_h;
+    }
+
+    void send_snapadv(const std::shared_ptr<Peer>& p) {
+        if (!p || !cfg.snapshot_advertisement) return;
+        try {
+            auto ad = cfg.snapshot_advertisement();
+            send(p, "snapadv", ad.to_bytes());
+        } catch (...) {
+        }
+    }
+
     void ask_blocks(const std::shared_ptr<Peer>& p, uint64_t from) {
+        uint64_t first_needed = from + 1;
+        if (!peer_serves_height(p, first_needed)) return;
         std::vector<uint8_t> ask;
         append_u64(ask, from);
+        p->paused_cursor = -1;
         p->cursor = static_cast<int64_t>(from);
         p->cursor_ms = mono_ms();
         p->awaiting_inv = true;
         send(p, "getblocks", ask);
+    }
+
+    void resume_paused_peers() {
+        if (hold_sync.load()) return;
+        const uint64_t limit = local_height() + kMaxSyncAhead;
+        for (const auto& p : ready_peers()) {
+            int64_t next = p->paused_cursor.load();
+            if (next < 0 || p->awaiting_inv.load()) continue;
+            if (static_cast<uint64_t>(next) <= limit) {
+                if (p->paused_cursor.compare_exchange_strong(next, -1)) {
+                    ask_blocks(p, static_cast<uint64_t>(next));
+                }
+            }
+        }
     }
 
     void send_hash_list(const std::shared_ptr<Peer>& p, const char* cmd, const std::vector<Hash>& hashes, size_t chunk) {
@@ -1081,9 +1174,11 @@ struct P2pNode::Impl {
         return cfg.block_bytes && cfg.block_bytes(h).has_value();
     }
 
-    void prune_block_requests_locked(int64_t now, bool ibd) {
+    void prune_block_requests_locked(int64_t now, bool ibd, bool force = false) {
         const int64_t ttl = ibd ? kBlockRequestIbdTtlMs : kBlockRequestTtlMs;
         const size_t cap = ibd ? kMaxBlockRequestsIbd : kMaxBlockRequests;
+        if (!force && requested_blocks.size() <= cap && now - last_req_prune_ms < 1000) return;
+        last_req_prune_ms = now;
         for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
             if (now - it->second.asked_ms > ttl) it = requested_blocks.erase(it);
             else ++it;
@@ -1095,27 +1190,36 @@ struct P2pNode::Impl {
             requested_blocks.erase(oldest);
         }
     }
+    void clear_peer_block_requests(uint64_t peer_id) {
+        std::lock_guard lock(omu);
+        for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
+            if (it->second.peer == peer_id) it = requested_blocks.erase(it);
+            else ++it;
+        }
+    }
+    void clear_stale_block_requests(int64_t now) {
+        std::lock_guard lock(omu);
+        for (auto it = requested_blocks.begin(); it != requested_blocks.end();) {
+            if (now - it->second.asked_ms >= kBlockRequestRetryMs) it = requested_blocks.erase(it);
+            else ++it;
+        }
+    }
     void note_block_requests(const std::vector<Hash>& hashes, uint64_t peer) {
         const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now, ibd);
         for (const auto& h : hashes) requested_blocks[h] = BlockRequest{now, peer};
         prune_block_requests_locked(now, ibd);
     }
     bool block_request_in_flight(const Hash& h) {
-        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
         int64_t now = mono_ms();
-        prune_block_requests_locked(now, ibd);
         auto it = requested_blocks.find(h);
         return it != requested_blocks.end() && now - it->second.asked_ms < kBlockRequestRetryMs;
     }
     bool take_block_request(const Hash& h) {
         if (h == Hash{}) return false;
-        const bool ibd = ibd_sync_active();
         std::lock_guard lock(omu);
-        prune_block_requests_locked(mono_ms(), ibd);
         return requested_blocks.erase(h) != 0;
     }
     bool node_in_ibd() {
@@ -1217,8 +1321,9 @@ struct P2pNode::Impl {
     }
 
     void ask_parent(const std::shared_ptr<Peer>& preferred, const Hash& parent, int depth) {
-        if (have_block(parent) || depth > kMaxParentFetchDepth) return;
         const bool ibd = ibd_sync_active();
+        const int max_depth = ibd ? kMaxParentFetchDepthIbd : kMaxParentFetchDepth;
+        if (have_block(parent) || depth > max_depth) return;
         if (!ibd && parent_recently_failed(parent)) return;
         std::shared_ptr<Peer> target = preferred;
         {
@@ -1239,8 +1344,14 @@ struct P2pNode::Impl {
             ask.asked_peer = target ? target->id : 0;
         }
         if (!target) {
+            uint64_t need_h = local_height() + 1;
             auto peers_now = ready_peers();
-            if (!peers_now.empty()) target = peers_now.front();
+            for (const auto& cand : peers_now) {
+                if (peer_serves_height(cand, need_h)) {
+                    target = cand;
+                    break;
+                }
+            }
         }
         if (!target) return;
         note_block_requests({parent}, target->id);
@@ -1258,7 +1369,7 @@ struct P2pNode::Impl {
             if (pit->second.empty()) orphans_by_parent.erase(pit);
         }
         orphans.erase(it);
-        orphan_order.erase(std::remove(orphan_order.begin(), orphan_order.end(), hash), orphan_order.end());
+        while (!orphan_order.empty() && !orphans.count(orphan_order.front())) orphan_order.pop_front();
     }
 
     bool orphan_waiting_on_parent_ask_locked(const OrphanEntry& orphan) const {
@@ -1453,6 +1564,9 @@ struct P2pNode::Impl {
                                     bool announced = false) {
         (void)announced;
         ++p->blocks;
+        if (cfg.on_backfill_block && cfg.on_backfill_block(payload)) {
+            return BlockVerdict::Ok;
+        }
         Hash hash{};
         try {
             hash = Block::from_bytes(payload).hash();
@@ -1506,6 +1620,7 @@ struct P2pNode::Impl {
         } else if (v == BlockVerdict::Ok) {
             note_peer_height(p, payload);
             if (hash != Hash{}) resolve_orphans_for(hash);
+            resume_paused_peers();
             if (solicited) note_solicited_ibd_progress(p);
             else if (p->catching_up.load()) p->last_ibd_progress_ms = mono_ms();
         } else if (v == BlockVerdict::Invalid) {
@@ -2011,10 +2126,32 @@ struct P2pNode::Impl {
         p->local_version = version;
         if (!send(p, "version", version)) return;
         bool version_done = false;
+        struct PendingBlock {
+            std::vector<uint8_t> raw;
+            std::future<void> ready;
+        };
+        std::deque<PendingBlock> pending_blocks;
+        auto drain_pending = [&](bool all) {
+            while (!pending_blocks.empty()) {
+                if (!all && pending_blocks.front().ready.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                    break;
+                pending_blocks.front().ready.wait();
+                auto raw = std::move(pending_blocks.front().raw);
+                pending_blocks.pop_front();
+                handle_block_bytes(p, raw);
+            }
+        };
+        auto sock_readable = [&]() -> bool {
+            if (fd < 0) return false;
+            pollfd pfd{fd, POLLIN, 0};
+            return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+        };
         while (!stop.load()) {
+            if (!pending_blocks.empty() && !sock_readable()) drain_pending(true);
             std::string name;
             std::vector<uint8_t> payload;
             if (!read_frame(fd, name, payload, p)) break;
+            if (name != "block" && !pending_blocks.empty()) drain_pending(true);
             char cmd[13]{};
             std::memcpy(cmd, name.c_str(), std::min<size_t>(12, name.size()));
             (void)cmd;
@@ -2038,6 +2175,7 @@ struct P2pNode::Impl {
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
                 }
                 version_done = true;
+                send_snapadv(p);
                 if (!send(p, "verack", {})) break;
                 if (p->version.load() >= 2) {
                     std::vector<uint8_t> hello;
@@ -2055,6 +2193,15 @@ struct P2pNode::Impl {
             if (name == "verack") {
                 if (p->ready.exchange(true)) continue;
                 if (!p->inbound && !p->dialed.empty()) dial_ok(p->dialed);
+                if (p->has_snapadv.load() && cfg.on_snapshot_ad) {
+                    SnapshotAdvertisement ad;
+                    ad.earliest_height = p->earliest_height.load();
+                    {
+                        std::lock_guard slock(p->smu);
+                        ad.snapshots = p->advertised_snapshots;
+                    }
+                    cfg.on_snapshot_ad(p->id, ad);
+                }
                 // Ask from a little below our tip, so a peer on a different branch sends the fork point.
                 if (!hold_sync.load()) {
                     uint64_t mine = cfg.height ? cfg.height() : 0;
@@ -2131,9 +2278,17 @@ struct P2pNode::Impl {
                 if (p->awaiting_inv.load() && (!needed.empty() || n < 64)) our_page = p->awaiting_inv.exchange(false);
                 if (our_page && p->cursor.load() >= 0 && mono_ms() - p->cursor_ms.load() < 60000) {
                     if (!needed.empty() && n != 1) note_ibd_progress(p);
-                    if (n >= 64) ask_blocks(p, static_cast<uint64_t>(p->cursor.load()) + 64);
-                    else if (n != 1) {
+                    if (n >= 64) {
+                        uint64_t next_from = static_cast<uint64_t>(p->cursor.load()) + 64;
+                        if (next_from <= local_height() + kMaxSyncAhead) {
+                            ask_blocks(p, next_from);
+                        } else {
+                            p->paused_cursor = static_cast<int64_t>(next_from);
+                            p->cursor_ms = mono_ms();
+                        }
+                    } else if (n != 1) {
                         p->cursor = -1;
+                        p->paused_cursor = -1;
                         if (needed.empty()) p->catching_up = false;
                     }
                 } else if (!needed.empty() && n != 1) {
@@ -2155,11 +2310,80 @@ struct P2pNode::Impl {
                     }
                 }
             } else if (name == "block" && cfg.on_block && !hold_sync.load()) {
-                handle_block_bytes(p, payload);
+                if (cfg.preverify_block && peer_ibd_sync(p)) {
+                    auto fut = submit_pow_preverify(payload);
+                    pending_blocks.push_back(PendingBlock{std::move(payload), std::move(fut)});
+                    drain_pending(false);
+                    if (pending_blocks.size() >= 32) {
+                        pending_blocks.front().ready.wait();
+                        drain_pending(false);
+                    }
+                } else {
+                    handle_block_bytes(p, payload);
+                }
             } else if (name == "getaddr") {
                 reply_addr(p);
             } else if (name == "addr" && payload.size() >= 4) {
                 handle_addr(p, payload);
+            } else if (name == "snapadv") {
+                try {
+                    auto ad = SnapshotAdvertisement::from_bytes(payload);
+                    p->earliest_height = ad.earliest_height;
+                    p->has_snapadv = true;
+                    {
+                        std::lock_guard lock(p->smu);
+                        p->advertised_snapshots = ad.snapshots;
+                    }
+                    if (p->ready.load() && cfg.on_snapshot_ad) cfg.on_snapshot_ad(p->id, ad);
+                } catch (...) {
+                    misbehave(p, 20, "malformed snapadv");
+                }
+            } else if (name == "getsnapadv") {
+                send_snapadv(p);
+            } else if (name == "getsnapman" && p->ready.load()) {
+                if (cfg.snapshot_manifest) {
+                    try {
+                        auto req = SnapshotManifestRequest::from_bytes(payload);
+                        if (auto man = cfg.snapshot_manifest(req.file_sha256)) {
+                            send(p, "snapman", man->to_bytes());
+                        }
+                    } catch (...) {
+                        misbehave(p, 20, "malformed getsnapman");
+                    }
+                }
+            } else if (name == "snapman" && p->ready.load()) {
+                if (cfg.on_snapshot_manifest) {
+                    try {
+                        auto man = SnapshotManifest::from_bytes(payload);
+                        cfg.on_snapshot_manifest(p->id, man);
+                    } catch (...) {
+                        misbehave(p, 20, "malformed snapman");
+                    }
+                }
+            } else if (name == "getsnapchk" && p->ready.load()) {
+                if (cfg.snapshot_chunk) {
+                    try {
+                        auto req = SnapshotChunkRequest::from_bytes(payload);
+                        if (auto bytes = cfg.snapshot_chunk(req.file_sha256, req.chunk_index)) {
+                            SnapshotChunkResponse resp;
+                            resp.file_sha256 = req.file_sha256;
+                            resp.chunk_index = req.chunk_index;
+                            resp.data = std::move(*bytes);
+                            send(p, "snapchk", resp.to_bytes());
+                        }
+                    } catch (...) {
+                        misbehave(p, 20, "malformed getsnapchk");
+                    }
+                }
+            } else if (name == "snapchk" && p->ready.load()) {
+                if (cfg.on_snapshot_chunk) {
+                    try {
+                        auto resp = SnapshotChunkResponse::from_bytes(payload);
+                        cfg.on_snapshot_chunk(p->id, resp);
+                    } catch (...) {
+                        misbehave(p, 20, "malformed snapchk");
+                    }
+                }
             }
         }
     }
@@ -2433,6 +2657,9 @@ struct P2pNode::Impl {
         Hash last_tip{};
         int64_t start = mono_ms();
         int64_t last_keep = start, last_local = start, last_all = start, last_save = start, last_getaddr = start;
+        uint64_t last_height_val = local_height();
+        int64_t last_height_ms = start;
+        int64_t last_stall_reset_ms = start;
         while (!stop.load()) {
             std::deque<std::pair<Hash, uint64_t>> items;
             std::deque<uint64_t> jobs;
@@ -2453,6 +2680,24 @@ struct P2pNode::Impl {
                 for (const auto& h : blocks_out)
                     for (const auto& p : ready_peers()) announce_tip_to_peer(p, h, announce_height);
                 int64_t now = mono_ms();
+                {
+                    uint64_t cur_h = local_height();
+                    if (cur_h > last_height_val) {
+                        last_height_val = cur_h;
+                        last_height_ms = now;
+                    }
+                    resume_paused_peers();
+                    if (!hold_sync.load() && behind_median_peers() &&
+                        now - last_height_ms >= kSyncStallResetMs &&
+                        now - last_stall_reset_ms >= kSyncStallResetMs) {
+                        last_stall_reset_ms = now;
+                        clear_stale_block_requests(now);
+                        uint64_t rewind_from = cur_h > 16 ? cur_h - 16 : 0;
+                        for (const auto& p : ready_peers()) {
+                            if (p->est_height.load() > cur_h) ask_blocks(p, rewind_from);
+                        }
+                    }
+                }
                 // New tip (mined here or accepted from a peer): announce it with a one-hash "inv".
                 // Old nodes answer with getdata, so blocks spread without waiting for reconnects.
                 if (cfg.tip_hash) {
@@ -2491,13 +2736,10 @@ struct P2pNode::Impl {
                             send(p, "ping", ping);
                         }
                         if (hold_sync.load()) continue;
-                        if (p->cursor.load() >= 0 && now - p->cursor_ms.load() < 30000) continue;  // pagination running
-                        std::vector<uint8_t> ask;
-                        append_u64(ask, mine > 32 ? mine - 32 : 0);
-                        p->cursor = static_cast<int64_t>(mine > 32 ? mine - 32 : 0);
-                        p->cursor_ms = now;
-                        p->awaiting_inv = true;
-                        send(p, "getblocks", ask);
+                        if ((p->cursor.load() >= 0 || p->paused_cursor.load() >= 0) &&
+                            now - p->cursor_ms.load() < 30000 &&
+                            now - last_height_ms < kSyncStallResetMs) continue;  // pagination running
+                        ask_blocks(p, mine > 32 ? mine - 32 : 0);
                     }
                 }
                 // Rebroadcast: txs submitted here every 60 s, the whole mempool every 10 min, until mined
@@ -2575,6 +2817,14 @@ void P2pNode::start() {
     impl_->track(std::thread([this] { impl_->accept_loop(); }));
     impl_->track(std::thread([this] { impl_->maintain(); }));
     impl_->track(std::thread([this] { impl_->relay_loop(); }));
+    if (impl_->cfg.preverify_block) {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n < 2) n = 2;
+        if (n > 8) n = 8;
+        for (unsigned i = 0; i < n; ++i) {
+            impl_->track(std::thread([this] { impl_->pow_worker_loop(); }));
+        }
+    }
 }
 
 void P2pNode::announce_tx(const Hash& hash, uint64_t from_peer) {
@@ -2625,6 +2875,11 @@ std::vector<PeerInfo> P2pNode::peers() const {
         i.encrypted = p->encrypted.load();
         i.session_id = p->session_id;
         i.peer_identity = p->peer_identity;
+        i.earliest_height = p->earliest_height.load();
+        {
+            std::lock_guard slock(p->smu);
+            i.snapshots = p->advertised_snapshots;
+        }
         out.push_back(i);
     }
     return out;
@@ -2660,6 +2915,7 @@ P2pStats P2pNode::stats() const {
 void P2pNode::stop() {
     if (!impl_ || impl_->stop.exchange(true)) return;
     impl_->qcv.notify_all();
+    impl_->pow_cv.notify_all();
     if (impl_->listen_fd >= 0) {
         ::shutdown(impl_->listen_fd, SHUT_RDWR);
         ::close(impl_->listen_fd);
@@ -2725,6 +2981,68 @@ std::vector<std::string> select_diverse_outbound_ips(const std::vector<std::stri
         }
     }
     return chosen;
+}
+
+
+void P2pNode::broadcast_snapshot_advertisement() {
+    if (!impl_ || impl_->stop.load()) return;
+    for (const auto& p : impl_->ready_peers()) impl_->send_snapadv(p);
+}
+
+bool P2pNode::send_get_snapshot_manifest(uint64_t peer_id, const Hash& file_sha256) {
+    if (!impl_ || impl_->stop.load()) return false;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end() || !it->second->ready.load()) return false;
+        p = it->second;
+    }
+    SnapshotManifestRequest req{file_sha256};
+    return impl_->send(p, "getsnapman", req.to_bytes());
+}
+
+bool P2pNode::send_get_snapshot_chunk(uint64_t peer_id, const Hash& file_sha256, uint32_t chunk_index) {
+    if (!impl_ || impl_->stop.load()) return false;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end() || !it->second->ready.load()) return false;
+        p = it->second;
+    }
+    SnapshotChunkRequest req{file_sha256, chunk_index};
+    return impl_->send(p, "getsnapchk", req.to_bytes());
+}
+
+void P2pNode::penalize_peer(uint64_t peer_id, int points, const std::string& reason) {
+    if (!impl_ || impl_->stop.load()) return;
+    std::shared_ptr<Impl::Peer> p;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto it = impl_->peers.find(peer_id);
+        if (it == impl_->peers.end()) return;
+        p = it->second;
+    }
+    impl_->misbehave(p, points, reason);
+}
+
+bool P2pNode::request_backfill_block(uint64_t target_height, const Hash& hash) {
+    if (!impl_ || impl_->stop.load()) return false;
+    auto ready = impl_->ready_peers();
+    for (const auto& p : ready) {
+        if (!impl_->peer_serves_height(p, target_height)) continue;
+        std::vector<uint8_t> out;
+        append_u32(out, 1);
+        out.insert(out.end(), hash.begin(), hash.end());
+        if (impl_->send(p, "getdata", out)) return true;
+    }
+    return false;
+}
+
+bool P2pNode::is_ibd_active() const {
+    if (!impl_) return false;
+    return impl_->ibd_sync_active();
 }
 
 }  // namespace tachyoncoin

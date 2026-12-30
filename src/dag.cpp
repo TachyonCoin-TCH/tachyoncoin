@@ -202,21 +202,65 @@ std::vector<Hash> order_mergeset(const DagView& view, std::vector<Hash> mergeset
     return ordered;
 }
 
-// ghostdag_run asks dag_in_anticone thousands of times per block. Each uncached
-// call rewalks dag_past, which freezes the node lock on a large DAG. Cache each
-// block's past for the duration of one GHOSTDAG run; the coloring result is unchanged.
+// ghostdag_run asks dag_in_anticone many times per block. Because blue_work is
+// non-decreasing along every parent->child edge in a GHOSTDAG, a backwards
+// search from descendant to ancestor can prune any branch whose blue_work drops
+// below ancestor's blue_work, avoiding O(chain length) walks to genesis. Falls back
+// to full dag_past if ghostdag metadata is absent or non-monotonic.
 struct PastCache {
     const DagView& view;
     std::map<Hash, std::set<Hash>> past;
+    std::map<Hash, std::optional<Hash>> work_cache;
+    std::map<std::pair<Hash, Hash>, bool> anc_cache;
     explicit PastCache(const DagView& v) : view(v) {}
     const std::set<Hash>& of(const Hash& h) {
         auto it = past.find(h);
         if (it != past.end()) return it->second;
         return past.emplace(h, dag_past(view, h, false)).first->second;
     }
-    bool ancestor(const Hash& ancestor, const Hash& descendant) {
-        if (ancestor == descendant) return true;
-        return of(descendant).count(ancestor) != 0;
+    std::optional<Hash> work_of(const Hash& h) {
+        auto it = work_cache.find(h);
+        if (it != work_cache.end()) return it->second;
+        std::optional<Hash> w;
+        if (auto gd = view.ghostdag(h)) w = gd->blue_work;
+        return work_cache.emplace(h, w).first->second;
+    }
+    bool ancestor(const Hash& anc, const Hash& desc) {
+        if (anc == desc) return true;
+        auto key = std::make_pair(anc, desc);
+        if (auto it = anc_cache.find(key); it != anc_cache.end()) return it->second;
+        auto wa = work_of(anc);
+        auto wd = work_of(desc);
+        if (wa && wd) {
+            if (*wd < *wa) return anc_cache[key] = false;
+            std::queue<Hash> q;
+            q.push(desc);
+            std::set<Hash> visited{desc};
+            bool ok = true;
+            while (!q.empty()) {
+                Hash cur = q.front();
+                q.pop();
+                auto wcur = work_of(cur);
+                if (!wcur) {
+                    ok = false;
+                    break;
+                }
+                for (const auto& p : parents_of(view, cur)) {
+                    if (p == anc) return anc_cache[key] = true;
+                    if (!visited.insert(p).second) continue;
+                    auto wp = work_of(p);
+                    if (!wp || *wp > *wcur) {
+                        ok = false;
+                        break;
+                    }
+                    if (*wp < *wa) continue;
+                    q.push(p);
+                }
+                if (!ok) break;
+            }
+            if (ok) return anc_cache[key] = false;
+        }
+        return anc_cache[key] = (of(desc).count(anc) != 0);
     }
     bool anticone(const Hash& a, const Hash& b) {
         if (a == b) return false;
@@ -302,28 +346,62 @@ std::vector<Hash> mergeset_blocks(const DagView& view, const Hash& selected, con
             break;
         }
     }
-    // A single-parent block merges nothing. Walking dag_past back to genesis here
-    // was O(N) per block and O(N^2) over a restart.
+    // A single-parent block merges nothing.
     if (!extra) return {};
 
-    std::set<Hash> past_sp;
-    if (view.inclusive_past) {
-        if (auto cached = view.inclusive_past(selected)) past_sp = *cached;
-    }
-    if (past_sp.empty()) past_sp = dag_past(view, selected, true);
+    // Exact dual-frontier search ordered by blue_work (non-increasing along every
+    // child->parent edge). Expands past(selected) only down to the lowest blue_work
+    // reached by the mergeset, making per-block cost O(|mergeset| log |mergeset|)
+    // instead of O(chain length). Falls back to mergeset_blocks_full if ghostdag
+    // metadata is missing or non-monotonic.
+    auto gd_sel = view.ghostdag(selected);
+    if (!gd_sel) return mergeset_blocks_full(view, selected, parents);
 
-    std::set<Hash> merge;
+    struct FrontierItem {
+        Hash work;
+        Hash hash;
+        bool operator<(const FrontierItem& o) const {
+            if (work != o.work) return work < o.work;
+            return hash < o.hash;
+        }
+    };
+    std::priority_queue<FrontierItem> qs, qm;
+    std::set<Hash> s_visited{selected};
+    std::set<Hash> m_visited;
+    qs.push(FrontierItem{gd_sel->blue_work, selected});
+
     for (const auto& p : parents) {
         if (p == selected) continue;
-        merge.insert(p);
-        auto past = dag_past(view, p, false);
-        merge.insert(past.begin(), past.end());
+        auto gdp = view.ghostdag(p);
+        if (!gdp) return mergeset_blocks_full(view, selected, parents);
+        if (m_visited.insert(p).second) qm.push(FrontierItem{gdp->blue_work, p});
     }
-    std::vector<Hash> out;
-    for (const auto& h : merge) {
-        if (!past_sp.count(h)) out.push_back(h);
+
+    std::set<Hash> merge;
+    while (!qm.empty()) {
+        FrontierItem u = qm.top();
+        qm.pop();
+        while (!qs.empty() && qs.top().work >= u.work) {
+            FrontierItem s = qs.top();
+            qs.pop();
+            for (const auto& ps : parents_of(view, s.hash)) {
+                if (!s_visited.insert(ps).second) continue;
+                auto gdps = view.ghostdag(ps);
+                if (!gdps || gdps->blue_work > s.work) return mergeset_blocks_full(view, selected, parents);
+                qs.push(FrontierItem{gdps->blue_work, ps});
+            }
+        }
+        if (s_visited.count(u.hash)) continue;
+        merge.insert(u.hash);
+        for (const auto& pm : parents_of(view, u.hash)) {
+            if (s_visited.count(pm)) continue;
+            if (!m_visited.insert(pm).second) continue;
+            auto gdpm = view.ghostdag(pm);
+            if (!gdpm || gdpm->blue_work > u.work) return mergeset_blocks_full(view, selected, parents);
+            qm.push(FrontierItem{gdpm->blue_work, pm});
+        }
     }
-    return out;
+    return std::vector<Hash>(merge.begin(), merge.end());
 }
 
 size_t dag_mergeset_size(const DagView& view, const std::vector<Hash>& parents) {

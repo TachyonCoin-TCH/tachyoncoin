@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -237,6 +238,7 @@ public:
     std::map<Hash, GhostdagData> ghostdag;
     mutable std::map<Hash, State> dag_states;
     std::set<Hash> dag_tips;
+    std::set<Hash> checkpoint_rejected;  // blocks whose selected chain misses a post-DAG checkpoint
     Hash virtual_tip{};
     Hash genesis_hash{};
     std::vector<MempoolTx> mempool;
@@ -275,6 +277,58 @@ public:
     bool replaying_local = false;
     bool persist_accept = true;
     uint64_t restored_snapshot_height = 0;
+    bool snapshot_imported = false;
+    uint64_t snapshot_base_height = 0;
+    uint64_t snapshot_import_height = 0;
+    bool snapshot_has_rx_seed = false;
+    uint64_t snapshot_rx_seed_height = 0;
+    Hash snapshot_rx_seed_hash{};
+    std::set<Hash> snapshot_past_txs;
+    std::optional<SnapshotBaseMeta> loaded_snapshot_meta;
+    std::atomic<uint64_t> backfill_floor{0};
+    std::function<void()> on_auto_snapshot_written;
+    uint64_t earliest_available_height() const { return snapshot_imported ? backfill_floor.load() : 0; }
+    Hash backfill_parent_hash(const Block& b) const {
+        Hash bh = b.hash();
+        if (auto git = ghostdag.find(bh); git != ghostdag.end() && git->second.selected_parent != Hash{}) {
+            return git->second.selected_parent;
+        }
+        if (!b.parent_hashes.empty()) return b.parent_hashes.front();
+        return b.parent;
+    }
+    std::optional<std::pair<uint64_t, Hash>> next_backfill_target() const {
+        if (!snapshot_imported || backfill_floor <= 1) return std::nullopt;
+        auto it = blocks.find(backfill_floor);
+        if (it == blocks.end()) return std::nullopt;
+        Hash ph = backfill_parent_hash(it->second);
+        if (ph == Hash{}) return std::nullopt;
+        return std::make_pair(backfill_floor - 1, ph);
+    }
+    bool accept_backfill_block(const Block& block) {
+        if (!snapshot_imported || backfill_floor <= 1) return false;
+        auto it = blocks.find(backfill_floor);
+        if (it == blocks.end()) return false;
+        if (block.height != backfill_floor - 1) return false;
+        Hash h = block.hash();
+        if (h != backfill_parent_hash(it->second)) return false;
+        if (block.height == 1 && backfill_parent_hash(block) != genesis_hash) return false;
+        std::vector<Hash> tx_hashes;
+        tx_hashes.reserve(block.txs.size());
+        for (const auto& tx : block.txs) tx_hashes.push_back(tx.hash());
+        Hash expect_root = dag_active(block.height) ? dag_tx_root(block, tx_hashes)
+                         : (block.height >= cfg.consensus.fork1_height ? fork1_tx_root(block, tx_hashes)
+                                                                       : merkle_root(tx_hashes));
+        if (block.tx_root != expect_root) return false;
+        auto raw = block.to_bytes();
+        store.put_block(block.height, raw);
+        store.put_dag_block(h, raw);
+        blocks[block.height] = block;
+        all_blocks[h] = block;
+        by_hash[h] = block.height;
+        backfill_floor = (block.height <= 1) ? 0 : block.height;
+        store.put_backfill_floor(backfill_floor);
+        return true;
+    }
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_index;
     mutable std::map<Hash, std::shared_ptr<std::set<Hash>>> past_tx_index;
     struct FeeCursor {
@@ -387,11 +441,12 @@ public:
             return stored_block_matches(h, it->second.hash());
         };
 
-        uint64_t start = 0;
+        const uint64_t floor_h = snapshot_imported ? snapshot_base_height : 0;
+        uint64_t start = floor_h;
         if (matches(0)) {
-            uint64_t h = stored_tip ? std::min(old_tip, new_tip) : 0;
-            while (h > 0 && !matches(h)) --h;
-            start = matches(h) ? h + 1 : 0;
+            uint64_t h = stored_tip ? std::min(old_tip, new_tip) : floor_h;
+            while (h > floor_h && !matches(h)) --h;
+            start = matches(h) ? h + 1 : floor_h;
         }
 
         std::vector<std::pair<uint64_t, std::vector<uint8_t>>> puts;
@@ -418,9 +473,10 @@ public:
         Block stored_genesis = Block::from_bytes(*genesis_bytes);
         if (stored_genesis.hash() != genesis.hash()) throw Error("database genesis does not match this config");
 
+        const uint64_t start_h = snapshot_imported ? std::max<uint64_t>(1, snapshot_base_height) : 1;
         bool missing = false;
         bool inconsistent = false;
-        for (uint64_t h = 1; h <= *stored_tip; ++h) {
+        for (uint64_t h = start_h; h <= *stored_tip; ++h) {
             auto raw = store.get_block(h);
             if (!raw) {
                 missing = true;
@@ -434,6 +490,9 @@ public:
             }
         }
         if (!missing && !inconsistent) return;
+        if (snapshot_imported) {
+            throw Error("snapshot-imported database is missing or has corrupt blocks in its retained window");
+        }
 
         std::map<Hash, Block> dag;
         dag[stored_genesis.hash()] = stored_genesis;
@@ -595,10 +654,42 @@ public:
 
     void bootstrap(Block genesis) {
         auto started = std::chrono::steady_clock::now();
+        if (auto meta_raw = store.snapshot_meta()) {
+            auto meta = SnapshotBaseMeta::from_bytes(*meta_raw);
+            snapshot_imported = true;
+            snapshot_base_height = meta.base_height;
+            snapshot_import_height = meta.snapshot_height;
+            snapshot_has_rx_seed = meta.has_randomx_seed;
+            snapshot_rx_seed_height = meta.randomx_seed_height;
+            snapshot_rx_seed_hash = meta.randomx_seed_hash;
+            snapshot_past_txs.clear();
+            for (const auto& h : meta.past_tx_hashes) snapshot_past_txs.insert(h);
+            loaded_snapshot_meta = std::move(meta);
+            backfill_floor = store.backfill_floor().value_or(snapshot_base_height);
+            if (backfill_floor > snapshot_base_height) backfill_floor = snapshot_base_height;
+            if (backfill_floor < snapshot_base_height) {
+                const uint64_t bf_start = std::max<uint64_t>(1, backfill_floor);
+                for (uint64_t h = bf_start; h < snapshot_base_height; ++h) {
+                    if (auto raw = store.get_block(h)) {
+                        auto blk = Block::from_bytes(*raw);
+                        Hash bh = blk.hash();
+                        blocks[h] = blk;
+                        all_blocks[bh] = blk;
+                        by_hash[bh] = h;
+                    }
+                }
+            }
+        }
         if (store.tip()) repair_selected_chain_height_index(genesis);
         if (auto tip = store.tip()) {
             std::map<uint64_t, Block> loaded;
-            for (uint64_t h = 0; h <= *tip; ++h) {
+            {
+                auto gbytes = store.get_block(0);
+                if (!gbytes) throw Error("missing genesis block in the database");
+                loaded.emplace(0, Block::from_bytes(*gbytes));
+            }
+            const uint64_t start_h = snapshot_imported ? std::max<uint64_t>(1, snapshot_base_height) : 1;
+            for (uint64_t h = start_h; h <= *tip; ++h) {
                 auto bytes = store.get_block(h);
                 if (!bytes) throw Error("missing block in the database");
                 loaded.emplace(h, Block::from_bytes(*bytes));
@@ -608,7 +699,7 @@ public:
             auto stored_tips = store.dag_tips();
             std::map<Hash, Block> pending_dag;
             std::set<Hash> required_dag;
-            for (uint64_t h = 1; h <= *tip; ++h) {
+            for (uint64_t h = start_h; h <= *tip; ++h) {
                 if (!dag_active(h)) continue;
                 Hash bh = loaded[h].hash();
                 required_dag.insert(bh);
@@ -640,7 +731,7 @@ public:
             if (try_restore_snapshot(*tip, loaded)) {
                 used_snapshot = true;
                 try {
-                    for (uint64_t h = 1; h <= *tip; ++h) {
+                    for (uint64_t h = start_h; h <= *tip; ++h) {
                         // Snapshot restore indexes bodies without re-checking them.
                         // Re-validate the tx root under the current fork rules so a
                         // node with a later fork1 height still refuses a post-fork chain.
@@ -665,11 +756,17 @@ public:
                         replay_dag_blocks(pending_dag, required_dag);
                     }
                 } catch (const std::exception& e) {
+                    if (snapshot_imported) {
+                        throw Error(std::string("snapshot-imported database tail replay failed (cannot fall back to missing history): ") + e.what());
+                    }
                     log_line("warn", std::string("snapshot tail replay failed, falling back to genesis: ") + e.what());
                     used_snapshot = false;
                     replay_from_genesis();
                 }
             } else {
+                if (snapshot_imported) {
+                    throw Error("snapshot-imported database cannot fall back to genesis replay: snapshot is missing or invalid");
+                }
                 replay_from_genesis();
             }
             if (!stored_tips.empty()) {
@@ -769,6 +866,7 @@ public:
         ghostdag.clear();
         dag_states.clear();
         dag_tips.clear();
+        checkpoint_rejected.clear();
         virtual_tip = Hash{};
         included.clear();
         receipts.clear();
@@ -837,45 +935,44 @@ public:
     }
 
     void note_block_indexes(const Hash& hash, const GhostdagData& gd) {
-        auto steal_or_copy = [&](auto& idx, const Hash& parent, auto&& rebuild) {
-            auto it = idx.find(parent);
-            // Steal only when this index uniquely owns the set and the parent is no
-            // longer a tip. Erase first so later lookups cannot observe a mutated set.
-            if (it != idx.end() && it->second.use_count() == 1 && !dag_tips.count(parent)) {
-                auto stolen = it->second;
-                idx.erase(it);
-                return stolen;
-            }
-            if (it != idx.end()) return std::make_shared<std::set<Hash>>(*it->second);
-            return std::make_shared<std::set<Hash>>(*rebuild(parent));
+        // Every block in past(m) \ past(selected_parent) is already listed in
+        // mergeset_blues or mergeset_reds, so the only new transactions added to
+        // past_tx_index[hash] are the direct transactions of those mergeset blocks
+        // plus hash itself. past_index is no longer populated because GHOSTDAG uses
+        // bounded blue_work-ordered traversal directly over all_blocks/ghostdag.
+        std::vector<Hash> added_txs;
+        auto collect_txs = [&](const Hash& bh) {
+            auto bit = all_blocks.find(bh);
+            if (bit == all_blocks.end()) return;
+            for (const auto& tx : bit->second.txs) added_txs.push_back(tx.hash());
         };
-        std::shared_ptr<std::set<Hash>> past;
+        for (const auto& m : gd.mergeset_blues)
+            if (m != gd.selected_parent) collect_txs(m);
+        for (const auto& m : gd.mergeset_reds) collect_txs(m);
+        collect_txs(hash);
+
+        if (gd.selected_parent != Hash{} && added_txs.empty()) {
+            if (auto it = past_tx_index.find(gd.selected_parent); it != past_tx_index.end()) {
+                past_tx_index[hash] = it->second;
+                note_fee_cursor(hash, gd);
+                return;
+            }
+        }
         std::shared_ptr<std::set<Hash>> txs;
         if (gd.selected_parent != Hash{}) {
-            past = steal_or_copy(past_index, gd.selected_parent, [&](const Hash& h) { return inclusive_past_of(h); });
-            txs = steal_or_copy(past_tx_index, gd.selected_parent, [&](const Hash& h) { return inclusive_past_txs_of(h); });
+            auto it = past_tx_index.find(gd.selected_parent);
+            if (it != past_tx_index.end() && it->second.use_count() == 1 && !dag_tips.count(gd.selected_parent)) {
+                txs = it->second;
+                past_tx_index.erase(it);
+            } else if (it != past_tx_index.end()) {
+                txs = std::make_shared<std::set<Hash>>(*it->second);
+            } else {
+                txs = std::make_shared<std::set<Hash>>(*inclusive_past_txs_of(gd.selected_parent));
+            }
         } else {
-            past = std::make_shared<std::set<Hash>>();
             txs = std::make_shared<std::set<Hash>>();
         }
-        past->insert(hash);
-        for (const auto& m : gd.mergeset_blues) {
-            if (m == gd.selected_parent) continue;
-            auto mp = inclusive_past_of(m);
-            past->insert(mp->begin(), mp->end());
-            auto mt = inclusive_past_txs_of(m);
-            txs->insert(mt->begin(), mt->end());
-        }
-        for (const auto& m : gd.mergeset_reds) {
-            auto mp = inclusive_past_of(m);
-            past->insert(mp->begin(), mp->end());
-            auto mt = inclusive_past_txs_of(m);
-            txs->insert(mt->begin(), mt->end());
-        }
-        auto bit = all_blocks.find(hash);
-        if (bit != all_blocks.end())
-            for (const auto& tx : bit->second.txs) txs->insert(tx.hash());
-        past_index[hash] = std::move(past);
+        for (const auto& th : added_txs) txs->insert(th);
         past_tx_index[hash] = std::move(txs);
         note_fee_cursor(hash, gd);
     }
@@ -1220,6 +1317,9 @@ public:
     }
 
     State replay_selected_state(uint64_t height) const {
+        if (snapshot_imported && height > 0 && height < snapshot_base_height) {
+            throw Error("historical state before snapshot base height is unavailable");
+        }
         // Used after old undo records have been pruned. Start from the newest
         // usable disk snapshot at or below `height`, then re-execute forward.
         uint64_t start = 0;
@@ -1243,7 +1343,13 @@ public:
         }
         if (!have) {
             if (height == 0) return snapshots.count(0) ? snapshots.find(0)->second : State{};
-            throw Error("missing snapshot");
+            if (height <= 2000 && snapshots.count(0)) {
+                start = 0;
+                st = snapshots.find(0)->second;
+                have = true;
+            } else {
+                throw Error("missing snapshot");
+            }
         }
         Hash start_hash{};
         if (auto raw_start = store.get_block(start)) {
@@ -1301,9 +1407,171 @@ public:
         }
     }
 
+    GhostdagData ghostdag_or_linear(const Hash& hash, const Block& blk) const {
+        if (auto it = ghostdag.find(hash); it != ghostdag.end()) return it->second;
+        if (auto raw = store.get_ghostdag(hash)) {
+            try {
+                return GhostdagData::from_bytes(*raw);
+            } catch (...) {
+            }
+        }
+        GhostdagData gd;
+        gd.selected_parent = blk.parent;
+        gd.blue_score = blk.height;
+        gd.is_blue = true;
+        if (auto wit = work.find(blk.parent); wit != work.end()) gd.blue_work = wit->second;
+        gd.parent_hashes = block_parents(blk);
+        return gd;
+    }
+
+    Hash work_for_block(const Hash& hash, const Block& blk, const GhostdagData& gd) const {
+        if (auto it = work.find(hash); it != work.end()) return it->second;
+        return add_work(gd.blue_work, block_work(blk.bits));
+    }
+
+    ChainSnapshotV2 build_snapshot_v2() const {
+        if (blocks.empty()) throw Error("cannot export snapshot from an empty chain");
+        const Block& t = tip();
+        const Hash tip_hash = t.hash();
+        ChainSnapshotV2 snap;
+        snap.version = kSnapshotFormatVersion;
+        snap.network = cfg.network;
+        snap.genesis_hash = genesis_hash;
+        snap.height = t.height;
+        snap.block_hash = tip_hash;
+        snap.state_root = t.state_root;
+        snap.virtual_tip = virtual_tip == Hash{} ? tip_hash : virtual_tip;
+        snap.state = state;
+        if (snap.state.root() != snap.state_root) throw Error("cannot export snapshot: state root mismatch");
+
+        FeeCursor tip_fc = fee_cursor_of(tip_hash);
+        snap.fee_floor = tip_fc.floor;
+        snap.fee_window = tip_fc.window;
+
+        if (randomx_active(t.height) || randomx_active(t.height + 1)) {
+            const uint64_t next_h = randomx_active(t.height + 1) ? t.height + 1 : t.height;
+            const uint64_t seed_h = randomx_seed_height(next_h, cfg.consensus.randomx_activation_height);
+            snap.has_randomx_seed = true;
+            snap.randomx_seed_height = seed_h;
+            snap.randomx_seed_hash = randomx_seed_for(next_h, tip_hash);
+            if (auto sit = all_blocks.find(snap.randomx_seed_hash); sit != all_blocks.end()) {
+                snap.randomx_seed_block = sit->second;
+            } else if (auto raw = store.get_block(seed_h)) {
+                Block sb = Block::from_bytes(*raw);
+                if (sb.hash() == snap.randomx_seed_hash) snap.randomx_seed_block = std::move(sb);
+            }
+        }
+
+        // Collect recent blocks in the reorg window [min_h .. t.height].
+        const uint64_t window = cfg.snapshot_recent_window > 0 ? cfg.snapshot_recent_window : kSnapshotRecentWindow;
+        uint64_t min_h = t.height >= window ? (t.height - window + 1) : 0;
+        if (snapshot_imported && min_h > 0 && min_h < snapshot_base_height) min_h = snapshot_base_height;
+
+        std::map<Hash, Block> recent_map;
+        for (uint64_t h = min_h; h <= t.height; ++h) {
+            if (auto bit = blocks.find(h); bit != blocks.end()) {
+                recent_map[bit->second.hash()] = bit->second;
+            } else if (auto raw = store.get_block(h)) {
+                Block blk = Block::from_bytes(*raw);
+                recent_map[blk.hash()] = std::move(blk);
+            }
+        }
+        // Include any DAG side blocks in the recent window.
+        for (const auto& [bh, blk] : all_blocks.ram()) {
+            if (blk.height >= min_h && blk.height <= t.height) recent_map.emplace(bh, blk);
+        }
+        for (const auto& [bh, raw] : store.dag_blocks()) {
+            if (recent_map.count(bh)) continue;
+            try {
+                Block blk = Block::from_bytes(raw);
+                if (blk.height >= min_h && blk.height <= t.height) recent_map.emplace(bh, std::move(blk));
+            } catch (...) {
+            }
+        }
+        // Ensure tip block and all DAG tip blocks are present.
+        recent_map[tip_hash] = t;
+        std::set<Hash> tip_set = dag_tips;
+        tip_set.insert(tip_hash);
+        if (snap.virtual_tip != Hash{}) tip_set.insert(snap.virtual_tip);
+        for (const auto& th : tip_set) {
+            if (recent_map.count(th)) continue;
+            if (auto it = all_blocks.find(th); it != all_blocks.end()) recent_map.emplace(th, it->second);
+        }
+
+        snap.recent_blocks.reserve(recent_map.size());
+        for (const auto& [bh, blk] : recent_map) {
+            SnapshotBlockEntry entry;
+            entry.hash = bh;
+            entry.block = blk;
+            entry.ghostdag = ghostdag_or_linear(bh, blk);
+            entry.cumulative_work = work_for_block(bh, blk, entry.ghostdag);
+            if (auto uit = undos.find(bh); uit != undos.end()) {
+                entry.undo = uit->second;
+            } else if (auto raw_u = store.get_undo(bh)) {
+                try {
+                    entry.undo = BlockUndo::from_bytes(*raw_u);
+                } catch (...) {
+                }
+            }
+            snap.recent_blocks.push_back(std::move(entry));
+        }
+
+        for (const auto& th : tip_set) {
+            auto rbit = recent_map.find(th);
+            if (rbit == recent_map.end()) continue;
+            SnapshotTipEntry te;
+            te.hash = th;
+            te.ghostdag = ghostdag_or_linear(th, rbit->second);
+            te.cumulative_work = work_for_block(th, rbit->second, te.ghostdag);
+            if (th == tip_hash) {
+                te.state = state;
+            } else if (auto sit = dag_states.find(th); sit != dag_states.end()) {
+                te.state = sit->second;
+            } else {
+                continue;
+            }
+            FeeCursor fc = fee_cursor_of(th);
+            te.fee_floor = fc.floor;
+            te.fee_window = fc.window;
+            snap.tips.push_back(std::move(te));
+        }
+
+        std::set<Hash> tx_set = included;
+        for (const auto& h : snapshot_past_txs) tx_set.insert(h);
+        if (auto pit = past_tx_index.find(snap.virtual_tip); pit != past_tx_index.end() && pit->second) {
+            tx_set.insert(pit->second->begin(), pit->second->end());
+        }
+        snap.past_tx_hashes.assign(tx_set.begin(), tx_set.end());
+        return snap;
+    }
+
+    void write_auto_snapshot_v2() {
+        if (blocks.empty() || cfg.snapshot_interval == 0 || cfg.data_dir.empty()) return;
+        const Block& t = tip();
+        if (t.height == 0 || t.height % cfg.snapshot_interval != 0) return;
+        const std::string dir = cfg.data_dir + "/snapshots";
+        const std::string path = snapshot_file_path(dir, t.height);
+        if (std::filesystem::exists(path)) return;
+        auto snap = build_snapshot_v2();
+        auto bytes = snap.to_bytes();
+        write_snapshot_file_atomic(path, bytes);
+        prune_snapshot_files(dir, kSnapshotsKept);
+        log_line("info", "wrote v2 snapshot at height " + std::to_string(snap.height) +
+                             " bytes=" + std::to_string(bytes.size()) +
+                             " sha256=" + hex_encode(ChainSnapshotV2::file_sha256(bytes)));
+        if (on_auto_snapshot_written) on_auto_snapshot_written();
+    }
+
     void write_snapshot(bool force) {
         if (blocks.empty()) return;
         const Block& t = tip();
+        if (!replaying_local && cfg.snapshot_interval > 0 && t.height > 0 && t.height % cfg.snapshot_interval == 0) {
+            try {
+                write_auto_snapshot_v2();
+            } catch (const std::exception& e) {
+                log_line("warn", std::string("failed to write automatic v2 snapshot: ") + e.what());
+            }
+        }
         if (!force && t.height != 0 && t.height % kStateSnapshotInterval != 0) return;
         ChainSnapshot snap;
         snap.height = t.height;
@@ -1353,7 +1621,8 @@ public:
                     all_blocks.note(hash, side.height);
                     all_blocks[hash] = std::move(side);
                 }
-                for (uint64_t i = 1; i <= store_tip; ++i) {
+                const uint64_t restore_start = snapshot_imported ? std::max<uint64_t>(1, snapshot_base_height) : 1;
+                for (uint64_t i = restore_start; i <= store_tip; ++i) {
                     auto lit = loaded.find(i);
                     if (lit == loaded.end()) throw Error("missing block in the database");
                     Hash bh = lit->second.hash();
@@ -1403,6 +1672,37 @@ public:
                     for (const auto& t : snap.dag_tips)
                         if (all_blocks.count(t)) dag_tips.insert(t);
                     if (dag_tips.empty() && virtual_tip != Hash{}) dag_tips.insert(virtual_tip);
+                }
+                for (const auto& [bh, gd] : ghostdag) {
+                    if (auto bit = all_blocks.find(bh); bit != all_blocks.end()) {
+                        work[bh] = add_work(gd.blue_work, block_work(bit->second.bits));
+                    }
+                }
+                if (snapshot_imported && loaded_snapshot_meta) {
+                    const auto& meta = *loaded_snapshot_meta;
+                    FeeCursor tip_fc;
+                    tip_fc.floor = meta.fee_floor;
+                    tip_fc.window = meta.fee_window;
+                    fee_cursors[meta.snapshot_hash] = tip_fc;
+                    if (virtual_tip != Hash{} && !fee_cursors.count(virtual_tip)) fee_cursors[virtual_tip] = tip_fc;
+                    for (const auto& tf : meta.tip_fees) {
+                        FeeCursor fc;
+                        fc.floor = tf.fee_floor;
+                        fc.window = tf.fee_window;
+                        fee_cursors[tf.hash] = std::move(fc);
+                    }
+                    auto base_txs = std::make_shared<std::set<Hash>>(snapshot_past_txs.begin(), snapshot_past_txs.end());
+                    for (const auto& h : snapshot_past_txs) included.insert(h);
+                    auto base_past = std::make_shared<std::set<Hash>>();
+                    for (const auto& [bh, _] : all_blocks.ram()) base_past->insert(bh);
+                    if (virtual_tip != Hash{}) {
+                        past_tx_index[virtual_tip] = base_txs;
+                        past_index[virtual_tip] = base_past;
+                    }
+                    for (const auto& t : dag_tips) {
+                        if (!past_tx_index.count(t)) past_tx_index[t] = std::make_shared<std::set<Hash>>(*base_txs);
+                        if (!past_index.count(t)) past_index[t] = std::make_shared<std::set<Hash>>(*base_past);
+                    }
                 }
                 restored_snapshot_height = snap.height;
                 log_line("info", "loaded state snapshot at height " + std::to_string(snap.height));
@@ -1509,6 +1809,19 @@ public:
             note_block_indexes(virtual_tip, ghostdag[virtual_tip]);
             fee_cursor_of(virtual_tip);
         }
+        if (snapshot_imported && !snapshot_past_txs.empty()) {
+            for (const auto& h : snapshot_past_txs) included.insert(h);
+            if (virtual_tip != Hash{}) {
+                auto& s = past_tx_index[virtual_tip];
+                if (!s) s = std::make_shared<std::set<Hash>>();
+                s->insert(snapshot_past_txs.begin(), snapshot_past_txs.end());
+            }
+            for (const auto& t : dag_tips) {
+                auto& s = past_tx_index[t];
+                if (!s) s = std::make_shared<std::set<Hash>>();
+                s->insert(snapshot_past_txs.begin(), snapshot_past_txs.end());
+            }
+        }
         log_line("info", "bootstrap: snapshot indexed dag blocks=" + std::to_string(indexed) +
                              " without re-execution at height " + std::to_string(snap_height));
     }
@@ -1536,14 +1849,20 @@ public:
         blocks[height] = std::move(block);
     }
 
+    std::optional<Hash> node_checkpoint_hash(uint64_t height) const {
+        if (!cfg.testing_checkpoints.empty()) {
+            auto it = cfg.testing_checkpoints.find(height);
+            if (it != cfg.testing_checkpoints.end()) return it->second;
+        }
+        return checkpoint_hash(cfg.network, height);
+    }
+
     bool dag_active(uint64_t height) const {
         return cfg.consensus.dag_activation_height != kDagNever && height >= cfg.consensus.dag_activation_height;
     }
 
     bool security_v2_active(uint64_t height) const {
-        uint64_t h = cfg.consensus.security_v2_activation_height;
-        if (cfg.network == NetworkKind::Regtest && h == 35000) h = 1;
-        return height >= h;
+        return security_v2_enforced(cfg.network, height, cfg.consensus.security_v2_activation_height);
     }
 
     bool stark_pi_mldsa_ctx_active(uint64_t height) const {
@@ -1568,9 +1887,6 @@ public:
             auto it = ghostdag.find(h);
             if (it == ghostdag.end()) return std::nullopt;
             return it->second;
-        };
-        view.inclusive_past = [this](const Hash& h) -> std::shared_ptr<const std::set<Hash>> {
-            return inclusive_past_of(h);
         };
         return view;
     }
@@ -1687,14 +2003,26 @@ public:
             auto it = ghostdag.find(t);
             Hash w = it == ghostdag.end() ? Hash{} : it->second.blue_work;
             // Tip work includes the tip's own work so a child always beats its parent.
+            if (checkpoint_rejected.count(t)) continue;
             auto bit = all_blocks.find(t);
-            if (bit != all_blocks.end()) w = add_work(w, block_work(bit->second.bits));
+            if (bit != all_blocks.end()) {
+                if (auto expect = node_checkpoint_hash(bit->second.height)) {
+                    if (t != *expect) continue;
+                }
+                w = add_work(w, block_work(bit->second.bits));
+            }
             if (!have || w > best_work || (w == best_work && t < best)) {
                 best = t;
                 best_work = w;
                 have = true;
             }
         }
+        // Every DAG tip can be checkpoint-ineligible, for example when a block that
+        // merges the checkpoint picks the checkpoint's sibling as its selected parent
+        // because that sibling has the lower hash. Returning an empty hash here made
+        // install_selected_chain() clear the selected chain. Keep the current virtual
+        // tip instead, which already satisfies the checkpoints.
+        if (!have) return virtual_tip;
         return best;
     }
 
@@ -1783,9 +2111,10 @@ public:
                                 blue);
     }
 
-    // Shared helper used by execute_dag_block, accept_dag_block wave preview, produce, and
-    // getBlockTemplate so merged-block fees and coinbase accounting can never diverge.
-    void apply_mergeset_state(State& st, std::set<Hash>& seen, const GhostdagData& gd, uint64_t block_height) const {
+    // Shared helper used by execute_dag_block, produce, and getBlockTemplate so
+    // merged-block fees and coinbase accounting can never diverge.
+    void apply_mergeset_state_ro(State& st, const std::set<Hash>* base_seen, std::set<Hash>& extra_seen,
+                                 const GhostdagData& gd, uint64_t block_height) const {
         const bool pq_active = block_height >= cfg.consensus.pq_activation_height;
         const bool defi_active = block_height >= cfg.consensus.defi_activation_height;
         const bool stark_active = block_height >= cfg.consensus.stark_activation_height;
@@ -1799,7 +2128,7 @@ public:
             for (const auto& tx : mb.txs) {
                 if (all_mb_fees <= UINT64_MAX - tx.fee) all_mb_fees += tx.fee;
                 Hash th = tx.hash();
-                if (!seen.insert(th).second) continue;
+                if ((base_seen && base_seen->count(th)) || !extra_seen.insert(th).second) continue;
                 const uint64_t need_fee = min_fee_for(mb.height, mb.parent);
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, mb.height,
                                  stark_active, stark_pi_mldsa_ctx_active(mb.height)))
@@ -1828,26 +2157,40 @@ public:
         for (const auto& r : gd.mergeset_reds) apply_merged(r, false);
     }
 
-    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs) const {
+    void apply_mergeset_state(State& st, std::set<Hash>& seen, const GhostdagData& gd, uint64_t block_height) const {
+        apply_mergeset_state_ro(st, nullptr, seen, gd, block_height);
+    }
+
+    State execute_dag_block(const Block& block, const GhostdagData& gd, bool strict_own_txs,
+                            uint32_t* out_waves = nullptr) const {
         const State& parent_state = ensure_dag_state(gd.selected_parent);
         State st = parent_state;
-        auto seen = past_tx_hashes(gd.selected_parent);
         const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
         const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
         const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
-        apply_mergeset_state(st, seen, gd, block.height);
+        const bool has_mergeset = gd.mergeset_blues.size() > 1 || !gd.mergeset_reds.empty();
+
+        std::shared_ptr<std::set<Hash>> base_seen;
+        std::set<Hash> extra_seen;
+        if (has_mergeset || (!strict_own_txs && !block.txs.empty())) {
+            base_seen = inclusive_past_txs_of(gd.selected_parent);
+        }
+        if (has_mergeset) {
+            apply_mergeset_state_ro(st, base_seen.get(), extra_seen, gd, block.height);
+        }
 
         const uint64_t need_fee = min_fee_for(block.height, gd.selected_parent);
         uint64_t fees = 0;
         if (strict_own_txs) {
             auto exec = execute(st, block.txs, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
                                 stark_active, stark_pi_mldsa_ctx_active(block.height));
+            if (out_waves) *out_waves = exec.waves;
             st = std::move(exec.state);
             for (const auto& tx : block.txs) fees += tx.fee;
         } else {
             for (const auto& tx : block.txs) {
                 Hash th = tx.hash();
-                if (!seen.insert(th).second) continue;
+                if ((base_seen && base_seen->count(th)) || !extra_seen.insert(th).second) continue;
                 if (try_apply_tx(st, tx, cfg.chain_id, need_fee, parsed.federation, pq_active, defi_active, block.height,
                                  stark_active, stark_pi_mldsa_ctx_active(block.height)))
                     fees += tx.fee;
@@ -1906,6 +2249,40 @@ public:
     // add only the new selected-chain blocks (and their mergesets) instead of re-copying every block and
     // State snapshot of the whole chain (O(chain length) allocations per mined block). Returns false when the
     // preconditions do not hold so the caller can fall back to install_selected_chain().
+    bool extend_selected_chain_suffix(const Hash& expected_tip, const std::vector<Hash>& suffix) {
+        if (blocks.empty() || suffix.empty() || tip().hash() != expected_tip) return false;
+        for (const auto& h : suffix) {
+            if (!all_blocks.count(h) || !ghostdag.count(h)) return false;
+        }
+        try {
+            ensure_dag_state(suffix.back());
+        } catch (...) {
+            return false;
+        }
+        auto tip_state = dag_states.find(suffix.back());
+        if (tip_state == dag_states.end()) return false;
+        for (const auto& h : suffix) {
+            const Block& b = all_blocks.at(h);
+            const GhostdagData& gd = ghostdag.at(h);
+            by_hash[h] = b.height;
+            blocks[b.height] = b;
+            if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+            for (const auto& tx : b.txs) included.insert(tx.hash());
+            auto add_merged = [&](const Hash& mh) {
+                auto it = all_blocks.find(mh);
+                if (it == all_blocks.end()) return;
+                by_hash[mh] = it->second.height;
+                for (const auto& tx : it->second.txs) included.insert(tx.hash());
+            };
+            for (const auto& mh : gd.mergeset_blues)
+                if (mh != gd.selected_parent) add_merged(mh);
+            for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+        }
+        state = tip_state->second;
+        virtual_tip = suffix.back();
+        return true;
+    }
+
     bool extend_selected_chain(const std::vector<Hash>& new_path, size_t from) {
         if (blocks.empty() || from == 0 || from > new_path.size() || tip().hash() != new_path[from - 1]) return false;
         for (size_t k = from; k < new_path.size(); ++k) {
@@ -1942,12 +2319,17 @@ public:
     }
 
     void install_selected_chain(const Hash& tip_hash) {
+        // Never clear the selected chain for an empty tip hash.
+        if (tip_hash == Hash{}) return;
         std::vector<Block> path;
         Hash cursor = tip_hash;
         std::set<Hash> seen;
         while (cursor != Hash{} && seen.insert(cursor).second) {
             auto it = all_blocks.find(cursor);
-            if (it == all_blocks.end()) throw Error("selected chain is missing a block");
+            if (it == all_blocks.end()) {
+                if (snapshot_imported && !path.empty() && path.back().height == snapshot_base_height) break;
+                throw Error("selected chain is missing a block");
+            }
             path.push_back(it->second);
             auto gd = ghostdag.find(cursor);
             if (gd == ghostdag.end() || gd->second.selected_parent == Hash{}) break;
@@ -1958,6 +2340,13 @@ public:
         by_hash.clear();
         included.clear();
         snapshots.clear();
+        if (snapshot_imported) {
+            if (auto git = all_blocks.find(genesis_hash); git != all_blocks.end()) {
+                blocks[0] = git->second;
+                by_hash[genesis_hash] = 0;
+            }
+            for (const auto& h : snapshot_past_txs) included.insert(h);
+        }
         const uint64_t horizon = path.empty() ? 0 : path.back().height;
         const uint64_t keep_from = horizon > kLiveStateWindow ? horizon - kLiveStateWindow : 0;
         for (const auto& b : path) {
@@ -2053,6 +2442,32 @@ public:
     }
 
     Hash ancestor_hash(Hash start, uint64_t height) const {
+        // Fast RAM walk via ghostdag + known_height avoids reading up to 2,112
+        // pruned block bodies from LevelDB on every RandomX block.
+        if (auto sh = all_blocks.known_height(start)) {
+            Hash cur = start;
+            uint64_t cur_h = *sh;
+            bool ram_ok = true;
+            while (cur_h > height) {
+                auto gd = ghostdag.find(cur);
+                if (gd == ghostdag.end() || gd->second.selected_parent == Hash{}) {
+                    ram_ok = false;
+                    break;
+                }
+                Hash next = gd->second.selected_parent;
+                auto nh = all_blocks.known_height(next);
+                if (!nh || *nh >= cur_h) {
+                    ram_ok = false;
+                    break;
+                }
+                cur = next;
+                cur_h = *nh;
+            }
+            if (ram_ok) {
+                if (cur_h != height) throw Error("chain does not contain height");
+                return cur;
+            }
+        }
         auto it = all_blocks.find(start);
         if (it == all_blocks.end()) throw Error("missing block while walking ancestors");
         const Block* cursor = &it->second;
@@ -2072,6 +2487,10 @@ public:
         const uint64_t seed_h = randomx_seed_height(height, cfg.consensus.randomx_activation_height);
         if (seed_h == 0 && height < cfg.consensus.randomx_activation_height) return Hash{};
         if (parent == Hash{}) return genesis_hash;
+        if (snapshot_imported && snapshot_has_rx_seed && seed_h == snapshot_rx_seed_height &&
+            seed_h < snapshot_base_height) {
+            return snapshot_rx_seed_hash;
+        }
         return ancestor_hash(parent, seed_h);
     }
 
@@ -2361,7 +2780,8 @@ public:
             for (const auto& p : block.parent_hashes) {
                 if (p == Hash{}) throw Error("DAG block contains zero parent hash");
             }
-            if (block.parent_hashes != normalize_parents(block.parent_hashes))
+            if (canonical_dag_parents_enforced(cfg.network, block.height, true) &&
+                block.parent_hashes != normalize_parents(block.parent_hashes))
                 throw Error("DAG block parent_hashes must be canonically sorted and deduplicated");
         }
         if (block.chain_id != cfg.chain_id) throw Error("block chain id mismatch");
@@ -2376,8 +2796,10 @@ public:
         if (spit == all_blocks.end()) throw Error("block parent is not known");
         if (block.height != spit->second.height + 1)
             throw Error("block height does not follow tip");
-        if (auto expect = checkpoint_hash(cfg.network, block.height)) {
-            if (hash != *expect) throw Error("block does not match the checkpoint");
+        if (!dag_active(block.height)) {
+            if (auto expect = checkpoint_hash(cfg.network, block.height)) {
+                if (hash != *expect) throw Error("block does not match the checkpoint");
+            }
         }
         if (block.height >= cfg.consensus.fork1_height) {
             uint64_t ts = block.timestamp_ms;
@@ -2416,24 +2838,9 @@ public:
         std::vector<Hash> prev_tips(dag_tips.begin(), dag_tips.end());
         uint64_t prev_fee = min_fee_for(block.height, gd.selected_parent);
         uint64_t prev_weight = block_weight(all_blocks.at(gd.selected_parent));
-        State next = execute_dag_block(block, gd, true);
-        // Wave count is recomputed from the selected-parent state plus this block's own txs.
-        auto sched_state = ensure_dag_state(gd.selected_parent);
-        const bool pq_active = block.height >= cfg.consensus.pq_activation_height;
-        const bool defi_active = block.height >= cfg.consensus.defi_activation_height;
-        const bool stark_active = block.height >= cfg.consensus.stark_activation_height;
-        // Mergeset execution can change the state the waves run on; recompute waves on the
-        // exact post-mergeset state using the shared mergeset helper.
-        {
-            State pre = ensure_dag_state(gd.selected_parent);
-            auto seen = past_tx_hashes(gd.selected_parent);
-            apply_mergeset_state(pre, seen, gd, block.height);
-            sched_state = std::move(pre);
-        }
-        auto exec = execute(sched_state, block.txs, cfg.chain_id, min_fee_for(block.height, gd.selected_parent),
-                            parsed.federation, pq_active, defi_active, block.height, stark_active,
-                            stark_pi_mldsa_ctx_active(block.height));
-        if (exec.waves != block.waves) throw Error("wave count mismatch");
+        uint32_t computed_waves = 0;
+        State next = execute_dag_block(block, gd, true, &computed_waves);
+        if (computed_waves != block.waves) throw Error("wave count mismatch");
         if (next.root() != block.state_root) throw Error("state root mismatch");
 
         all_blocks.note(hash, block.height);
@@ -2446,6 +2853,13 @@ public:
         if (wit != ghostdag.end()) parent_work = wit->second.blue_work;
         work[hash] = add_work(gd.blue_work, block_work(block.bits));
         (void)parent_work;
+        {
+            bool cp_bad = checkpoint_rejected.count(gd.selected_parent) != 0;
+            if (!cp_bad) {
+                if (auto expect = node_checkpoint_hash(block.height); expect && hash != *expect) cp_bad = true;
+            }
+            if (cp_bad) checkpoint_rejected.insert(hash);
+        }
         note_tip(hash, parents);
         note_block_indexes(hash, gd);
         if (persist_accept) persist_dag_meta(hash);
@@ -2500,38 +2914,114 @@ public:
             install_selected_chain(new_virtual);
             return;
         }
-        auto old_path = selected_chain(old_virtual);
-        auto new_path = selected_chain(new_virtual);
-        size_t i = 0;
-        while (i < old_path.size() && i < new_path.size() && old_path[i] == new_path[i]) ++i;
-        if (i == 0) {
+        auto height_of = [&](const Hash& h) -> std::optional<uint64_t> {
+            if (auto kh = all_blocks.known_height(h)) return *kh;
+            if (auto it = all_blocks.find(h); it != all_blocks.end()) return it->second.height;
+            return std::nullopt;
+        };
+        auto parent_of = [&](const Hash& h) -> Hash {
+            auto gd = ghostdag.find(h);
+            return gd == ghostdag.end() ? Hash{} : gd->second.selected_parent;
+        };
+
+        auto old_h_opt = height_of(old_virtual);
+        auto new_h_opt = height_of(new_virtual);
+        if (!old_h_opt || !new_h_opt) {
             install_selected_chain(new_virtual);
             return;
         }
-        if (i == old_path.size()) {
+
+        // Height-aligned LCA walk along selected_parent: O(1) for extensions,
+        // O(reorg depth) for bounded reorgs, instead of walking to genesis twice.
+        Hash old_cur = old_virtual;
+        Hash new_cur = new_virtual;
+        uint64_t old_h = *old_h_opt;
+        uint64_t new_h = *new_h_opt;
+        std::vector<Hash> old_suffix;  // tip -> LCA (exclusive of LCA)
+        std::vector<Hash> new_suffix;  // tip -> LCA (exclusive of LCA)
+
+        while (new_h > old_h && new_cur != Hash{} && new_cur != old_virtual) {
+            new_suffix.push_back(new_cur);
+            Hash next = parent_of(new_cur);
+            auto nh = next == Hash{} ? std::nullopt : height_of(next);
+            if (!nh || *nh >= new_h) break;
+            new_cur = next;
+            new_h = *nh;
+        }
+        auto suffix_violates_checkpoint = [&](const std::vector<Hash>& suffix) {
+            for (const auto& h : suffix) {
+                auto h_opt = height_of(h);
+                if (!h_opt) continue;
+                if (auto expect = node_checkpoint_hash(*h_opt)) {
+                    if (h != *expect) return true;
+                }
+            }
+            return false;
+        };
+
+        if (new_cur == old_virtual) {
             // Simple extension of the current selected chain: no disconnect.
-            if (!extend_selected_chain(new_path, i)) install_selected_chain(new_virtual);
+            std::reverse(new_suffix.begin(), new_suffix.end());
+            if (suffix_violates_checkpoint(new_suffix)) {
+                log_line("warn", "refusing selected-chain extension that misses a checkpoint");
+                return;
+            }
+            if (!extend_selected_chain_suffix(old_virtual, new_suffix)) install_selected_chain(new_virtual);
             return;
         }
-        const size_t disconnect_depth = old_path.size() - i;
-        if (disconnect_depth > kMaxReorgDepth) {
-            // The competing block is already stored in the DAG. Keep the current
-            // selected chain instead of throwing after the insert, which left
-            // virtual-tip selection and the installed chain disagreeing.
-            log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+        const uint64_t hi_cp = highest_checkpoint(cfg.network);
+        const bool allow_deep_ibd_reorg = syncing_with_peers() && hi_cp > 0 && *old_h_opt < hi_cp;
+        while (old_h > new_h && old_cur != Hash{} && old_cur != new_cur) {
+            old_suffix.push_back(old_cur);
+            if (!allow_deep_ibd_reorg && old_suffix.size() > kMaxReorgDepth) {
+                log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+                return;
+            }
+            Hash next = parent_of(old_cur);
+            auto nh = next == Hash{} ? std::nullopt : height_of(next);
+            if (!nh || *nh >= old_h) break;
+            old_cur = next;
+            old_h = *nh;
+        }
+        while (old_cur != new_cur && old_cur != Hash{} && new_cur != Hash{}) {
+            old_suffix.push_back(old_cur);
+            new_suffix.push_back(new_cur);
+            if (!allow_deep_ibd_reorg && old_suffix.size() > kMaxReorgDepth) {
+                log_line("warn", "refusing DAG reorg deeper than " + std::to_string(kMaxReorgDepth) + " selected blocks");
+                return;
+            }
+            old_cur = parent_of(old_cur);
+            new_cur = parent_of(new_cur);
+        }
+        if (old_cur == Hash{} || old_cur != new_cur) {
+            install_selected_chain(new_virtual);
+            return;
+        }
+
+        const Hash lca = old_cur;
+        std::reverse(new_suffix.begin(), new_suffix.end());
+        for (const auto& h : old_suffix) {
+            auto h_opt = height_of(h);
+            if (h_opt && node_checkpoint_hash(*h_opt)) {
+                log_line("warn", "refusing DAG reorg across a checkpoint");
+                return;
+            }
+        }
+        if (suffix_violates_checkpoint(new_suffix)) {
+            log_line("warn", "refusing DAG reorg to a selected chain that misses a checkpoint");
             return;
         }
         uint64_t common_height = 0;
-        if (auto cit = all_blocks.find(old_path[i - 1]); cit != all_blocks.end()) common_height = cit->second.height;
+        if (auto cit = all_blocks.find(lca); cit != all_blocks.end()) common_height = cit->second.height;
         std::vector<Transaction> disconnected;
-        for (size_t k = i; k < old_path.size(); ++k) {
-            if (auto bit = all_blocks.find(old_path[k]); bit != all_blocks.end()) {
+        for (auto it = old_suffix.rbegin(); it != old_suffix.rend(); ++it) {
+            if (auto bit = all_blocks.find(*it); bit != all_blocks.end()) {
                 for (const auto& tx : bit->second.txs) disconnected.push_back(tx);
             }
         }
         bool can_undo = true;
-        for (size_t k = old_path.size(); k > i; --k) {
-            if (!load_undo(old_path[k - 1])) {
+        for (const auto& h : old_suffix) {
+            if (!load_undo(h)) {
                 can_undo = false;
                 break;
             }
@@ -2544,14 +3034,52 @@ public:
             return;
         }
         try {
-            for (size_t k = old_path.size(); k > i; --k) {
-                auto undo = load_undo(old_path[k - 1]);
+            for (const auto& h : old_suffix) {
+                auto undo = load_undo(h);
                 apply_undo(state, *undo);
             }
-            for (size_t k = i; k < new_path.size(); ++k) {
-                state = ensure_dag_state(new_path[k]);
+            for (const auto& h : new_suffix) {
+                state = ensure_dag_state(h);
             }
-            install_selected_chain(new_virtual);
+            // Update the installed selected-chain window in place (O(reorg depth))
+            // instead of walking back to genesis with install_selected_chain.
+            for (uint64_t h = *old_h_opt; h > common_height; --h) blocks.erase(h);
+            for (auto it = snapshots.upper_bound(common_height); it != snapshots.end();) it = snapshots.erase(it);
+            auto new_past_txs = inclusive_past_txs_of(new_virtual);
+            auto drop_disconnected_txs = [&](const Hash& bh) {
+                auto bit = all_blocks.find(bh);
+                if (bit == all_blocks.end()) return;
+                for (const auto& tx : bit->second.txs) {
+                    Hash th = tx.hash();
+                    if (!new_past_txs->count(th)) included.erase(th);
+                }
+            };
+            for (const auto& h : old_suffix) {
+                drop_disconnected_txs(h);
+                if (auto gdit = ghostdag.find(h); gdit != ghostdag.end()) {
+                    for (const auto& mh : gdit->second.mergeset_blues)
+                        if (mh != gdit->second.selected_parent) drop_disconnected_txs(mh);
+                    for (const auto& mh : gdit->second.mergeset_reds) drop_disconnected_txs(mh);
+                }
+            }
+            for (const auto& h : new_suffix) {
+                const Block& b = all_blocks.at(h);
+                const GhostdagData& gd = ghostdag.at(h);
+                by_hash[h] = b.height;
+                blocks[b.height] = b;
+                if (auto sit = dag_states.find(h); sit != dag_states.end()) snapshots[b.height] = sit->second;
+                for (const auto& tx : b.txs) included.insert(tx.hash());
+                auto add_merged = [&](const Hash& mh) {
+                    auto it = all_blocks.find(mh);
+                    if (it == all_blocks.end()) return;
+                    by_hash[mh] = it->second.height;
+                    for (const auto& tx : it->second.txs) included.insert(tx.hash());
+                };
+                for (const auto& mh : gd.mergeset_blues)
+                    if (mh != gd.selected_parent) add_merged(mh);
+                for (const auto& mh : gd.mergeset_reds) add_merged(mh);
+            }
+            virtual_tip = new_virtual;
             if (state.root() != tip().state_root) throw Error("undo DAG reorg state root mismatch");
             ++undo_reorgs_count;
             resurrect(disconnected, common_height);
@@ -3563,8 +4091,141 @@ public:
         return {res, bhash};
     }
 
+    struct SyncProgress {
+        std::string phase = "synced";
+        uint64_t height = 0;
+        std::optional<uint64_t> peer_height;
+        std::optional<double> progress_pct;
+        double blocks_per_sec = 0.0;
+        std::optional<int64_t> eta_seconds;
+        bool syncing = false;
+        bool stalled = false;
+        int64_t stalled_seconds = 0;
+    };
+
+    mutable std::deque<std::pair<int64_t, uint64_t>> sync_samples;
+    mutable uint64_t sync_last_height = 0;
+    mutable int64_t sync_last_advance_ms = 0;
+    mutable std::optional<uint64_t> sync_last_peer_height;
+    int64_t sync_last_log_ms = 0;
+    int64_t sync_last_stall_log_ms = 0;
+
+    static int64_t steady_now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    static std::string format_eta(int64_t secs) {
+        if (secs < 0) secs = 0;
+        int64_t d = secs / 86400;
+        int64_t h = (secs % 86400) / 3600;
+        int64_t m = (secs % 3600) / 60;
+        int64_t s = secs % 60;
+        std::ostringstream os;
+        if (d > 0) os << d << "d" << h << "h";
+        else if (h > 0) os << h << "h" << std::setw(2) << std::setfill('0') << m << "m";
+        else if (m > 0) os << m << "m" << std::setw(2) << std::setfill('0') << s << "s";
+        else os << s << "s";
+        return os.str();
+    }
+
+    SyncProgress sync_progress() {
+        SyncProgress sp;
+        const int64_t now_mono = steady_now_ms();
+        sp.height = blocks.empty() ? 0 : tip().height;
+        sp.peer_height = ready_peer_height_estimate();
+        // A node that rejects historical blocks drops its peers, so the peer height
+        // disappears exactly when the node is stuck. Keep the last height peers
+        // reported so status still shows that the node is behind.
+        if (sp.peer_height) sync_last_peer_height = sp.peer_height;
+        else if (sync_last_peer_height) sp.peer_height = sync_last_peer_height;
+        sp.syncing = syncing_with_peers();
+        // mining_sync_should_pause() stops reporting catch-up once peer progress has been
+        // idle for mining_sync_stall_ms, which is right for mining but wrong for status:
+        // a node stuck far below its peers would be reported as synced. Status treats any
+        // node more than kMiningSyncTolerance blocks behind its ready peers as syncing.
+        const bool behind_peers = sp.peer_height && sp.height + kMiningSyncTolerance < *sp.peer_height;
+        if (behind_peers) sp.syncing = true;
+
+        if (sync_last_advance_ms == 0 || sp.height > sync_last_height) {
+            sync_last_height = sp.height;
+            sync_last_advance_ms = now_mono;
+        }
+        if (sync_samples.empty() || now_mono - sync_samples.back().first >= 500 || sp.height != sync_samples.back().second) {
+            sync_samples.emplace_back(now_mono, sp.height);
+        }
+        while (sync_samples.size() > 2 && now_mono - sync_samples.front().first > 30000) {
+            sync_samples.pop_front();
+        }
+        if (sync_samples.size() >= 2) {
+            int64_t dt_ms = sync_samples.back().first - sync_samples.front().first;
+            uint64_t dh = sync_samples.back().second > sync_samples.front().second
+                              ? sync_samples.back().second - sync_samples.front().second
+                              : 0;
+            if (dt_ms >= 1000 && now_mono - sync_last_advance_ms < 15000) {
+                sp.blocks_per_sec = static_cast<double>(dh) * 1000.0 / static_cast<double>(dt_ms);
+            }
+        }
+        if (!sp.syncing) {
+            sp.phase = "synced";
+        } else if (sp.height < cfg.consensus.randomx_activation_height) {
+            sp.phase = "pre-randomx";
+        } else {
+            sp.phase = "randomx";
+        }
+        if (sp.peer_height && *sp.peer_height > 0) {
+            double pct = 100.0 * static_cast<double>(sp.height) / static_cast<double>(*sp.peer_height);
+            sp.progress_pct = std::min(100.0, std::max(0.0, pct));
+            if (sp.syncing && *sp.peer_height > sp.height && sp.blocks_per_sec > 0.01) {
+                sp.eta_seconds = static_cast<int64_t>(
+                    static_cast<double>(*sp.peer_height - sp.height) / sp.blocks_per_sec);
+            }
+        }
+        if (sp.syncing && sync_last_advance_ms > 0) {
+            int64_t idle_ms = now_mono - sync_last_advance_ms;
+            if (idle_ms >= 30000) {
+                sp.stalled = true;
+                sp.stalled_seconds = idle_ms / 1000;
+            }
+        }
+        return sp;
+    }
+
+    void maybe_log_sync_progress() {
+        auto sp = sync_progress();
+        if (!sp.syncing) return;
+        const int64_t now_mono = steady_now_ms();
+        if (sync_last_log_ms == 0 || now_mono - sync_last_log_ms >= 15000) {
+            sync_last_log_ms = now_mono;
+            std::ostringstream os;
+            os << "sync: phase=" << sp.phase << " height=" << sp.height << "/";
+            if (sp.peer_height) os << *sp.peer_height;
+            else os << "?";
+            if (sp.progress_pct) os << " (" << std::fixed << std::setprecision(1) << *sp.progress_pct << "%)";
+            os << " rate=" << std::fixed << std::setprecision(2) << sp.blocks_per_sec << " blk/s";
+            if (sp.eta_seconds) os << " eta=" << format_eta(*sp.eta_seconds);
+            else os << " eta=?";
+            log_line("info", os.str());
+        }
+        if (sp.stalled && (sync_last_stall_log_ms == 0 || now_mono - sync_last_stall_log_ms >= 30000)) {
+            sync_last_stall_log_ms = now_mono;
+            std::ostringstream os;
+            os << "sync: stalled at height=" << sp.height << "/";
+            if (sp.peer_height) os << *sp.peer_height;
+            else os << "?";
+            os << " for " << sp.stalled_seconds << "s";
+            log_line("warn", os.str());
+        }
+    }
+
     void maybe_seal(uint64_t now) {
         if (!cfg.is_leader()) return;
+        // On mainnet without Bitcoin anchoring, sealing local mock-prover DA batches
+        // is unused and during IBD triggers repeated snapshot-replay errors once old
+        // snapshots are pruned. Also pause sealing while catching up with peers.
+        if (cfg.network == NetworkKind::Mainnet && (!cfg.bitcoin || !cfg.bitcoin->enable)) return;
+        if (syncing_with_peers()) return;
         uint64_t first = batches.empty() ? 1 : batches.back().header.last_height + 1;
         uint64_t tip_h = tip().height;
         if (tip_h < first) return;
@@ -4117,6 +4778,8 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.batch.max_blocks = getu("batch", "max_blocks", 30);
     cfg.batch.max_txs = getu("batch", "max_txs", 4096);
     cfg.batch.max_interval_ms = getu("batch", "max_interval_ms", 60000);
+    cfg.snapshot_interval = getu("snapshot", "interval", kSnapshotInterval);
+    cfg.snapshot_recent_window = getu("snapshot", "recent_window", kSnapshotRecentWindow);
     cfg.consensus.halving_interval = getu("consensus", "halving_interval", kHalvingInterval);
     cfg.consensus.initial_subsidy = getu("consensus", "initial_subsidy", kInitialSubsidy);
     cfg.consensus.max_supply = getu("consensus", "max_supply", kMaxSupplyBase);
@@ -4128,7 +4791,8 @@ NodeConfig NodeConfig::from_toml(const std::string& text) {
     cfg.consensus.randomx_activation_height = getu("consensus", "randomx_activation_height", default_rx);
     cfg.consensus.stark_activation_height = getu("consensus", "stark_activation_height", kStarkActivationHeight);
     cfg.consensus.dag_activation_height = getu("consensus", "dag_activation_height", kDagActivationHeight);
-    const uint64_t default_sec_v2 = cfg.network == NetworkKind::Regtest ? 1 : 35000;
+    const uint64_t default_sec_v2 =
+        cfg.network == NetworkKind::Regtest ? 1 : (cfg.network == NetworkKind::Mainnet ? kMainnetSecurityV2Height : 35000);
     cfg.consensus.security_v2_activation_height = getu("consensus", "security_v2_activation_height", default_sec_v2);
     cfg.consensus.stark_pi_mldsa_ctx_activation_height =
         getu("consensus", "stark_pi_mldsa_ctx_activation_height", kStarkPiMldsaCtxActivationHeight);
@@ -4239,6 +4903,10 @@ Block build_genesis(const NodeConfig& cfg, const Keypair& sequencer) {
 }
 
 struct Handle::Shared {
+    struct VerifiedPow {
+        Hash seed{};
+        uint32_t bits = 0;
+    };
     std::mutex mu;
     std::condition_variable cv;
     std::atomic<bool> stop{false};
@@ -4248,6 +4916,33 @@ struct Handle::Shared {
     std::unique_ptr<P2pNode> p2p;
     int listen_fd = -1;
     bool ignore_peer_txs = false;
+
+    std::mutex pow_cache_mu;
+    std::map<Hash, VerifiedPow> verified_pow;
+    std::deque<Hash> verified_pow_order;
+
+    void note_verified_pow(const Hash& hash, const Hash& seed, uint32_t bits) {
+        std::lock_guard lk(pow_cache_mu);
+        if (verified_pow.emplace(hash, VerifiedPow{seed, bits}).second) {
+            verified_pow_order.push_back(hash);
+            while (verified_pow_order.size() > 4096) {
+                verified_pow.erase(verified_pow_order.front());
+                verified_pow_order.pop_front();
+            }
+        }
+    }
+
+    bool take_verified_pow(const Hash& hash, const Hash& seed, uint32_t bits) {
+        std::lock_guard lk(pow_cache_mu);
+        auto it = verified_pow.find(hash);
+        if (it == verified_pow.end()) return false;
+        bool ok = (it->second.seed == seed && it->second.bits == bits);
+        verified_pow.erase(it);
+        return ok;
+    }
+    SnapshotCatalog snapshot_catalog;
+    std::mutex backfill_mu;
+    std::optional<std::pair<uint64_t, Hash>> backfill_inflight;
 };
 
 namespace {
@@ -5332,9 +6027,17 @@ nlohmann::json dispatch(const std::string& body, Handle::Shared& shared) {
             net["mempool"] = node.mempool.size();
             net["undo_reorgs_count"] = node.undo_reorgs_count;
             net["fallback_replay_reorgs_count"] = node.fallback_replay_reorgs_count;
-            if (auto peer_h = node.ready_peer_height_estimate()) net["peer_height"] = *peer_h;
+            auto sp = node.sync_progress();
+            if (sp.peer_height) net["peer_height"] = *sp.peer_height;
             else net["peer_height"] = nullptr;
-            net["syncing"] = node.syncing_with_peers();
+            net["syncing"] = sp.syncing;
+            net["sync_phase"] = sp.phase;
+            if (sp.progress_pct) net["sync_progress_pct"] = std::round(*sp.progress_pct * 100.0) / 100.0;
+            else net["sync_progress_pct"] = nullptr;
+            net["sync_blocks_per_sec"] = std::round(sp.blocks_per_sec * 100.0) / 100.0;
+            if (sp.eta_seconds) net["sync_eta_seconds"] = *sp.eta_seconds;
+            else net["sync_eta_seconds"] = nullptr;
+            net["sync_stalled"] = sp.stalled;
             result = net;
         } else if (method == "tachyoncoin_getP2pStats") {
             nlohmann::json net = {{"p2p", static_cast<bool>(shared.p2p)}, {"protocol_version", kP2pProtocolVersion}};
@@ -5710,6 +6413,7 @@ void slot_loop(std::shared_ptr<Handle::Shared> shared) {
                 shared->node->maybe_prune(now_ms());
                 shared->node->produce(now_ms(), &lock);
                 shared->node->maybe_seal(now_ms());
+                shared->node->maybe_log_sync_progress();
             } catch (const std::exception& e) {
                 log_line("error", e.what());
             }
@@ -6019,8 +6723,376 @@ uint64_t Handle::fallback_replay_reorgs_count() const {
     std::lock_guard lock(shared->mu);
     return shared->node->fallback_replay_reorgs_count;
 }
+Hash Handle::export_snapshot(const std::string& output_path) const {
+    std::lock_guard lock(shared->mu);
+    auto snap = shared->node->build_snapshot_v2();
+    auto bytes = snap.to_bytes();
+    write_snapshot_file_atomic(output_path, bytes);
+    return ChainSnapshotV2::file_sha256(bytes);
+}
+uint64_t Handle::earliest_available_height() const {
+    std::lock_guard lock(shared->mu);
+    return shared->node->earliest_available_height();
+}
+std::vector<PeerInfo> Handle::p2p_peers() const {
+    if (!shared || !shared->p2p) return {};
+    return shared->p2p->peers();
+}
+void Handle::refresh_snapshot_catalog() {
+    if (!shared) return;
+    shared->snapshot_catalog.refresh();
+    if (shared->p2p) shared->p2p->broadcast_snapshot_advertisement();
+}
+
+SnapshotExportResult export_snapshot(NodeConfig cfg, const std::string& output_path) {
+    if (cfg.data_dir.empty()) throw Error("export_snapshot requires data_dir");
+    if (output_path.empty()) throw Error("export_snapshot requires output_path");
+    cfg.consensus.mine = false;
+    cfg.p2p_enabled = false;
+    auto node = std::make_unique<detail::Node>(std::move(cfg));
+    auto snap = node->build_snapshot_v2();
+    auto bytes = snap.to_bytes();
+    write_snapshot_file_atomic(output_path, bytes);
+    SnapshotExportResult res;
+    res.height = snap.height;
+    res.block_hash = snap.block_hash;
+    res.state_root = snap.state_root;
+    res.file_sha256 = ChainSnapshotV2::file_sha256(bytes);
+    res.bytes = bytes.size();
+    return res;
+}
+
+SnapshotImportResult import_snapshot(NodeConfig cfg, const std::string& source) {
+    namespace fs = std::filesystem;
+    if (cfg.data_dir.empty()) throw Error("import_snapshot requires data_dir");
+    if (source.empty()) throw Error("import_snapshot requires a snapshot file path or URL");
+
+    fs::path dst(cfg.data_dir);
+    if (fs::exists(dst)) {
+        if (!fs::is_directory(dst)) {
+            throw Error("refusing to import snapshot: data_dir exists and is not a directory: " + cfg.data_dir);
+        }
+        if (!fs::is_empty(dst)) {
+            throw Error("refusing to import snapshot into non-empty data_dir: " + cfg.data_dir);
+        }
+    }
+
+    auto raw = fetch_snapshot_bytes(source);
+    const Hash file_hash = ChainSnapshotV2::file_sha256(raw);
+    ChainSnapshotV2 snap = ChainSnapshotV2::from_bytes(raw);
+    if (snap.network != cfg.network) {
+        throw Error("snapshot network does not match config network");
+    }
+
+    // Resolve and verify expected genesis block for this config.
+    Block expected_genesis;
+    if (cfg.network == NetworkKind::Mainnet && (!cfg.genesis_block_hex || cfg.genesis_block_hex->empty())) {
+        auto graw = mainnet_genesis_bytes();
+        if (!graw) throw Error("mainnet genesis block is not installed");
+        expected_genesis = Block::from_bytes(*graw);
+    } else if (cfg.genesis_block_hex && !cfg.genesis_block_hex->empty()) {
+        expected_genesis = Block::from_bytes(hex_decode(*cfg.genesis_block_hex));
+    } else if (!cfg.keys.sequencer_secret.empty()) {
+        auto seq = Keypair::from_secret(parse_hash(cfg.keys.sequencer_secret));
+        expected_genesis = build_genesis(cfg, seq);
+    } else {
+        throw Error("genesis_block_hex is required to verify snapshot genesis");
+    }
+    if (snap.genesis_hash != expected_genesis.hash()) {
+        throw Error("snapshot genesis hash does not match this config");
+    }
+
+    // Index recent blocks and extract the continuous selected chain ending at snap.block_hash.
+    std::map<Hash, const SnapshotBlockEntry*> by_hash;
+    for (const auto& e : snap.recent_blocks) by_hash[e.hash] = &e;
+    if (!by_hash.count(snap.block_hash)) throw Error("snapshot is missing tip block");
+
+    std::vector<const SnapshotBlockEntry*> selected_chain_entries;
+    {
+        Hash cursor = snap.block_hash;
+        std::set<Hash> seen;
+        while (cursor != Hash{} && seen.insert(cursor).second) {
+            auto it = by_hash.find(cursor);
+            if (it == by_hash.end()) break;
+            selected_chain_entries.push_back(it->second);
+            Hash next = it->second->ghostdag.selected_parent;
+            if (next == Hash{}) next = it->second->block.parent;
+            cursor = next;
+        }
+    }
+    if (selected_chain_entries.empty()) throw Error("snapshot selected chain is empty");
+    std::reverse(selected_chain_entries.begin(), selected_chain_entries.end());
+    const uint64_t base_height = selected_chain_entries.front()->block.height;
+    if (selected_chain_entries.back()->block.height != snap.height) {
+        throw Error("snapshot selected chain tip height mismatch");
+    }
+    for (size_t i = 0; i < selected_chain_entries.size(); ++i) {
+        if (selected_chain_entries[i]->block.height != base_height + i) {
+            throw Error("snapshot selected chain has a height gap");
+        }
+    }
+
+    // Stage into a sibling directory on the same filesystem for an atomic switch.
+    fs::path abs_dst = fs::weakly_canonical(dst);
+    fs::path parent = abs_dst.parent_path();
+    if (!parent.empty()) fs::create_directories(parent);
+    fs::path staging = parent / ("." + abs_dst.filename().string() + ".import." + std::to_string(now_ms()) + ".tmp");
+    std::error_code cleanup_ec;
+    fs::remove_all(staging, cleanup_ec);
+
+    try {
+        fs::create_directories(staging / "da");
+        {
+            Store store((staging / "chain.leveldb").string());
+            std::vector<std::pair<uint64_t, std::vector<uint8_t>>> puts;
+            puts.reserve(selected_chain_entries.size() + 1);
+            if (base_height > 0) puts.emplace_back(0, expected_genesis.to_bytes());
+            for (const auto* e : selected_chain_entries) {
+                puts.emplace_back(e->block.height, e->block.to_bytes());
+            }
+            store.commit_chain_index(snap.height, puts, {}, {});
+
+            for (const auto& e : snap.recent_blocks) {
+                store.put_dag_block(e.hash, e.block.to_bytes());
+                store.put_ghostdag(e.hash, e.ghostdag.to_bytes());
+                if (e.undo) store.put_undo(e.hash, e.undo->to_bytes());
+            }
+            if (snap.has_randomx_seed && snap.randomx_seed_block) {
+                store.put_dag_block(snap.randomx_seed_hash, snap.randomx_seed_block->to_bytes());
+            }
+
+            std::vector<Hash> tip_hashes;
+            ChainSnapshot v1;
+            v1.height = snap.height;
+            v1.tip_hash = snap.block_hash;
+            v1.state_root = snap.state_root;
+            v1.virtual_tip = snap.virtual_tip == Hash{} ? snap.block_hash : snap.virtual_tip;
+            v1.genesis_hash = snap.genesis_hash;
+            v1.state = snap.state;
+            for (const auto& t : snap.tips) {
+                tip_hashes.push_back(t.hash);
+                store.put_ghostdag(t.hash, t.ghostdag.to_bytes());
+                v1.dag_tips.push_back(t.hash);
+                v1.tip_states.emplace_back(t.hash, t.state);
+            }
+            if (tip_hashes.empty()) {
+                tip_hashes.push_back(snap.block_hash);
+                v1.dag_tips.push_back(snap.block_hash);
+                v1.tip_states.emplace_back(snap.block_hash, snap.state);
+            }
+            store.put_dag_tips(tip_hashes);
+            store.put_snapshot(snap.height, v1.to_bytes());
+            store.put_snapshot_tip(snap.height);
+
+            SnapshotBaseMeta meta;
+            meta.snapshot_height = snap.height;
+            meta.base_height = base_height;
+            meta.snapshot_hash = snap.block_hash;
+            meta.state_root = snap.state_root;
+            meta.fee_floor = snap.fee_floor;
+            meta.fee_window = snap.fee_window;
+            meta.has_randomx_seed = snap.has_randomx_seed;
+            meta.randomx_seed_height = snap.randomx_seed_height;
+            meta.randomx_seed_hash = snap.randomx_seed_hash;
+            for (const auto& t : snap.tips) {
+                meta.tip_fees.push_back({t.hash, t.fee_floor, t.fee_window});
+            }
+            meta.past_tx_hashes = snap.past_tx_hashes;
+            store.put_snapshot_meta(meta.to_bytes());
+        }
+
+        // Atomic switch: remove empty target directory if present, then rename staging -> dst.
+        if (fs::exists(dst)) {
+            if (!fs::is_empty(dst)) {
+                throw Error("refusing to import snapshot: data_dir became non-empty during staging");
+            }
+            fs::remove(dst);
+        }
+        fs::rename(staging, dst);
+    } catch (...) {
+        fs::remove_all(staging, cleanup_ec);
+        throw;
+    }
+
+    SnapshotImportResult res;
+    res.height = snap.height;
+    res.block_hash = snap.block_hash;
+    res.state_root = snap.state_root;
+    res.file_sha256 = file_hash;
+    res.base_height = base_height;
+    res.bytes = raw.size();
+    return res;
+}
+
+namespace {
+
+Block resolve_expected_genesis(const NodeConfig& cfg) {
+    if (cfg.network == NetworkKind::Mainnet && (!cfg.genesis_block_hex || cfg.genesis_block_hex->empty())) {
+        auto graw = mainnet_genesis_bytes();
+        if (!graw) throw Error("mainnet genesis block is not installed");
+        return Block::from_bytes(*graw);
+    }
+    if (cfg.genesis_block_hex && !cfg.genesis_block_hex->empty()) {
+        return Block::from_bytes(hex_decode(*cfg.genesis_block_hex));
+    }
+    if (!cfg.keys.sequencer_secret.empty()) {
+        auto seq = Keypair::from_secret(parse_hash(cfg.keys.sequencer_secret));
+        return build_genesis(cfg, seq);
+    }
+    throw Error("genesis_block_hex is required to resolve genesis for P2P snapshot sync");
+}
+
+bool p2p_fetch_and_import_snapshot(const NodeConfig& cfg) {
+    if (!cfg.snapshot_sync || !cfg.p2p_enabled || cfg.data_dir.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(cfg.data_dir, ec) && !fs::is_empty(cfg.data_dir, ec)) {
+        return false;  // existing datadir; skip snapshot bootstrap
+    }
+
+    SnapshotTrustPolicy trust;
+    trust.network = cfg.network;
+    if (!cfg.snapshot_hash.empty()) {
+        try {
+            trust.user_hash = parse_hash(cfg.snapshot_hash);
+        } catch (const std::exception& e) {
+            log_line("warn", std::string("snapshot-sync: invalid --snapshot-hash (falling back to IBD): ") + e.what());
+            return false;
+        }
+    }
+    trust.user_height = cfg.snapshot_height;
+    if (!trust.has_any_trusted()) {
+        log_line("warn", "snapshot-sync: no trusted snapshot hash configured; refusing snapshot sync and falling back to normal IBD");
+        return false;
+    }
+
+    Block expected_genesis = resolve_expected_genesis(cfg);
+    fs::path staging_file = fs::path(cfg.data_dir + ".p2p-snap.tmp");
+    if (staging_file.has_parent_path()) fs::create_directories(staging_file.parent_path(), ec);
+    fs::remove(staging_file, ec);
+
+    auto np = network_params(cfg.network);
+    P2pConfig pc;
+    pc.magic = np.magic;
+    pc.default_port = np.p2p_port;
+    pc.bind_host = "127.0.0.1";
+    pc.bind_port = 0;  // ephemeral port during snapshot bootstrap
+    pc.genesis = expected_genesis.hash();
+    pc.addnode = cfg.addnode;
+    pc.connect = cfg.connect_peers;
+    pc.dns_seeds = cfg.dns_seeds;
+    pc.seed_nodes = cfg.seed_nodes;
+    pc.encryption = parse_p2p_encryption(cfg.p2p_encryption);
+    pc.identity_pins = cfg.p2p_pins;
+    pc.height = [] { return uint64_t{0}; };
+
+    std::unique_ptr<P2pNode> temp_p2p;
+    SnapshotDownloaderConfig dcfg;
+    dcfg.trust = trust;
+    dcfg.output_path = staging_file.string();
+    dcfg.send_get_manifest = [&temp_p2p](uint64_t pid, const Hash& h) {
+        return temp_p2p && temp_p2p->send_get_snapshot_manifest(pid, h);
+    };
+    dcfg.send_get_chunk = [&temp_p2p](uint64_t pid, const Hash& h, uint32_t idx) {
+        return temp_p2p && temp_p2p->send_get_snapshot_chunk(pid, h, idx);
+    };
+    dcfg.on_bad_peer = [&temp_p2p](uint64_t pid, int pts, const std::string& reason) {
+        if (temp_p2p) temp_p2p->penalize_peer(pid, pts, reason);
+    };
+    SnapshotDownloader downloader(std::move(dcfg));
+
+    pc.on_snapshot_ad = [&downloader](uint64_t pid, const SnapshotAdvertisement& ad) {
+        downloader.on_peer_advertisement(pid, ad, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_snapshot_manifest = [&downloader](uint64_t pid, const SnapshotManifest& m) {
+        downloader.on_manifest(pid, m, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_snapshot_chunk = [&downloader](uint64_t pid, const SnapshotChunkResponse& c) {
+        downloader.on_chunk(pid, c, static_cast<int64_t>(now_ms()));
+    };
+    pc.on_peer_disconnected = [&downloader](uint64_t pid) {
+        downloader.on_peer_disconnected(pid);
+    };
+
+    temp_p2p = std::make_unique<P2pNode>(std::move(pc));
+    temp_p2p->testing_hold_block_sync(true);
+    temp_p2p->start();
+
+    const int64_t deadline = static_cast<int64_t>(now_ms()) + static_cast<int64_t>(cfg.snapshot_sync_timeout_ms);
+    while (static_cast<int64_t>(now_ms()) < deadline) {
+        auto st = downloader.state();
+        if (st == SnapshotDownloadState::Completed || st == SnapshotDownloadState::Failed) break;
+        downloader.tick(static_cast<int64_t>(now_ms()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    temp_p2p->stop();
+    temp_p2p.reset();
+
+    if (downloader.state() != SnapshotDownloadState::Completed) {
+        fs::remove(staging_file, ec);
+        log_line("warn", "snapshot-sync: could not fetch trusted snapshot over P2P (" +
+                         (downloader.error().empty() ? std::string("timeout or no trusted peer") : downloader.error()) +
+                         "); falling back to normal IBD");
+        return false;
+    }
+
+    try {
+        auto res = import_snapshot(cfg, staging_file.string());
+        fs::remove(staging_file, ec);
+        log_line("info", "snapshot-sync: imported P2P snapshot height=" + std::to_string(res.height) +
+                         " base_height=" + std::to_string(res.base_height) +
+                         " sha256=" + hex_encode(res.file_sha256));
+        return true;
+    } catch (const std::exception& e) {
+        fs::remove(staging_file, ec);
+        log_line("warn", std::string("snapshot-sync: staged import failed (falling back to IBD): ") + e.what());
+        return false;
+    }
+}
+
+void backfill_loop(std::shared_ptr<Handle::Shared> shared) {
+    while (!shared->stop.load()) {
+        uint64_t interval_ms = 250;
+        std::optional<std::pair<uint64_t, Hash>> target;
+        bool busy_with_tip = false;
+        {
+            std::lock_guard lock(shared->mu);
+            interval_ms = std::max<uint64_t>(20, shared->node->cfg.backfill_interval_ms);
+            target = shared->node->next_backfill_target();
+        }
+        if (!target) {
+            break;  // backfill complete
+        }
+        if (shared->p2p) {
+            auto peers = shared->p2p->peers();
+            if (auto med = median_ready_peer_height(peers)) {
+                uint64_t local_h = 0;
+                {
+                    std::lock_guard lock(shared->mu);
+                    local_h = shared->node->tip().height;
+                }
+                if (local_h + 2 < *med) busy_with_tip = true;
+            } else {
+                busy_with_tip = true;
+            }
+        }
+        if (!busy_with_tip && shared->p2p) {
+            {
+                std::lock_guard block(shared->backfill_mu);
+                shared->backfill_inflight = target;
+            }
+            shared->p2p->request_backfill_block(target->first, target->second);
+        }
+        std::unique_lock lk(shared->mu);
+        shared->cv.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return shared->stop.load(); });
+    }
+}
+
+}  // namespace
 
 Handle start(NodeConfig cfg) {
+    p2p_fetch_and_import_snapshot(cfg);
     if (cfg.network == NetworkKind::Mainnet) {
         std::string host;
         int port = 0;
@@ -6093,10 +7165,13 @@ Handle start(NodeConfig cfg) {
         };
         pc.hashes_after = [shared](uint64_t have) {
             std::lock_guard lock(shared->mu);
+            uint64_t floor_h = shared->node->earliest_available_height();
+            if (floor_h > 0 && have + 1 < floor_h) return std::vector<Hash>{};
             std::vector<Hash> out;
             for (uint64_t h = have + 1; h <= shared->node->tip().height && out.size() < 64; ++h) {
                 auto it = shared->node->blocks.find(h);
-                if (it != shared->node->blocks.end()) out.push_back(it->second.hash());
+                if (it == shared->node->blocks.end()) break;
+                out.push_back(it->second.hash());
             }
             return out;
         };
@@ -6113,13 +7188,40 @@ Handle start(NodeConfig cfg) {
             if (it == shared->node->all_blocks.end()) return std::optional<std::vector<uint8_t>>{};
             return std::optional<std::vector<uint8_t>>{it->second.to_bytes()};
         };
+        pc.preverify_block = [shared](const std::vector<uint8_t>& raw) {
+            try {
+                Block block = Block::from_bytes(raw);
+                Hash hash = block.hash();
+                Hash seed{};
+                {
+                    std::lock_guard lock(shared->mu);
+                    auto& n = *shared->node;
+                    if (!n.randomx_active(block.height) || n.all_blocks.count(hash)) return;
+                    const uint64_t seed_h = randomx_seed_height(block.height, n.cfg.consensus.randomx_activation_height);
+                    if (n.all_blocks.count(block.parent)) {
+                        seed = n.randomx_seed_for(block.height, block.parent);
+                    } else if (n.virtual_tip != Hash{} && !n.blocks.empty() && seed_h <= n.tip().height &&
+                               block.height <= n.tip().height + 1024) {
+                        seed = n.ancestor_hash(n.virtual_tip, seed_h);
+                    } else {
+                        return;
+                    }
+                }
+                auto header = block.pow_preimage();
+                if (randomx_header_meets(seed, header.data(), header.size(), block.bits)) {
+                    shared->note_verified_pow(hash, seed, block.bits);
+                }
+            } catch (...) {
+            }
+        };
         pc.on_block = [shared](const std::vector<uint8_t>& raw) {
             try {
                 Block block = Block::from_bytes(raw);
+                Hash hash = block.hash();
                 detail::Node::PowJob pow;
                 {
                     std::lock_guard lock(shared->mu);
-                    if (shared->node->all_blocks.count(block.hash())) return BlockVerdict::Ok;
+                    if (shared->node->all_blocks.count(hash)) return BlockVerdict::Ok;
                     // Missing parents are an orphan, not a validation failure. Skip RandomX/SHA
                     // until the parents are present so an orphan flood cannot pin hashing threads.
                     if (!shared->node->parents_known(block)) return BlockVerdict::Orphan;
@@ -6127,7 +7229,9 @@ Handle start(NodeConfig cfg) {
                     // RandomX/SHA hash itself runs unlocked so RPC can still answer.
                     pow = shared->node->pow_job(block);
                 }
-                detail::Node::verify_pow_job(pow);
+                if (!pow.randomx || !shared->take_verified_pow(hash, pow.seed, pow.bits)) {
+                    detail::Node::verify_pow_job(pow);
+                }
                 std::lock_guard lock(shared->mu);
                 shared->node->accept_block(std::move(block), true, true);
                 shared->cv.notify_all();
@@ -6207,9 +7311,57 @@ Handle start(NodeConfig cfg) {
             }
             return out;
         };
+        shared->snapshot_catalog.configure(shared->node->cfg.data_dir, shared->node->cfg.snapshot_chunk_size);
+        shared->snapshot_catalog.refresh();
+        shared->node->on_auto_snapshot_written = [shared] {
+            shared->snapshot_catalog.refresh();
+            if (shared->p2p) shared->p2p->broadcast_snapshot_advertisement();
+        };
+        pc.snapshot_advertisement = [shared] {
+            uint64_t earliest = shared->node->earliest_available_height();
+            return shared->snapshot_catalog.advertisement(earliest);
+        };
+        pc.snapshot_manifest = [shared](const Hash& file_sha256) {
+            return shared->snapshot_catalog.manifest(file_sha256);
+        };
+        pc.snapshot_chunk = [shared](const Hash& file_sha256, uint32_t idx) {
+            return shared->snapshot_catalog.read_chunk(file_sha256, idx);
+        };
+        pc.on_backfill_block = [shared](const std::vector<uint8_t>& raw) {
+            std::optional<std::pair<uint64_t, Hash>> inflight;
+            {
+                std::lock_guard block(shared->backfill_mu);
+                inflight = shared->backfill_inflight;
+            }
+            if (!inflight) return false;
+            try {
+                Block blk = Block::from_bytes(raw);
+                if (blk.hash() != inflight->second) return false;
+                bool done_all = false;
+                {
+                    std::lock_guard lock(shared->mu);
+                    if (!shared->node->accept_backfill_block(blk)) return false;
+                    done_all = (shared->node->earliest_available_height() == 0);
+                }
+                {
+                    std::lock_guard block(shared->backfill_mu);
+                    shared->backfill_inflight.reset();
+                }
+                if (done_all && shared->p2p) {
+                    shared->p2p->broadcast_snapshot_advertisement();
+                }
+                shared->cv.notify_all();
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
         shared->p2p = std::make_unique<P2pNode>(std::move(pc));
         if (shared->node->cfg.testing_hold_block_sync) shared->p2p->testing_hold_block_sync(true);
         shared->p2p->start();
+        if (shared->node->cfg.backfill_history && shared->node->earliest_available_height() > 0) {
+            handle.threads.emplace_back([shared] { backfill_loop(shared); });
+        }
         shared->node->network_peer_height = [shared]() -> std::optional<uint64_t> {
             if (!shared->p2p) return std::nullopt;
             return median_ready_peer_height(shared->p2p->peers());

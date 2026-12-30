@@ -36,6 +36,17 @@ std::optional<Hash> checkpoint_hash(NetworkKind kind, uint64_t height) {
     }
     return std::nullopt;
 }
+bool security_v2_enforced(NetworkKind kind, uint64_t height, uint64_t configured_height) {
+    uint64_t h = configured_height;
+    if (kind == NetworkKind::Regtest && (h == kMainnetSecurityV2Height || h == 35000)) h = 1;
+    if (kind == NetworkKind::Mainnet && h < kMainnetSecurityV2Height) h = kMainnetSecurityV2Height;
+    return height >= h;
+}
+bool canonical_dag_parents_enforced(NetworkKind kind, uint64_t height, bool security_v2_active) {
+    if (!security_v2_active) return false;
+    if (kind == NetworkKind::Mainnet && height < kMainnetCanonicalDagParentsHeight) return false;
+    return true;
+}
 uint64_t highest_checkpoint(NetworkKind kind) {
     uint64_t top = 0;
     if (kind == NetworkKind::Mainnet)

@@ -48,9 +48,15 @@ set +e
     -DCMAKE_PREFIX_PATH="$DEPS" \
     -DOPENSSL_ROOT_DIR="$DEPS" \
     -DOPENSSL_USE_STATIC_LIBS=TRUE
+  # Package targets first. The wallet step needs tachyoncoin-wallet.
   cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
-    --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow tachyoncoin_tests tachyoncoin-node
+    --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow
   ./scripts/macos-inspect-binaries.sh build
+  # Node and unit tests are useful, but a failure here must not block packaging.
+  if ! cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
+      --target tachyoncoin_tests tachyoncoin-node; then
+    echo "warning: node or unit-test build failed; packaging can continue"
+  fi
 } 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e

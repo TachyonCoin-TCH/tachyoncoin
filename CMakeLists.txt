@@ -341,6 +341,7 @@ add_library(tachyoncoin
     src/dag.cpp
     src/undo.cpp
     src/snapshot.cpp
+    src/snapshot_sync.cpp
     src/types.cpp
     src/state.cpp
     src/anchor.cpp

@@ -36,7 +36,8 @@ export CMAKE_PREFIX_PATH="$DEPS${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 export OPENSSL_ROOT_DIR="$DEPS"
 export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
-set +e
+# pipefail makes a cmake or inspect failure fail this script even though
+# the log is copied through tee.
 {
   echo "cmake: $(command -v cmake || true)"
   cmake --version | head -n 1 || true
@@ -48,18 +49,11 @@ set +e
     -DCMAKE_PREFIX_PATH="$DEPS" \
     -DOPENSSL_ROOT_DIR="$DEPS" \
     -DOPENSSL_USE_STATIC_LIBS=TRUE
-  # Package targets first. The wallet step needs tachyoncoin-wallet.
   cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
-    --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow
+    --target tachyoncoin-pool-miner tachyoncoin-wallet tachyon_pow \
+      tachyoncoin_tests tachyoncoin-node
   ./scripts/macos-inspect-binaries.sh build
-  # Node and unit tests are useful, but a failure here must not block packaging.
-  if ! cmake --build build -j"$(sysctl -n hw.logicalcpu)" \
-      --target tachyoncoin_tests tachyoncoin-node; then
-    echo "warning: node or unit-test build failed; packaging can continue"
-  fi
 } 2>&1 | tee "$LOG"
-status=${PIPESTATUS[0]}
-set -e
 
 if [[ -f build/CMakeFiles/CMakeConfigureLog.yaml ]]; then
   cp build/CMakeFiles/CMakeConfigureLog.yaml "$LOGDIR/CMakeConfigureLog.yaml"
@@ -67,4 +61,3 @@ fi
 if [[ -f build/CMakeFiles/CMakeError.log ]]; then
   cp build/CMakeFiles/CMakeError.log "$LOGDIR/CMakeError.log"
 fi
-exit "$status"

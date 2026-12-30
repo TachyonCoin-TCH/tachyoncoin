@@ -23,13 +23,10 @@ jobs:
     name: ${{ matrix.arch }}
     strategy:
       fail-fast: false
-      # One Mac job at a time: GitHub hosted macOS capacity is limited and
-      # queued jobs are cancelled if no runner is acquired.
-      max-parallel: 1
       matrix:
         include:
-          # macos-14 is retired. macos-15 is the current Apple Silicon label.
-          - os: macos-15
+          # macos-26 is the current Apple Silicon image. macos-15-intel is Intel.
+          - os: macos-26
             arch: arm64
           - os: macos-15-intel
             arch: x86_64
@@ -75,11 +72,8 @@ jobs:
       - name: Unit tests
         timeout-minutes: 8
         run: |
-          if [[ -x build/tachyoncoin_tests ]]; then
-            ctest --test-dir build --output-on-failure --timeout 120
-          else
-            echo "tachyoncoin_tests was not built; skipping C++ unit tests"
-          fi
+          test -x build/tachyoncoin_tests
+          ctest --test-dir build --output-on-failure --timeout 120
           python3 pool/test_tachyon_pool.py
 
       - name: Live pool smoke test

@@ -79,6 +79,14 @@ if(TACHYON_FUZZ)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+option(TACHYON_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer." OFF)
+if(TACHYON_SANITIZE)
+    # -fno-sanitize=function: UBSan's function-type check reads a signature stored
+    # before the callee, which RandomX JIT-generated code does not have.
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize=function -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 if(APPLE)
     set(_tachyon_macos_deps "")
     if(DEFINED ENV{TACHYON_MACOS_DEPS} AND EXISTS "$ENV{TACHYON_MACOS_DEPS}")
@@ -405,7 +413,8 @@ if(TACHYON_FUZZ)
             fuzz_merkle_proof
             fuzz_tach_opreturn
             fuzz_state_transition
-            fuzz_p2p_frame)
+            fuzz_p2p_frame
+            fuzz_snapshot)
         add_executable(${fuzz_target} fuzz/${fuzz_target}.cpp)
         target_compile_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)
         target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)

@@ -1,0 +1,7 @@
+language: c++
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
+  - undefined
+main_repo: 'https://github.com/TachyonCoin-TCH/tachyoncoin.git'

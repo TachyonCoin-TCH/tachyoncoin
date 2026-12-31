@@ -1,0 +1,13 @@
+# Static analysis for the TachyonCoin C++ sources.
+# Findings are reported, not treated as errors; CI never fails on them.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  -bugprone-easily-swappable-parameters,
+  -cert-err58-cpp
+WarningsAsErrors: ''
+HeaderFilterRegex: '(include/tachyoncoin|src)/.*'
+FormatStyle: none
+SystemHeaders: false

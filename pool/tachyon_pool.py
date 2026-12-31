@@ -185,6 +185,21 @@ def clamp_target(target_int: int) -> bytes:
     return target_int.to_bytes(32, "big")
 
 
+def xmrig_target_hex(target_bytes: bytes) -> str:
+    """Encode a 32-byte big-endian target as an 8-byte little-endian XMRig target hex string.
+
+    XMRig compares the top 64 bits of the 32-byte RandomX hash (bytes 24..31,
+    interpreted as little-endian uint64) against this 64-bit target, matching
+    Tachyon Coin's hash_meets_target() on the most significant 64 bits.
+    """
+    if len(target_bytes) < 8:
+        raise ValueError("target_bytes must be at least 8 bytes")
+    top8_le = target_bytes[:8][::-1]
+    if top8_le == b"\x00" * 8:
+        top8_le = b"\x01" + b"\x00" * 7
+    return top8_le.hex()
+
+
 def target_difficulty(target_bytes: bytes) -> float:
     t = int.from_bytes(target_bytes, "big")
     if t <= 0:
@@ -949,6 +964,8 @@ class StratumClient:
     authorized: bool = False
     address: str = ""
     worker: str = "default"
+    protocol: str = "stratum"
+    session_id: str = ""
     share_mult_override: Optional[float] = None
     share_diff: float = 0.0
     share_target: bytes = b""
@@ -1202,6 +1219,25 @@ class TachyonPoolServer:
             ],
         }
 
+    def _xmrig_job_payload(self, job: ActiveJob, share_target: Optional[bytes] = None) -> dict:
+        target = share_target if share_target else job.share_target
+        payload = {
+            "blob": job.header_bytes.hex(),
+            "job_id": job.job_id,
+            "target": xmrig_target_hex(target),
+            "height": job.height,
+            "algo": "rx/tachyon" if job.pow_algorithm == "randomx" else job.pow_algorithm,
+            "nonce_offset": job.nonce_offset,
+        }
+        if job.pow_algorithm == "randomx" and job.rx_seed_hex:
+            payload["seed_hash"] = job.rx_seed_hex
+        return payload
+
+    def _client_job_message(self, client: StratumClient, job: ActiveJob, share_target: Optional[bytes] = None) -> dict:
+        if client.protocol == "xmrig":
+            return {"jsonrpc": "2.0", "method": "job", "params": self._xmrig_job_payload(job, share_target)}
+        return self._notify_payload(job, share_target)
+
     async def broadcast_job(self, job: ActiveJob):
         dead = []
         for c in list(self.clients):
@@ -1209,7 +1245,7 @@ class TachyonPoolServer:
                 continue
             try:
                 target = self._assign_client_share_target(c, job)
-                await asyncio.wait_for(c.send_json(self._notify_payload(job, target)), timeout=BROADCAST_TIMEOUT_SEC)
+                await asyncio.wait_for(c.send_json(self._client_job_message(c, job, target)), timeout=BROADCAST_TIMEOUT_SEC)
             except Exception:
                 dead.append(c)
         for c in dead:
@@ -1299,9 +1335,118 @@ class TachyonPoolServer:
 
                 req_id = msg.get("id")
                 method = msg.get("method", "")
-                params = msg.get("params") or []
+                params = msg.get("params")
+                if params is None:
+                    params = []
 
-                if method == "mining.subscribe":
+                if method == "login" and isinstance(params, dict):
+                    raw_login = str(params.get("login") or "").strip()
+                    raw_pass = str(params.get("pass") or "").strip()
+                    if "." in raw_login:
+                        addr_part, worker = raw_login.split(".", 1)
+                    else:
+                        addr_part = raw_login
+                        worker = raw_pass if (raw_pass and raw_pass.lower() != "x") else "default"
+                    worker = re.sub(r"[^a-zA-Z0-9_-]", "", worker)[:32] or "default"
+                    addr = normalize_miner_address(addr_part)
+                    if not addr:
+                        await client.send_json({
+                            "id": req_id,
+                            "jsonrpc": "2.0",
+                            "error": {"code": -1, "message": "invalid tch1 or tchq1 address"},
+                            "result": None,
+                        })
+                        continue
+                    client.protocol = "xmrig"
+                    client.subscribed = True
+                    client.authorized = True
+                    client.address = addr
+                    client.worker = worker
+                    client.session_id = f"xmrig-{id(client):x}"
+                    self.ledger.touch_miner(addr, int(time.time()))
+                    res_obj = {"id": client.session_id, "status": "OK"}
+                    if self.current_job:
+                        target = self._assign_client_share_target(client, self.current_job)
+                        res_obj["job"] = self._xmrig_job_payload(self.current_job, target)
+                    await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": None, "result": res_obj})
+
+                elif method == "keepalived":
+                    await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": None, "result": {"status": "KEEPALIVED"}})
+
+                elif method == "submit" and isinstance(params, dict):
+                    if not client.authorized or client.protocol != "xmrig":
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "unauthorized"}, "result": None})
+                        continue
+                    job_id = str(params.get("job_id") or "")
+                    nonce_hex = str(params.get("nonce") or "").strip().lower()
+                    result_hex = str(params.get("result") or "").strip().lower()
+                    try:
+                        if len(nonce_hex) != 8 or not _HEX_RE.fullmatch(nonce_hex):
+                            raise ValueError("nonce must be 8 hex chars")
+                        nonce = int.from_bytes(bytes.fromhex(nonce_hex), "little")
+                    except Exception:
+                        self.ledger.record_invalid_share(int(time.time()), client.address)
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "invalid nonce"}, "result": None})
+                        continue
+
+                    job = self.jobs.get(job_id)
+                    if job is None or not self._job_is_live(job):
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "stale or unknown job"}, "result": None})
+                        continue
+                    if not self._client_allows_submit(client):
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "submit rate exceeded"}, "result": None})
+                        continue
+                    if nonce in job.seen_nonces:
+                        self.ledger.record_invalid_share(int(time.time()), client.address)
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "duplicate share"}, "result": None})
+                        continue
+                    job.seen_nonces.add(nonce)
+
+                    share_target = client.share_target or job.share_target
+                    prev_share_target = client.prev_share_target
+                    hdr = bytearray(job.header_bytes)
+                    struct.pack_into("<I", hdr, job.nonce_offset, nonce)
+                    is_rx = job.pow_algorithm == "randomx"
+                    try:
+                        h = await asyncio.to_thread(self.pow.compute_hash, bytes(hdr), is_rx, job.rx_seed_bytes)
+                    except Exception:
+                        job.seen_nonces.discard(nonce)
+                        raise
+
+                    if result_hex and result_hex != h.hex():
+                        self.ledger.record_invalid_share(int(time.time()), client.address)
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "result hash mismatch"}, "result": None})
+                        continue
+
+                    meets_share = self.pow.meets_target(h, share_target)
+                    if not meets_share and prev_share_target:
+                        meets_share = self.pow.meets_target(h, prev_share_target)
+                        if meets_share:
+                            share_target = prev_share_target
+                    if not meets_share:
+                        self.ledger.record_invalid_share(int(time.time()), client.address)
+                        await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": {"code": -1, "message": "low difficulty share"}, "result": None})
+                        continue
+
+                    now_ts = int(time.time())
+                    client.last_share_ts = time.time()
+                    weight = target_difficulty(share_target)
+                    is_block = self.pow.meets_target(h, job.network_target)
+                    accepted_block = False
+                    if is_block:
+                        accepted_block = await self._submit_network_block(job, nonce, client, now_ts)
+
+                    self.ledger.record_valid_share(
+                        now_ts, client.address, client.worker, job.job_id, job.height, weight, accepted_block
+                    )
+                    await client.send_json({"id": req_id, "jsonrpc": "2.0", "error": None, "result": {"status": "OK"}})
+
+                    if accepted_block:
+                        await self.refresh_template(force_broadcast=True)
+                    elif self.current_job is not None and self._maybe_retarget_client(client, self.current_job, weight):
+                        await client.send_json(self._client_job_message(client, self.current_job, client.share_target))
+
+                elif method == "mining.subscribe":
                     client.subscribed = True
                     await client.send_json({"id": req_id, "result": [["mining.notify", "tachyon-stratum-1"], "00000000", 4], "error": None})
 

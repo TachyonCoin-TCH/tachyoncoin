@@ -2815,15 +2815,36 @@ TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
     cfg = NodeConfig::from_toml(text);
     auto leader = start(cfg);
 
+    // Each node search is bounded by time and nonce count. On slow runners a
+    // round can end without a block after difficulty rises at the retargets.
+    // Retry only that outcome and request only the blocks still missing.
+    int empty_rounds = 0;
+    auto generate = [&](uint64_t count) {
+        const uint64_t target_height = leader.tip().height + count;
+        for (;;) {
+            const uint64_t height = leader.tip().height;
+            if (height >= target_height) return;
+            try {
+                l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", target_height - height}});
+                return;
+            } catch (const RpcError& e) {
+                if (std::string(e.what()).find("no nonce satisfied the RandomX proof-of-work target") == std::string::npos ||
+                    ++empty_rounds >= 10) {
+                    throw;
+                }
+            }
+        }
+    };
+
     auto mine_info0 = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
     EXPECT_EQ(mine_info0["pow_algorithm"], "sha256d");
 
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    generate(1);
     ASSERT_EQ(leader.tip().height, 1u);
     EXPECT_TRUE(leader.tip().meets_pow());
     EXPECT_EQ(leader.tip().bits, kRegtestPowLimitBits);
 
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    generate(1);
     ASSERT_EQ(leader.tip().height, 2u);
     EXPECT_TRUE(leader.tip().meets_pow());
 
@@ -2834,7 +2855,7 @@ TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
     EXPECT_EQ(mining["randomx_mode"], "light");
     EXPECT_EQ(mining["next_bits"], "207ffff0");
 
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    generate(1);
     ASSERT_EQ(leader.tip().height, 3u);
     EXPECT_EQ(leader.tip().bits, 545259504u);
     Hash seed = leader.block_summary(2)->hash;
@@ -2888,23 +2909,23 @@ TEST(Phase2, Sha256BeforeForkRandomXAfterAndFeeRpc) {
 
     // Activation 3 is mid-window for retarget interval 8, matching 14700 inside 14112..16128.
     // Bits stay at the reset value until the next boundary, then retarget on RandomX blocks only.
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 4}});
+    generate(4);
     ASSERT_EQ(leader.tip().height, 7u);
     EXPECT_EQ(leader.tip().bits, 545259504u);
     auto before_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
     EXPECT_EQ(before_retarget["next_retarget_height"], 8);
     const std::string expected_next = before_retarget["next_bits"].get<std::string>();
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    generate(1);
     ASSERT_EQ(leader.tip().height, 8u);
     auto at_retarget = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
     EXPECT_EQ(at_retarget["bits"].get<std::string>(), expected_next);
     EXPECT_EQ(at_retarget["pow_algorithm"], "randomx");
     // Height 16 is the next full RandomX window and must also mine and retarget.
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 7}});
+    generate(7);
     ASSERT_EQ(leader.tip().height, 15u);
     auto before_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
     EXPECT_EQ(before_full["next_retarget_height"], 16);
-    l2_call(leader.rpc_url(), "tachyoncoin_generate", {{"blocks", 1}});
+    generate(1);
     ASSERT_EQ(leader.tip().height, 16u);
     auto at_full = l2_call(leader.rpc_url(), "tachyoncoin_getmininginfo", nlohmann::json::object());
     EXPECT_EQ(at_full["bits"].get<std::string>(), before_full["next_bits"].get<std::string>());

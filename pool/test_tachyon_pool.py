@@ -1580,5 +1580,108 @@ class PoolFrontendPendingTests(unittest.TestCase):
         proc = subprocess.run(["node", "--check", os.path.join(root, "pool.js")], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+
+
+class XmrigStratumTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "pool.db")
+        args = argparse.Namespace(
+            pow_lib="",
+            rpc_url="http://127.0.0.1:1",
+            rpc_token="",
+            db=self.db_path,
+            pool_address=POOL_ADDR,
+            pool_fee_pct=1.0,
+            min_payout=1.0,
+            confirmations=600,
+            min_confirm_age=1800,
+            pplns_window=1000,
+            share_diff_mult=4.0,
+            min_share_diff=16.0,
+            max_connections_per_ip=32,
+            limit_loopback_connections=False,
+        )
+        with patch.object(tachyon_pool, "PowVerifier", FakePow):
+            self.server = tachyon_pool.TachyonPoolServer(args)
+        tpl = _template(180001, TIP_A, "tpl-rx", chain_tip_hash=TIP_A)
+        tpl["pow_algorithm"] = "randomx"
+        tpl["randomx_seed_hex"] = "11" * 32
+        tpl["header_hex"] = "22" * 216
+        tpl["nonce_offset"] = 180
+        job = self.server._build_job_from_template(tpl)
+        self.server.jobs[job.job_id] = job
+        self.server.job_order.append(job.job_id)
+        self.server.current_job = job
+        self.tcp = await asyncio.start_server(self.server.handle_stratum_client, "127.0.0.1", 0)
+        self.port = self.tcp.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.stop_event.set()
+        self.tcp.close()
+        await self.tcp.wait_closed()
+        self.server.ledger.conn.close()
+        self.tmpdir.cleanup()
+
+    def test_xmrig_target_hex_encoding(self):
+        # 32-byte big-endian target -> top 8 bytes reversed to little-endian hex
+        t = bytes.fromhex("0000ffff00000000" + "ff" * 24)
+        self.assertEqual(tachyon_pool.xmrig_target_hex(t), "00000000ffff0000")
+        self.assertEqual(tachyon_pool.xmrig_target_hex(b"\x00" * 32), "0100000000000000")
+
+    async def test_xmrig_login_submit_keepalived_and_errors(self):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            async def rpc(obj):
+                writer.write((json.dumps(obj) + "\n").encode())
+                await writer.drain()
+                return json.loads((await asyncio.wait_for(reader.readline(), timeout=2.0)).decode())
+
+            # Invalid address rejected
+            bad = await rpc({"id": 1, "jsonrpc": "2.0", "method": "login", "params": {"login": "notanaddress", "pass": "x"}})
+            self.assertIsNotNone(bad["error"])
+
+            # Valid login returns job with 216-byte blob, nonce_offset 180, rx/tachyon, seed_hash, 16-char target
+            ok = await rpc({"id": 2, "jsonrpc": "2.0", "method": "login", "params": {"login": f"{PQ_MINER}.rig1", "pass": "x"}})
+            self.assertIsNone(ok["error"])
+            self.assertEqual(ok["result"]["status"], "OK")
+            job = ok["result"]["job"]
+            self.assertEqual(len(bytes.fromhex(job["blob"])), 216)
+            self.assertEqual(job["nonce_offset"], 180)
+            self.assertEqual(job["algo"], "rx/tachyon")
+            self.assertEqual(job["seed_hash"], "11" * 32)
+            self.assertEqual(len(job["target"]), 16)
+            sid = ok["result"]["id"]
+
+            # Keepalived
+            ka = await rpc({"id": 3, "jsonrpc": "2.0", "method": "keepalived", "params": {"id": sid}})
+            self.assertEqual(ka["result"]["status"], "KEEPALIVED")
+
+            # Submit with mismatched result hash rejected
+            bad_res = await rpc({
+                "id": 4, "jsonrpc": "2.0", "method": "submit",
+                "params": {"id": sid, "job_id": job["job_id"], "nonce": "01020304", "result": "ff" * 32},
+            })
+            self.assertIsNotNone(bad_res["error"])
+
+            # Valid submit accepted (FakePow returns 00*32)
+            sub = await rpc({
+                "id": 5, "jsonrpc": "2.0", "method": "submit",
+                "params": {"id": sid, "job_id": job["job_id"], "nonce": "11223344", "result": "00" * 32},
+            })
+            self.assertIsNone(sub["error"])
+            self.assertEqual(sub["result"]["status"], "OK")
+
+            # Duplicate nonce rejected
+            dup = await rpc({
+                "id": 6, "jsonrpc": "2.0", "method": "submit",
+                "params": {"id": sid, "job_id": job["job_id"], "nonce": "11223344"},
+            })
+            self.assertIsNotNone(dup["error"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 if __name__ == "__main__":
     unittest.main()

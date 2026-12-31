@@ -1,0 +1,145 @@
+# Patch for upstream XMRig (v6.22.2) to support Tachyon Coin (TCH).
+#
+# Tachyon Coin uses standard RandomX v1.2.1 (identical VM parameters to rx/0)
+# over a 184-byte (pre-DAG) or 216-byte (BlockDAG) header with a 4-byte
+# little-endian nonce at byte offset 180.
+#
+# Upstream XMRig already supports blobs up to 408 bytes (Job::kMaxBlobSize)
+# and compares the top 64 bits of the hash in little-endian order, which
+# matches Tachyon Coin's hash_meets_target(). The only change required is:
+#   1. Adding the rx/tachyon algorithm (same RandomX VM as rx/0) with
+#      nonceOffset() == 180.
+#   2. Honoring an optional "nonce_offset" integer field in Stratum jobs.
+#
+# Apply to an upstream XMRig v6.22.2 checkout:
+#   git apply /path/to/tachyoncoin/patches/xmrig-tachyon.patch
+
+diff --git a/src/base/crypto/Algorithm.cpp b/src/base/crypto/Algorithm.cpp
+index e7c4f55..a3fb55e 100644
+--- a/src/base/crypto/Algorithm.cpp
++++ b/src/base/crypto/Algorithm.cpp
+@@ -82,6 +82,7 @@ const char *Algorithm::kRX_ARQ          = "rx/arq";
+ const char *Algorithm::kRX_GRAFT        = "rx/graft";
+ const char *Algorithm::kRX_SFX          = "rx/sfx";
+ const char *Algorithm::kRX_YADA         = "rx/yada";
++const char *Algorithm::kRX_TACHYON      = "rx/tachyon";
+ #endif
+ 
+ #ifdef XMRIG_ALGO_ARGON2
+@@ -148,6 +149,7 @@ static const std::map<uint32_t, const char *> kAlgorithmNames = {
+     ALGO_NAME(RX_GRAFT),
+     ALGO_NAME(RX_SFX),
+     ALGO_NAME(RX_YADA),
++    ALGO_NAME(RX_TACHYON),
+ #   endif
+ 
+ #   ifdef XMRIG_ALGO_ARGON2
+@@ -263,6 +265,8 @@ static const std::map<const char *, Algorithm::Id, aliasCompare> kAlgorithmAlias
+                                     ALGO_ALIAS(RX_SFX,          "randomsfx"),
+     ALGO_ALIAS_AUTO(RX_YADA),       ALGO_ALIAS(RX_YADA,         "randomx/yada"),
+                                     ALGO_ALIAS(RX_YADA,         "randomyada"),
++    ALGO_ALIAS_AUTO(RX_TACHYON),    ALGO_ALIAS(RX_TACHYON,      "rx/tch"),
++                                    ALGO_ALIAS(RX_TACHYON,      "randomx/tachyon"),
+ #   endif
+ 
+ #   ifdef XMRIG_ALGO_ARGON2
+@@ -350,7 +354,7 @@ std::vector<xmrig::Algorithm> xmrig::Algorithm::all(const std::function<bool(con
+         CN_HEAVY_0, CN_HEAVY_TUBE, CN_HEAVY_XHV,
+         CN_PICO_0, CN_PICO_TLO,
+         CN_UPX2,
+-        RX_0, RX_WOW, RX_ARQ, RX_GRAFT, RX_SFX, RX_YADA,
++        RX_0, RX_WOW, RX_ARQ, RX_GRAFT, RX_SFX, RX_YADA, RX_TACHYON,
+         AR2_CHUKWA, AR2_CHUKWA_V2, AR2_WRKZ,
+         KAWPOW_RVN,
+         GHOSTRIDER_RTM
+diff --git a/src/base/crypto/Algorithm.h b/src/base/crypto/Algorithm.h
+index 5327606..38ae210 100644
+--- a/src/base/crypto/Algorithm.h
++++ b/src/base/crypto/Algorithm.h
+@@ -78,6 +78,7 @@ public:
+         RX_GRAFT        = 0x72151267,   // "rx/graft"         RandomGRAFT (Graft).
+         RX_SFX          = 0x72151273,   // "rx/sfx"           RandomSFX (Safex Cash).
+         RX_YADA         = 0x72151279,   // "rx/yada"          RandomYada (YadaCoin).
++        RX_TACHYON      = 0x72151274,   // "rx/tachyon"       RandomX (Tachyon Coin, nonce offset 180).
+         AR2_CHUKWA      = 0x61130000,   // "argon2/chukwa"    Argon2id (Chukwa).
+         AR2_CHUKWA_V2   = 0x61140000,   // "argon2/chukwav2"  Argon2id (Chukwa v2).
+         AR2_WRKZ        = 0x61120000,   // "argon2/wrkz"      Argon2id (WRKZ)
+@@ -144,6 +145,7 @@ public:
+     static const char *kRX_GRAFT;
+     static const char *kRX_SFX;
+     static const char *kRX_YADA;
++    static const char *kRX_TACHYON;
+ #   endif
+ 
+ #   ifdef XMRIG_ALGO_ARGON2
+diff --git a/src/base/net/stratum/Client.cpp b/src/base/net/stratum/Client.cpp
+index b412a54..846593c 100644
+--- a/src/base/net/stratum/Client.cpp
++++ b/src/base/net/stratum/Client.cpp
+@@ -381,6 +381,11 @@ bool xmrig::Client::parseJob(const rapidjson::Value &params, int *code)
+         job.setAlgorithm(m_pool.coin().algorithm(blobVersion));
+     }
+ 
++    const uint64_t customNonceOffset = Json::getUint64(params, "nonce_offset");
++    if (customNonceOffset > 0 && customNonceOffset + job.nonceSize() < Job::kMaxBlobSize) {
++        job.setNonceOffset(static_cast<size_t>(customNonceOffset));
++    }
++
+ #   ifdef XMRIG_FEATURE_HTTP
+     if (m_pool.mode() == Pool::MODE_SELF_SELECT) {
+         job.setExtraNonce(Json::getString(params, "extra_nonce"));
+diff --git a/src/base/net/stratum/Job.cpp b/src/base/net/stratum/Job.cpp
+index 1a7cfbf..edf7f4a 100644
+--- a/src/base/net/stratum/Job.cpp
++++ b/src/base/net/stratum/Job.cpp
+@@ -165,6 +165,14 @@ size_t xmrig::Job::nonceOffset() const
+         break;
+     }
+ 
++    if (m_nonceOffset > 0) {
++        return m_nonceOffset;
++    }
++
++    if (algorithm() == Algorithm::RX_TACHYON) {
++        return 180;
++    }
++
+     if (algorithm() == Algorithm::RX_YADA) {
+         return 147;
+     }
+@@ -233,6 +241,7 @@ void xmrig::Job::copy(const Job &other)
+     m_algorithm  = other.m_algorithm;
+     m_nicehash   = other.m_nicehash;
+     m_size       = other.m_size;
++    m_nonceOffset = other.m_nonceOffset;
+     m_clientId   = other.m_clientId;
+     m_id         = other.m_id;
+     m_backend    = other.m_backend;
+@@ -284,6 +293,7 @@ void xmrig::Job::move(Job &&other)
+     m_algorithm  = other.m_algorithm;
+     m_nicehash   = other.m_nicehash;
+     m_size       = other.m_size;
++    m_nonceOffset = other.m_nonceOffset;
+     m_clientId   = std::move(other.m_clientId);
+     m_id         = std::move(other.m_id);
+     m_backend    = other.m_backend;
+diff --git a/src/base/net/stratum/Job.h b/src/base/net/stratum/Job.h
+index 5d29e68..2794d6e 100644
+--- a/src/base/net/stratum/Job.h
++++ b/src/base/net/stratum/Job.h
+@@ -95,6 +95,7 @@ public:
+     inline void setExtraNonce(const String &extraNonce) { m_extraNonce = extraNonce; }
+     inline void setHeight(uint64_t height)              { m_height = height; }
+     inline void setIndex(uint8_t index)                 { m_index = index; }
++    inline void setNonceOffset(size_t offset)           { m_nonceOffset = offset; }
+     inline void setPoolWallet(const String &poolWallet) { m_poolWallet = poolWallet; }
+ 
+ #   ifdef XMRIG_PROXY_PROJECT
+@@ -151,6 +152,7 @@ private:
+     bool m_nicehash     = false;
+     Buffer m_seed;
+     size_t m_size       = 0;
++    size_t m_nonceOffset = 0;
+     String m_clientId;
+     String m_extraNonce;
+     String m_id;

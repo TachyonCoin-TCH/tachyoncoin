@@ -1,0 +1,59 @@
+name: Sanitizers
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "41 3 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan ctest
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libssl-dev libsodium-dev \
+            libsecp256k1-dev nlohmann-json3-dev libcurl4-openssl-dev libleveldb-dev libgtest-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-san \
+            -DTACHYON_SANITIZE=ON \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build
+        run: cmake --build build-san -j2
+
+      - name: Test
+        working-directory: build-san
+        env:
+          # Leak detection is off: node tests leave P2P/node objects allocated at
+          # process exit (reported only as indirect leaks). See the job summary.
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --output-on-failure -j2
+
+      - name: Leak check (reported, non-blocking)
+        if: always()
+        working-directory: build-san
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+        run: |
+          ctest -j2 > ../lsan.log 2>&1 || true
+          echo "Tests reporting leaks: $(grep -c 'LeakSanitizer: detected memory leaks' ../lsan.log || true)"
+          grep 'SUMMARY: AddressSanitizer' ../lsan.log | sort | uniq -c | head -40 || true

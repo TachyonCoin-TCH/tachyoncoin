@@ -1,0 +1,50 @@
+name: clang-tidy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "7 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-tidy cmake pkg-config libssl-dev libsodium-dev \
+            libsecp256k1-dev nlohmann-json3-dev libcurl4-openssl-dev libleveldb-dev libgtest-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Run clang-tidy
+        run: |
+          # Findings are informational: the job passes even when checks report issues.
+          run-clang-tidy -p build-tidy -quiet -j2 '^(src|tests)/.*\.(cpp|c)$' > clang-tidy.txt 2>&1 || true
+          echo "clang-tidy warnings: $(grep -c 'warning:' clang-tidy.txt || true)"
+          grep 'warning:' clang-tidy.txt | sed 's/.*\[\(.*\)\]$/\1/' | sort | uniq -c | sort -rn | head -40 || true
+
+      - name: Upload clang-tidy report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: clang-tidy-report
+          path: clang-tidy.txt
+          retention-days: 14

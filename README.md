@@ -1,5 +1,7 @@
 # TachyonCoin
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/TachyonCoin-TCH/tachyoncoin/badge)](https://scorecard.dev/viewer/?uri=github.com/TachyonCoin-TCH/tachyoncoin)
+
 ## Start mining in 1 minute
 
 ```bash

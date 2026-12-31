@@ -2,12 +2,28 @@
 # ClusterFuzzLite build: compile every libFuzzer harness into $OUT.
 cd "$SRC/tachyoncoin"
 
+# The system LevelDB is built against libstdc++; rebuild it with the compiler
+# and standard library flags used by ClusterFuzzLite.
+cmake -S /opt/leveldb -B /tmp/leveldb-build \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/tmp/leveldb -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DLEVELDB_BUILD_TESTS=OFF \
+  -DLEVELDB_BUILD_BENCHMARKS=OFF \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build /tmp/leveldb-build -j"$(nproc)"
+cmake --install /tmp/leveldb-build
+
 cmake -S . -B build-cflite \
   -DTACHYON_FUZZ=ON \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTING=OFF
+  -DLEVELDB_LIB=/tmp/leveldb/lib/libleveldb.a \
+  -DLEVELDB_INCLUDE=/tmp/leveldb/include
 cmake --build build-cflite -j"$(nproc)" --target \
   tachyoncoin-gen-corpus \
   fuzz_tx_deserialize fuzz_block_deserialize fuzz_rpc_json fuzz_merkle_proof \

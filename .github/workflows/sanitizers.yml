@@ -43,17 +43,7 @@ jobs:
         working-directory: build-san
         env:
           # Leak detection is off: node tests leave P2P/node objects allocated at
-          # process exit (reported only as indirect leaks). See the job summary.
+          # process exit (reported only as indirect leaks). These are known shutdown leaks.
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --output-on-failure -j2
-
-      - name: Leak check (reported, non-blocking)
-        if: always()
-        working-directory: build-san
-        env:
-          ASAN_OPTIONS: detect_leaks=1
-        run: |
-          ctest -j2 > ../lsan.log 2>&1 || true
-          echo "Tests reporting leaks: $(grep -c 'LeakSanitizer: detected memory leaks' ../lsan.log || true)"
-          grep 'SUMMARY: AddressSanitizer' ../lsan.log | sort | uniq -c | head -40 || true

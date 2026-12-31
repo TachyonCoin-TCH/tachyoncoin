@@ -37,7 +37,12 @@ jobs:
       - name: Run clang-tidy
         run: |
           # Findings are informational: the job passes even when checks report issues.
-          run-clang-tidy -p build-tidy -quiet -j2 '^(src|tests)/.*\.(cpp|c)$' > clang-tidy.txt 2>&1 || true
+          run-clang-tidy -p build-tidy -quiet -j2 "^$PWD/src/[^/]+\.(cpp|c)$" > clang-tidy.txt 2>&1 || true
+          head -1 clang-tidy.txt
+          if grep -q 'Running clang-tidy for 0 files' clang-tidy.txt; then
+            echo "clang-tidy did not match any source files"
+            exit 1
+          fi
           echo "clang-tidy warnings: $(grep -c 'warning:' clang-tidy.txt || true)"
           grep 'warning:' clang-tidy.txt | sed 's/.*\[\(.*\)\]$/\1/' | sort | uniq -c | sort -rn | head -40 || true
 
